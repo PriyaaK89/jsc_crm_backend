@@ -1180,7 +1180,7 @@ exports.getToday = wrap(async (req, res) => {
 //  NOTIFICATIONS  (bell / app inbox of the logged-in user)
 // ------------------------------------------------------------------
 
-// optional ?category=ABS|BP|BEAT (Advance Booking / Business Plan / beat plan). Anything else
+// optional ?category=ABS|BP|ADR|BEAT (Advance Booking / Business Plan / Additional Discount / beat plan). Anything else
 // (or none) = every notification, as before.
 const notificationCategory = (q) => {
   const c = String((q && q.category) || "").trim().toUpperCase();
@@ -1206,7 +1206,7 @@ exports.myNotifications = wrap(async (req, res) => {
   });
 });
 
-// GET /notifications/unread-count[?category=]  -> { unread_count, by_category: { ABS, BP, BEAT } }
+// GET /notifications/unread-count[?category=]  -> { unread_count, by_category: { ABS, BP, ADR, BEAT } }
 exports.unreadNotificationCount = wrap(async (req, res) => {
   const [count, byCategory] = await Promise.all([
     model.countUnreadNotifications(req.user.id, { category: notificationCategory(req.query) }),

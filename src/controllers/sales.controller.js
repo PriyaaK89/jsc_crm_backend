@@ -4,6 +4,7 @@ const generateVoucherNo = require("../utils/generateVoucherNo");
 const purchaseModal = require("../models/purchaseTxnMaster.model");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
+const adrSales = require("../services/additional-discount/adrSalesIntegration");
 
 exports.createSales = async (req, res) => {
   const connection = await db.getConnection();
@@ -26,6 +27,10 @@ exports.createSales = async (req, res) => {
         ledger.ledger_id !== null &&
         ledger.ledger_id !== undefined,
     );
+    // Additional discount: check and price the lines that use an approved discount
+    // (no-op without such lines), before the stock and credit checks
+    const adrPlan = await adrSales.prepare(connection, data, {});
+
     await validateVoucherDate(connection, "SALES", data.sales_date);
     const voucherData = await generateVoucherNo("SALES");
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
@@ -89,12 +94,14 @@ exports.createSales = async (req, res) => {
 
     /* SALES ITEMS */
 
+    const salesItemIds = []; // same order as data.items (used by Additional Discount)
     for (const item of data.items) {
       const salesItemId = await salesModel.insertSalesItem(
         connection,
         item,
         saleId,
       );
+      salesItemIds.push(salesItemId);
       if (item.batch_no) {
         await salesModel.insertSalesBatch(connection, item, salesItemId);
       }
@@ -106,6 +113,9 @@ exports.createSales = async (req, res) => {
         req.user.id,
       );
     }
+
+    // Additional discount: record the use, linked to the posted sales lines
+    if (adrPlan.lines.length) await adrSales.consumeDirect(connection, adrPlan, { saleId, voucher_no, salesItemIds }, req.user.id);
 
     /* CUSTOMER DR */
     if (data.extra_ledgers?.length) {
@@ -313,7 +323,6 @@ exports.checkLedgerOverdueStatus = async (req, res) => {
     }
 
     const overdueBills = await salesModel.checkOverdueBills(connection, ledgerId, salesDate);
-    console.log(overdueBills, "overbills")
 
     return res.status(200).json({
       success: true,

@@ -1,4 +1,7 @@
 const express = require("express");
+// Marketing APK features: automatic for department 2, assigned for other departments
+const PM = require("../middleware/permission.middleware");
+const { APK } = require("../utils/marketingAccess");
 const router = express.Router();
 const { checkPermission, checkPermissionOrSelf } = require("../middleware/permission.middleware");
 const {
@@ -13,6 +16,7 @@ const auth = require("../middleware/auth.middleware");
 router.post(
   "/upload-visit",
   auth,
+  PM.requireFeature(APK.VISITS),
   upload.fields([
     { name: "image", maxCount: 1 },
     { name: "shop_image", maxCount: 1 },
@@ -20,17 +24,17 @@ router.post(
   ]),
   createVisit
 );
-router.get("/get-emp-visit", auth,  getVisits);
-router.get("/my-visits", auth, getMyVisits);
+router.get("/get-emp-visit", auth, checkPermission("VIEW_VISIT_REPORT"), getVisits);
+router.get("/my-visits", auth, PM.requireFeature(APK.VISITS), getMyVisits);
 router.get("/my-today-visit", auth, getTodayVisit);
 router.get("/get-my-todayVisitCount", auth, getTodayVisitCount);
-router.get( "/get-visit-report-summary", auth,  getVisitReport );
-router.get("/hierarchy-visits", auth,  getHierarchyVisits );
+router.get( "/get-visit-report-summary", auth, checkPermission("VIEW_VISIT_REPORT"), getVisitReport );
+router.get("/hierarchy-visits", auth, PM.checkPermissionOrTeam(["VIEW_VISIT_REPORT"], "user_id", { selfForAll: false, allowWithoutTarget: true }), getHierarchyVisits );
 router.get( "/users-by-level", auth, getUsersBySelectedLevel);
-router.get( "/get-hierarchy-visits/:userId", auth,   getUserVisitDetails);
+router.get( "/get-hierarchy-visits/:userId", auth, PM.checkPermissionOrTeam(["VIEW_VISIT_REPORT"], "userId"), getUserVisitDetails);
 
 router.get("/my-visit-summary", auth, getMyVisitSummary);
-router.get("/my-visits/:id", auth, getMyVisitDetailsById);
-router.get("/follow-up-visits", auth, getFollowUpVisits);
+router.get("/my-visits/:id", auth, PM.requireFeature(APK.VISITS), getMyVisitDetailsById);
+router.get("/follow-up-visits", auth, PM.requireFeature(APK.VISITS), getFollowUpVisits);
 
 module.exports = router;

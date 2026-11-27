@@ -69,8 +69,10 @@ exports.executeApprovedSales = async (connection, payload, createdBy) => {
 
   /* SALES ITEMS */
 
+  const salesItemIds = []; // same order as data.items (used by Additional Discount)
   for (const item of data.items) {
     const salesItemId = await salesModel.insertSalesItem( connection, item, saleId, );
+    salesItemIds.push(salesItemId);
 
     if (item.batch_no) { await salesModel.insertSalesBatch(connection, item, salesItemId);}
 
@@ -205,5 +207,5 @@ exports.executeApprovedSales = async (connection, payload, createdBy) => {
 
   /* UPDATE VOUCHER SEQUENCE */
   await connection.query(` UPDATE voucher_types SET current_sequence = ? WHERE id = ? `, [nextSequence, voucher_type_id], );
-  return { saleId, voucher_no, voucher_type_id, };
+  return { saleId, voucher_no, voucher_type_id, salesItemIds, };
 };

@@ -1,6 +1,7 @@
 const db = require("../../config/db");
 const transactionApprovalModel = require("../../models/transaction-flow/transactionApproval.model");
 const { validateApprover } = require("./validation");
+const adrSales = require("../../services/additional-discount/adrSalesIntegration");
 
 exports.rejectSalesOrder = async (req, res) => {
   const connection = await db.getConnection();
@@ -17,6 +18,9 @@ exports.rejectSalesOrder = async (req, res) => {
     const employeeId = approval.created_by;
     if (!approval) { throw new Error("Approval not found"); }
     validateApprover(approval, userId);
+
+    // Additional discount: give back the quantity this order was holding
+    await adrSales.releaseOrder(connection, approvalId, { userId, reason: `Sales order rejected: ${reason}` });
 
     // Close current approver notification
     await transactionApprovalModel.completeApprovalNotification( connection, approvalId, userId, );

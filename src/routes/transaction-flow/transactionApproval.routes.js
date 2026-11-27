@@ -1,4 +1,7 @@
 const express = require("express");
+// Marketing APK features: automatic for department 2, assigned for other departments
+const PM = require("../../middleware/permission.middleware");
+const { APK } = require("../../utils/marketingAccess");
 const router = express.Router();
 const auth = require("../../middleware/auth.middleware");
 const controller = require("../../controllers/transaction-flow/transactionApproval.controller");
@@ -16,7 +19,7 @@ const creditNoteReject = require("../../controllers/transaction-flow/rejectCredi
 const creditNoteReturn = require("../../controllers/transaction-flow/returnCreditNoteOrder.controller");
 const creditNoteResubmit = require("../../controllers/transaction-flow/resubmitCreditNoteOrder.controller");
 
-router.post( "/create-sales-approval-request", auth,   
+router.post( "/create-sales-approval-request", auth, PM.requireFeature(APK.SALES_ORDER, ["CREATE_TRANSACTION"]),   
     upload.fields([ { name: "orderBillImage", maxCount: 1 } ]), 
     controller.createSalesApprovalRequest );
 router.get( "/pending-approvals", auth, controller.getPendingApprovals );
@@ -53,7 +56,7 @@ router.post( "/return-purchase-order/:approvalId", auth, upload.fields([ { name:
 router.post( "/reject-purchase-order/:approvalId", auth, purchaseReject.rejectPurchaseOrder );
 router.post( "/resubmit-purchase-order/:approvalId", auth, purchaseResubmit.resubmitPurchaseOrder );
 
-router.post( "/create-credit-note-approval-request", auth,
+router.post( "/create-credit-note-approval-request", auth, PM.requireFeature(APK.CREDIT_NOTE, ["CREATE_TRANSACTION"]),
   upload.fields([ { name: "bill_t_image", maxCount: 1 }, { name: "dispatch_doc_image", maxCount: 1 }, ]),
   controller.createCreditNoteApprovalRequest
 );

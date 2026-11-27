@@ -2,6 +2,7 @@ const db = require("../../config/db");
 const transactionApprovalModel = require("../../models/transaction-flow/transactionApproval.model");
 const { uploadFileToMinio } = require("../../utils/fileUpload");
 const { validateApprover } = require("./validation");
+const adrSales = require("../../services/additional-discount/adrSalesIntegration");
 
 exports.returnSalesOrder = async (req, res) => {
   const connection = await db.getConnection();
@@ -22,6 +23,10 @@ exports.returnSalesOrder = async (req, res) => {
     if (!approval) { throw new Error("Approval not found"); }
 
     validateApprover(approval, userId);
+
+    // Additional discount: a returned order gives its quantity back (it is reserved again,
+    // and re-checked, when the order is resubmitted)
+    await adrSales.releaseOrder(connection, approvalId, { userId, reason: `Sales order returned: ${reason}` });
 
     // Mark current approver notification completed
     await transactionApprovalModel.completeApprovalNotification( connection, approvalId, userId, );

@@ -1,4 +1,7 @@
 const express = require("express");
+// Marketing APK features: automatic for department 2, assigned for other departments
+const PM = require("../middleware/permission.middleware");
+const { APK } = require("../utils/marketingAccess");
 const router = express.Router();
 
 // ⚠ use the SAME auth middleware your other routes use (it must set req.user.id)
@@ -11,18 +14,18 @@ const ba = require("../controllers/beatAttendance.controller");
 router.use(authMiddleware);
 
 // ---------- beats: employee (Day Plan screen) ----------
-router.get("/beats/my", c.getMyBeats); //            beats assigned to me
-router.post("/beats/location", c.addLocation); //    "+ ADD & SELECT LOCATION"
+router.get("/beats/my", PM.requireFeature(APK.BEAT_PLAN), c.getMyBeats); //            beats assigned to me
+router.post("/beats/location", PM.requireFeature(APK.BEAT_PLAN), c.addLocation); //    "+ ADD & SELECT LOCATION"
 
 // ---------- beats: manager (Manage Beats screen) ----------
 //  ⚠ fixed paths (/managed, /team, /parties) must stay ABOVE "/beats/:id"
 router.get("/team", c.getTeam); //                   is_manager + team members
 router.get("/parties", c.searchParties); //          party picker
 router.get("/beats/managed", c.listManagedBeats); // beats of my team
-router.post("/beats", c.createBeat); //              create + assign
+router.post("/beats", PM.requireFeature(APK.BEAT_PLAN), c.createBeat); //              create + assign
 router.get("/beats/:id", c.getManagedBeat); //       one beat with parties
-router.put("/beats/:id", c.updateBeat); //           edit / reassign
-router.post("/beats/:id/status", c.setBeatStatus); // activate / deactivate
+router.put("/beats/:id", PM.requireFeature(APK.BEAT_PLAN), c.updateBeat); //           edit / reassign
+router.post("/beats/:id/status", PM.requireFeature(APK.BEAT_PLAN), c.setBeatStatus); // activate / deactivate
 
 // ---------- Beat Plan home screen ----------
 router.get("/today", c.getToday); //                 today's beat + counts
@@ -39,21 +42,21 @@ router.get("/reports/exceptions", r.exceptions);
 
 // ---------- beat change requests ----------
 //  ⚠ fixed paths must stay ABOVE the ":id" route
-router.get("/change-requests/context", r.changeContext); //  current beat + manager name
-router.get("/change-requests/mine", r.myChangeRequests); //  My Beat Change Requests
+router.get("/change-requests/context", PM.requireFeature(APK.BEAT_PLAN), r.changeContext); //  current beat + manager name
+router.get("/change-requests/mine", PM.requireFeature(APK.BEAT_PLAN), r.myChangeRequests); //  My Beat Change Requests
 router.get("/change-requests/pending", r.pendingChangeRequests); // manager
 router.get("/change-requests/history", r.changeHistory); //  admin
-router.post("/change-requests", r.createChangeRequest); //   SUBMIT REQUEST
+router.post("/change-requests", PM.requireFeature(APK.BEAT_PLAN), r.createChangeRequest); //   SUBMIT REQUEST
 router.post("/change-requests/:id/decide", r.decideChangeRequest); // manager
 
 // ---------- beat at attendance + party addition requests ----------
 //  fixed paths must stay ABOVE the ":id" routes
 router.get("/attendance-beats", ba.attendanceBeats); //           beats for the attendance dropdown
 router.get("/attendance-beat/today", ba.todayAttendanceBeat); //  beat chosen at today's attendance
-router.get("/party-requests/mine", ba.myPartyRequests); //        employee: my requests
+router.get("/party-requests/mine", PM.requireFeature(APK.BEAT_PLAN), ba.myPartyRequests); //        employee: my requests
 router.get("/party-requests/pending", ba.pendingPartyRequests); // manager: to decide
 router.get("/party-requests/history", ba.partyRequestHistory); // manager: all decided / pending
-router.post("/party-requests", ba.createPartyRequest); //         employee: request to add party
+router.post("/party-requests", PM.requireFeature(APK.BEAT_PLAN), ba.createPartyRequest); //         employee: request to add party
 router.get("/party-requests/:id", ba.getPartyRequest);
 router.post("/party-requests/:id/decide", ba.decidePartyRequest); // manager: approve / reject
 
@@ -68,12 +71,12 @@ router.get("/approvals/pending", c.pendingApprovals);
 
 // ---------- employee: weekly plan ----------
 router.get("/plans", c.listMyPlans); //                    Weekly Beat Plan list
-router.post("/plans", c.openPlan); //                      "+ New Plan" / open a week
+router.post("/plans", PM.requireFeature(APK.BEAT_PLAN), c.openPlan); //                      "+ New Plan" / open a week
 router.get("/plans/:id", c.getPlan); //                    Weekly Plan Editor
-router.put("/plans/:id/days/:date", c.saveDay); //         SAVE DAY PLAN
-router.delete("/plans/:id/days/:date", c.clearDay); //     clear a day
-router.post("/plans/:id/submit", c.submitPlan); //         SUBMIT FOR APPROVAL
-router.post("/plans/:id/withdraw", c.withdrawPlan); //     take back before manager acts
+router.put("/plans/:id/days/:date", PM.requireFeature(APK.BEAT_PLAN), c.saveDay); //         SAVE DAY PLAN
+router.delete("/plans/:id/days/:date", PM.requireFeature(APK.BEAT_PLAN), c.clearDay); //     clear a day
+router.post("/plans/:id/submit", PM.requireFeature(APK.BEAT_PLAN), c.submitPlan); //         SUBMIT FOR APPROVAL
+router.post("/plans/:id/withdraw", PM.requireFeature(APK.BEAT_PLAN), c.withdrawPlan); //     take back before manager acts
 
 // ---------- manager: decide ----------
 router.post("/plans/:id/approve", c.approvePlan);

@@ -1,12 +1,18 @@
 const db = require("../config/db");
+const { MARKETING_AUTO_CODES, isMarketingDepartment } = require("../utils/marketingAccess");
 
 const ADMIN_ROLES = ["ADMIN", "SUPER_ADMIN"];
 
-// Role and permissions are always read from the database, so a change takes
-// effect on the next request and old JWT values are never trusted.
+// Role, department and permissions are always read from the database, so a change takes
+// effect on the next request and old JWT values (or anything the app sends) are never trusted.
+//
+// codes         = what the user may do: assigned permissions, plus the Marketing APK
+//                 permissions when the user's own record says department_id = 2
+// assignedCodes = only the rows in user_permissions (what an admin ticked)
+// autoCodes     = the Marketing permissions that come from the department
 const getUserAccess = async (userId) => {
   const [users] = await db.query(
-    `SELECT u.id, u.is_active, r.name AS role
+    `SELECT u.id, u.is_active, u.department_id, r.name AS role
      FROM users u
      LEFT JOIN roles r ON r.id = u.role_id
      WHERE u.id = ?`,
@@ -22,12 +28,22 @@ const getUserAccess = async (userId) => {
     [userId],
   );
 
+  const assignedCodes = new Set(rows.map((r) => r.code));
+  const isMarketing = isMarketingDepartment(users[0].department_id);
+  const autoCodes = new Set(isMarketing ? MARKETING_AUTO_CODES : []);
+
   return {
     id: users[0].id,
     role: users[0].role,
     isActive: Number(users[0].is_active) !== 0,
     isAdmin: ADMIN_ROLES.includes(users[0].role),
-    codes: new Set(rows.map((r) => r.code)),
+    departmentId: users[0].department_id === null || users[0].department_id === undefined
+      ? null
+      : Number(users[0].department_id),
+    isMarketing,
+    assignedCodes,
+    autoCodes,
+    codes: new Set([...assignedCodes, ...autoCodes]),
   };
 };
 
@@ -109,6 +125,8 @@ const ADMIN_ROLE_SQL = `r.name IN ('ADMIN', 'SUPER_ADMIN')`;
 
 // Super Admin page: users, their permissions and the totals for the header
 const listUsersWithPermissions = async ({
+  marketingDepartmentId = null,
+  marketingCodes = [],
   search,
   role,
   status,
@@ -135,17 +153,26 @@ const listUsersWithPermissions = async ({
     where.push("u.department_id = ?");
     params.push(departmentId);
   }
-  if (access === "granted") where.push(`(${ADMIN_ROLE_SQL} OR ${HAS_ANY_PERMISSION})`);
+  // department 2 has the automatic Marketing permissions, so it counts as "has access"
+  const marketingSql = marketingDepartmentId ? "COALESCE(u.department_id = ?, 0)" : "0";
+  const marketingParams = marketingDepartmentId ? [marketingDepartmentId] : [];
+  if (access === "granted") {
+    where.push(`(${ADMIN_ROLE_SQL} OR ${HAS_ANY_PERMISSION} OR ${marketingSql})`);
+    params.push(...marketingParams);
+  }
   if (access === "none") {
-    where.push(`NOT (COALESCE(${ADMIN_ROLE_SQL}, 0) OR ${HAS_ANY_PERMISSION})`);
+    where.push(`NOT (COALESCE(${ADMIN_ROLE_SQL}, 0) OR ${HAS_ANY_PERMISSION} OR ${marketingSql})`);
+    params.push(...marketingParams);
   }
   if (permissionCode) {
+    const autoForMarketing = marketingDepartmentId && marketingCodes.includes(permissionCode);
     where.push(`(${ADMIN_ROLE_SQL} OR EXISTS (
       SELECT 1 FROM user_permissions up2
       JOIN permissions p2 ON p2.id = up2.permission_id
       WHERE up2.user_id = u.id AND up2.is_allowed = 1 AND p2.code = ?
-    ))`);
+    )${autoForMarketing ? " OR COALESCE(u.department_id = ?, 0)" : ""})`);
     params.push(permissionCode);
+    if (autoForMarketing) params.push(marketingDepartmentId);
   }
 
   const whereSql = where.join(" AND ");
@@ -160,7 +187,7 @@ const listUsersWithPermissions = async ({
   );
 
   const [users] = await db.query(
-    `SELECT u.id, u.name, u.email, u.contact_no, u.is_active,
+    `SELECT u.id, u.name, u.email, u.contact_no, u.is_active, u.department_id,
             r.name AS role, jr.name AS job_role, d.name AS department
      ${USER_FROM}
      WHERE ${whereSql}
@@ -191,7 +218,7 @@ const listUsersWithPermissions = async ({
 
 const getUserSummary = async (userId) => {
   const [rows] = await db.query(
-    `SELECT u.id, u.name, u.email, u.contact_no, u.is_active,
+    `SELECT u.id, u.name, u.email, u.contact_no, u.is_active, u.department_id,
             r.name AS role, jr.name AS job_role, d.name AS department
      ${USER_FROM}
      WHERE u.id = ?`,

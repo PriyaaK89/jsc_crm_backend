@@ -786,17 +786,23 @@ const clearChangeRequestNotifications = async (requestId) => {
 
 // Notification categories of the bell (same table, told apart by the type prefix):
 //   ABS = Advance Booking (ABS_*), BP = Business Plan + target sheets (BP_*),
+//   ADR = Additional Discount (ADR_*),
 //   BEAT = everything else (beat plans, change / party requests).
 // `category` is optional everywhere: without it nothing changes.
-const NOTIFICATION_CATEGORIES = ["ABS", "BP", "BEAT"];
+const NOTIFICATION_CATEGORIES = ["ABS", "BP", "ADR", "BEAT"];
 const categoryWhere = (category) => {
   switch (String(category || "").toUpperCase()) {
     case "ABS":
       return { sql: " AND SUBSTR(type, 1, 4) = 'ABS_'", params: [] };
     case "BP":
       return { sql: " AND SUBSTR(type, 1, 3) = 'BP_'", params: [] };
+    case "ADR":
+      return { sql: " AND SUBSTR(type, 1, 4) = 'ADR_'", params: [] };
     case "BEAT":
-      return { sql: " AND (type IS NULL OR (SUBSTR(type, 1, 4) <> 'ABS_' AND SUBSTR(type, 1, 3) <> 'BP_'))", params: [] };
+      return {
+        sql: " AND (type IS NULL OR (SUBSTR(type, 1, 4) <> 'ABS_' AND SUBSTR(type, 1, 3) <> 'BP_' AND SUBSTR(type, 1, 4) <> 'ADR_'))",
+        params: [],
+      };
     default:
       return { sql: "", params: [] };
   }
@@ -811,17 +817,18 @@ const countUnreadNotifications = async (userId, { category } = {}) => {
   return Number(row.c) || 0;
 };
 
-// unread per category: { ABS, BP, BEAT }
+// unread per category: { ABS, BP, ADR, BEAT }
 const countUnreadByCategory = async (userId) => {
   const [rows] = await db.query(
-    `SELECT CASE WHEN SUBSTR(type, 1, 4) = 'ABS_' THEN 'ABS' WHEN SUBSTR(type, 1, 3) = 'BP_' THEN 'BP' ELSE 'BEAT' END AS category,
+    `SELECT CASE WHEN SUBSTR(type, 1, 4) = 'ABS_' THEN 'ABS' WHEN SUBSTR(type, 1, 3) = 'BP_' THEN 'BP'
+                 WHEN SUBSTR(type, 1, 4) = 'ADR_' THEN 'ADR' ELSE 'BEAT' END AS category,
             COUNT(*) AS c
      FROM beat_notifications
      WHERE user_id = ? AND is_read = 0
      GROUP BY category`,
     [userId],
   );
-  const out = { ABS: 0, BP: 0, BEAT: 0 };
+  const out = { ABS: 0, BP: 0, ADR: 0, BEAT: 0 };
   for (const r of rows) out[r.category] = Number(r.c) || 0;
   return out;
 };

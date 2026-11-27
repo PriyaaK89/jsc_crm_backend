@@ -1,4 +1,7 @@
 const express = require("express");
+// Marketing APK features: automatic for department 2, assigned for other departments
+const PM = require("../middleware/permission.middleware");
+const { APK } = require("../utils/marketingAccess");
 const router = express.Router();
 const { checkAdmin, checkPermission, checkPermissionOrSelf } = require("../middleware/permission.middleware");
 const attendanceController = require("../controllers/empAttendance.controller");
@@ -24,13 +27,13 @@ router.post("/mark-emp-attendance", auth, (req, res) => {
   });
 });
 router.get( "/get-emp-attendance", auth, checkPermission("VIEW_ATTENDANCE_REPORT"), attendanceController.getDayWiseAttendance);
-router.get( "/get-attendance-images/:employeeId", auth, checkPermissionOrSelf(["VIEW_ATTENDANCE_REPORT"], "employeeId"), attendanceController.getAttendanceImagesByDate);
+router.get( "/get-attendance-images/:employeeId", auth, PM.checkPermissionOrTeam(["VIEW_ATTENDANCE_REPORT"], "employeeId"), attendanceController.getAttendanceImagesByDate);
 router.get( "/my-attendance", auth, attendanceController.getMyAttendance);
-router.get( "/attendance/monthly-summary/:employeeId", auth, checkPermissionOrSelf(["VIEW_ATTENDANCE_REPORT"], "employeeId"), attendanceController.getMonthlyAttendanceSummary);
+router.get( "/attendance/monthly-summary/:employeeId", auth, PM.checkPermissionOrTeam(["VIEW_ATTENDANCE_REPORT"], "employeeId"), attendanceController.getMonthlyAttendanceSummary);
 router.get("/daily-summary", auth, checkPermission("VIEW_ATTENDANCE_REPORT"), attendanceController.getDailyAttendanceSummary);
-router.get( "/today-attendance/:employee_id", auth, checkPermissionOrSelf(["VIEW_ATTENDANCE_REPORT"], "employee_id"), attendanceController.getTodayAttendance);
+router.get( "/today-attendance/:employee_id", auth, PM.checkPermissionOrTeam(["VIEW_ATTENDANCE_REPORT"], "employee_id"), attendanceController.getTodayAttendance);
 router.get( "/my-team-attendance", auth, attendanceController.getMyTeamAttendance );
-router.get("/get-my-today-attendance/:employee_id", auth, checkPermissionOrSelf(["VIEW_ATTENDANCE_REPORT"], "employee_id"), attendanceController.getMyTodayAttendance);
+router.get("/get-my-today-attendance/:employee_id", auth, PM.checkPermissionOrTeam(["VIEW_ATTENDANCE_REPORT"], "employee_id"), attendanceController.getMyTodayAttendance);
 
 router.get("/test-sunday-salary", auth, checkAdmin, async (req, res) => {
   try {

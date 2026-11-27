@@ -1,4 +1,7 @@
 const express = require("express");
+// Marketing APK features: automatic for department 2, assigned for other departments
+const PM = require("../../middleware/permission.middleware");
+const { APK } = require("../../utils/marketingAccess");
 const router = express.Router();
 const auth = require("../../middleware/auth.middleware");
 const upload = require("../../middleware/upload.middleware");
@@ -9,7 +12,7 @@ const rejectReceipt = require("../../controllers/transaction-flow/rejectReceiptO
 const returnReceipt = require("../../controllers/transaction-flow/returnReceiptOrder.controller");
 const resubmitReceipt = require("../../controllers/transaction-flow/resubmitReceiptOrder.controller");
 
-router.post( "/create-receipt-approval-request", auth, upload.single("attachment"),
+router.post( "/create-receipt-approval-request", auth, PM.requireFeature(APK.RECEIPT, ["CREATE_TRANSACTION"]), upload.single("attachment"),
   transactionApprovalController.createReceiptApprovalRequest, );
 
 router.post( "/approve-receipt-order/:approvalId", auth, approveReceipt.approveReceiptOrder,);

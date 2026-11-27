@@ -1,5 +1,6 @@
 const db = require("../../config/db");
 const transactionApprovalModel = require("../../models/transaction-flow/transactionApproval.model");
+const adrSales = require("../../services/additional-discount/adrSalesIntegration");
 
 exports.resubmitSalesOrder = async (req, res) => {
   const connection = await db.getConnection();
@@ -50,6 +51,10 @@ exports.resubmitSalesOrder = async (req, res) => {
   ...approval.payload_json,
   ...req.body,
 };
+
+    // Additional discount: reserve the ADR lines of the resubmitted order again (balance and
+    // validity re-checked; no-op for orders without ADR lines)
+    await adrSales.syncOrder(connection, approvalId, updatedPayload, { userId });
 
  await connection.query(
   ` UPDATE transaction_approvals

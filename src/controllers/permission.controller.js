@@ -1,5 +1,11 @@
 const Permission = require("../models/permission.model");
 const { isAuditMode } = require("../middleware/permission.middleware");
+const {
+  APK_FEATURE_NAMES,
+  MARKETING_AUTO_CODES,
+  MARKETING_DEPARTMENT_ID,
+  isMarketingDepartment,
+} = require("../utils/marketingAccess");
 const { getScope } = require("./employee-performance/task.controller");
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -28,7 +34,9 @@ const actionOf = (code) => {
   return "special";
 };
 
-const groupByModule = (rows, allowedIds = null) => {
+// autoIds: permissions the user has automatically through the Marketing department
+// (shown ticked and locked in the permission screens)
+const groupByModule = (rows, allowedIds = null, autoIds = null) => {
   const groups = new Map();
   rows.forEach((p) => {
     const module = p.module || "Other";
@@ -40,10 +48,17 @@ const groupByModule = (rows, allowedIds = null) => {
       name: p.name,
       action: actionOf(p.code),
       ...(allowedIds ? { is_allowed: allowedIds.has(p.id) } : {}),
+      ...(autoIds ? { is_auto: autoIds.has(p.id) } : {}),
     });
   });
   return [...groups.values()];
 };
+
+// ids of the permissions a user gets automatically from the Marketing department
+const autoIdsOf = (target, rows) =>
+  target.isMarketing && !target.isAdmin
+    ? new Set(rows.filter((p) => target.autoCodes.has(p.code)).map((p) => p.id))
+    : new Set();
 
 const loadTarget = async (userId) => {
   const id = Number(userId);
@@ -84,8 +99,10 @@ const saveChecked = async (req, permissionIds) => {
     if (changed.some((id) => ADMIN_ONLY_CODES.has(byId.get(id).code))) {
       throw fail(403, "Only Admin or Super Admin can grant or revoke territory-management permission");
     }
-    if (changed.some((id) => !actor.codes.has(byId.get(id).code))) {
-      throw fail(403, "You can only assign permissions that you have yourself");
+    // assigned permissions only: the automatic Marketing permissions of a department 2
+    // manager cannot be passed on to employees of other departments
+    if (changed.some((id) => !actor.assignedCodes.has(byId.get(id).code))) {
+      throw fail(403, "You can only assign permissions that are assigned to you yourself");
     }
   }
 
@@ -121,7 +138,15 @@ exports.getMine = handle(async (req, res) => {
       is_admin: access.isAdmin,
       audit_mode: isAuditMode(),
       can_assign_tasks: canAssignTasks,
+      // everything the user may do (assigned + automatic); Admin: every permission
       permissions: codes,
+      // where the permissions come from (React and the APK use the same lists)
+      department_id: access.departmentId,
+      is_marketing: access.isMarketing,
+      marketing_department_id: MARKETING_DEPARTMENT_ID,
+      assigned_permissions: [...access.assignedCodes],
+      auto_permissions: access.isAdmin ? [] : [...access.autoCodes],
+      apk_features: Object.entries(APK_FEATURE_NAMES).map(([code, name]) => ({ code, name })),
     },
   });
 });
@@ -133,6 +158,7 @@ exports.getForUser = handle(async (req, res) => {
     Permission.getAllPermissions(),
     Permission.getAllowedPermissionIds(target.id),
   ]);
+  const autoIds = autoIdsOf(target, rows);
 
   return res.json({
     success: true,
@@ -140,8 +166,11 @@ exports.getForUser = handle(async (req, res) => {
       user_id: target.id,
       role: target.role,
       is_admin: target.isAdmin,
+      department_id: target.departmentId,
+      is_marketing: target.isMarketing,
       permission_ids: allowed,
-      modules: groupByModule(rows, new Set(allowed)),
+      auto_permission_ids: [...autoIds],
+      modules: groupByModule(rows, new Set(allowed), autoIds),
     },
   });
 });
@@ -178,6 +207,8 @@ exports.listUsers = handle(async (req, res) => {
   const page = Math.max(Number(req.query.page) || 1, 1);
   const limit = Math.min(Math.max(Number(req.query.limit) || 10, 1), 100);
   const { summary, users } = await Permission.listUsersWithPermissions({
+    marketingDepartmentId: MARKETING_DEPARTMENT_ID,
+    marketingCodes: MARKETING_AUTO_CODES,
     search: String(req.query.search || "").trim().slice(0, 100),
     role: req.query.role || "",
     status: req.query.status || "",
@@ -188,7 +219,9 @@ exports.listUsers = handle(async (req, res) => {
     limit,
   });
 
-  const allCount = (await Permission.getAllPermissions()).length;
+  const catalog = await Permission.getAllPermissions();
+  const allCount = catalog.length;
+  const catalogCodes = new Set(catalog.map((p) => p.code));
   const total = Number(summary.total) || 0;
   const fullAccess = Number(summary.full_access) || 0;
 
@@ -203,11 +236,18 @@ exports.listUsers = handle(async (req, res) => {
       },
       users: users.map((u) => {
         const isAdmin = Permission.ADMIN_ROLES.includes(u.role);
+        const isMarketing = isMarketingDepartment(u.department_id);
+        // automatic Marketing permissions that exist in the catalog and are not also assigned
+        const autoOnly = isMarketing && !isAdmin
+          ? MARKETING_AUTO_CODES.filter((c) => catalogCodes.has(c) && !u.permissions.includes(c))
+          : [];
         return {
           ...u,
           is_active: Number(u.is_active) !== 0,
           is_admin: isAdmin,
-          granted_count: isAdmin ? allCount : u.permissions.length,
+          is_marketing: isMarketing,
+          auto_count: autoOnly.length,
+          granted_count: isAdmin ? allCount : u.permissions.length + autoOnly.length,
         };
       }),
       page,
@@ -226,16 +266,21 @@ exports.getUserDetails = handle(async (req, res) => {
     Permission.getAllPermissions(),
     Permission.getAllowedPermissionIds(target.id),
   ]);
+  const autoIds = autoIdsOf(target, rows);
 
   return res.json({
     success: true,
     data: {
       user,
       is_admin: target.isAdmin,
+      department_id: target.departmentId,
+      is_marketing: target.isMarketing,
       permission_ids: target.isAdmin ? rows.map((p) => p.id) : allowed,
+      auto_permission_ids: [...autoIds],
       modules: groupByModule(
         rows,
         target.isAdmin ? new Set(rows.map((p) => p.id)) : new Set(allowed),
+        autoIds,
       ),
     },
   });

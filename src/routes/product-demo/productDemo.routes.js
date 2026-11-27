@@ -1,5 +1,8 @@
 // routes/demoRoutes.js
 const express = require('express');
+// Marketing APK features: automatic for department 2, assigned for other departments
+const PM = require("../../middleware/permission.middleware");
+const { APK } = require("../../utils/marketingAccess");
 const router = express.Router();
 const auth = require("../../middleware/auth.middleware");
 const c = require('../../controllers/product-demo/productDemo.controller');
@@ -26,8 +29,8 @@ const resultUpload = (req, res, next) => {
 
 // NOTE: fixed paths must stay ABOVE '/:id'
 router.get('/me/access', auth, c.myAccess);
-router.get('/followup-eligible', auth, c.followupEligible);
-router.get('/my-approved-demos', auth, c.myApprovedDemos);   // NEW (employee)
+router.get('/followup-eligible', auth, PM.requireFeature(APK.PRODUCT_DEMO), c.followupEligible);
+router.get('/my-approved-demos', auth, PM.requireFeature(APK.PRODUCT_DEMO), c.myApprovedDemos);   // NEW (employee)
 router.get('/demo-results', auth, c.listAllResults);         // NEW (admin)
 
 // notifications (own table: demo_notifications)
@@ -39,7 +42,7 @@ router.get('/pending-approval-count', auth, c.pendingApprovalCount);
 
 router.get('/get-customers', auth, c.partyDropdown);
 router.get('/field-officers', auth, c.fieldOfficers);
-router.post('/demo-requests', auth, proofUpload, c.createDemo);
+router.post('/demo-requests', auth, PM.requireFeature(APK.PRODUCT_DEMO), proofUpload, c.createDemo);
 router.get('/get-demo-request-list', auth, c.listDemos);
 router.get('/get-demo-request-details/:id', auth, c.getDemo);
 
@@ -49,9 +52,9 @@ router.post('/:id/approve', auth, c.approveDemo);
 router.post('/:id/reject', auth, c.rejectDemo);
 router.put('/:id', auth, proofUpload, c.updateDemo);
 
-router.get('/eligible-customers', auth, c.eligibleCustomers);
+router.get('/eligible-customers', auth, PM.requireFeature(APK.PRODUCT_DEMO), c.eligibleCustomers);
 
-router.get('/my-pending-result-customers', auth, dr.myPendingResultCustomers);
+router.get('/my-pending-result-customers', auth, PM.requireFeature(APK.PRODUCT_DEMO), dr.myPendingResultCustomers);
 
 router.get('/:id/customers', auth, c.getDemoCustomers);
 router.get('/:id/customers-progress', auth, dr.listDemoCustomersWithProgress);

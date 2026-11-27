@@ -1,4 +1,7 @@
 const express = require("express");
+// Marketing APK features: automatic for department 2, assigned for other departments
+const PM = require("../middleware/permission.middleware");
+const { APK } = require("../utils/marketingAccess");
 
 const router = express.Router();
 const auth = require("../middleware/auth.middleware");
@@ -15,15 +18,15 @@ router.get("/get-party-ledger/summary", auth, allowOwnLedgerOr("VIEW_FINANCIAL_R
 
 // Dealer List (APK): the server decides the scope (all dealers / own + team), see the controller.
 // Kept in this router so app.js does not change (this router is already mounted at the root).
-router.get("/dealer-list", auth, dealerListController.getDealerList);
+router.get("/dealer-list", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), dealerListController.getDealerList);
 
 // Dealer List three-dot menu
 // History: visits made to this dealer (own / team dealer, any dealer for VIEW_ALL_DISTRIBUTORS, admin)
-router.get("/dealer-list/:ledger_id/visits", auth, allowOwnLedgerOr([]), dealerListController.getDealerVisits);
+router.get("/dealer-list/:ledger_id/visits", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), allowOwnLedgerOr([]), dealerListController.getDealerVisits);
 // Add Reminder / History -> Reminders (same dealer check; ledger_id from body / query)
-router.post("/dealer-reminders", auth, allowOwnLedgerOr([]), dealerReminderController.createReminder);
-router.get("/dealer-reminders", auth, allowOwnLedgerOr([]), dealerReminderController.listReminders);
+router.post("/dealer-reminders", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), allowOwnLedgerOr([]), dealerReminderController.createReminder);
+router.get("/dealer-reminders", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), allowOwnLedgerOr([]), dealerReminderController.listReminders);
 // only the creator (or Admin / Super Admin) can change a reminder, checked in the controller
-router.patch("/dealer-reminders/:id/status", auth, dealerReminderController.updateStatus);
+router.patch("/dealer-reminders/:id/status", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), dealerReminderController.updateStatus);
 
 module.exports = router;

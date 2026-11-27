@@ -2,6 +2,7 @@ const db = require("../../config/db");
 const transactionApprovalModel = require("../../models/transaction-flow/transactionApproval.model");
 const { validateApprover } = require("./validation");
 const salesApprovalService = require("../../services/sales/createSalesTransaction.service");
+const adrSales = require("../../services/additional-discount/adrSalesIntegration");
 const { uploadFileToMinio,getPresignedUrl, fetchMinioObjectAsBuffer } = require("../../utils/fileUpload");
 const salesOrderNotifications = require("../../services/sales/salesOrderNotifications.service");
 const ledgerModel = require("../../models/ledger.model");
@@ -31,6 +32,10 @@ exports.approveSalesOrder = async (req, res) => {
     const oldPayload = JSON.parse(JSON.stringify(approval.payload_json));
 
     validateApprover(approval, userId);
+
+    // Additional discount: re-check the ADR lines of the (possibly edited) order and
+    // re-reserve them under a row lock (no-op for orders without ADR lines)
+    await adrSales.syncOrder(connection, approvalId, newPayload, { userId });
 
     await transactionApprovalModel.completeApprovalNotification(connection, approvalId, userId);
 
@@ -165,6 +170,9 @@ exports.approveSalesOrder = async (req, res) => {
         newPayload,
         approval.created_by,
       );
+
+      // Additional discount: reserved quantity -> used, linked to the posted sales lines
+      await adrSales.consumeOrder(connection, approvalId, { saleId: result.saleId, voucher_no: result.voucher_no, salesItemIds: result.salesItemIds }, userId);
 
       await transactionApprovalModel.updateApproval(connection, approval.id, {
         ...modificationData,

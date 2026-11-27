@@ -10,6 +10,9 @@
 //   MANAGE_ABS_SETTINGS  seasons (price list by crop, production plan, schemes, status), settings
 //   VIEW_ALL_ABS         see every booking
 const express = require("express");
+// Marketing APK features: automatic for department 2, assigned for other departments
+const PM = require("../../middleware/permission.middleware");
+const { APK } = require("../../utils/marketingAccess");
 const router = express.Router();
 const auth = require("../../middleware/auth.middleware");
 const upload = require("../../middleware/upload.middleware");
@@ -33,6 +36,9 @@ const activeUser = async (req, res, next) => {
   }
 };
 const settingsOnly = checkPermission("MANAGE_ABS_SETTINGS");
+// field booking actions: the Advance Booking APK permission, or any ABS office permission (web)
+const { CODES: ABS_CODES } = require("../../controllers/abs/absHelpers");
+const fieldBooking = PM.requireFeature(APK.ADVANCE_BOOKING, Object.values(ABS_CODES));
 
 router.use(auth, activeUser);
 
@@ -66,12 +72,12 @@ router.get("/seasons/:id/availability", bookings.getAvailability);
 
 // bookings
 router.get("/bookings", bookings.listBookings);
-router.post("/bookings", bookings.createBooking);
+router.post("/bookings", fieldBooking, bookings.createBooking);
 router.get("/bookings/:id", bookings.getBooking);
-router.put("/bookings/:id", bookings.updateBooking);
-router.delete("/bookings/:id", bookings.deleteBooking);
+router.put("/bookings/:id", fieldBooking, bookings.updateBooking);
+router.delete("/bookings/:id", fieldBooking, bookings.deleteBooking);
 router.get("/bookings/:id/history", bookings.getHistory);
-router.post("/bookings/:id/submit", bookings.submitBooking);
+router.post("/bookings/:id/submit", fieldBooking, bookings.submitBooking);
 router.post("/bookings/:id/approve", bookings.approveBooking);
 router.post("/bookings/:id/return", bookings.returnBooking);
 router.post("/bookings/:id/reject", bookings.rejectBooking);
@@ -81,7 +87,7 @@ router.post("/bookings/:id/close", bookings.closeBooking);
 router.post("/bookings/:id/items/:itemId/short-close", bookings.shortCloseItem);
 
 // advance payments, refunds
-router.post("/bookings/:id/payments", upload.single("proof_image"), payments.recordPayment);
+router.post("/bookings/:id/payments", fieldBooking, upload.single("proof_image"), payments.recordPayment);
 router.get("/payments", payments.listPayments);
 router.post("/payments/:paymentId/verify", payments.verifyPayment);
 router.post("/payments/:paymentId/bounce", payments.bouncePayment);

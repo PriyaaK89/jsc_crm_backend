@@ -5,6 +5,7 @@ const { uploadFileToMinio } = require("../../utils/fileUpload");
 const { getPresignedUrl } = require("../../utils/fileUpload");
 const salesModel = require("../../models/sales.model");
 const purchaseModal = require("../../models/purchaseTxnMaster.model");
+const adrSales = require("../../services/additional-discount/adrSalesIntegration");
 
 const addPresignedUrls = async (payload) => {
   if (!payload) { return payload; }
@@ -21,6 +22,7 @@ exports.createSalesApprovalRequest = async (req, res) => {
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();
+    let data; // was an undeclared (global) variable shared by concurrent requests
     // const data = req.body;
     //  let data;
     // try {
@@ -74,6 +76,10 @@ if (!customerLedger) {
   throw new Error("Customer ledger not found");
 }
 
+// Additional discount: check and price the lines that use an approved discount (no-op
+// without such lines), before the credit check so it sees the discounted total
+const adrPlan = await adrSales.prepare(connection, data, {});
+
 await salesModel.enforceSalesRules(
   connection,
   customerLedger,
@@ -106,6 +112,9 @@ let orderBillImage = null;
         current_status_message: `Pending at Junior Accountant ${config.junior_accountant_name}.`,
       },
     );
+
+    // Additional discount: hold the quantity for this order until it is posted or rejected
+    if (adrPlan.lines.length) await adrSales.reserve(connection, approvalId, adrPlan, employeeId);
 
     /* HISTORY */
 

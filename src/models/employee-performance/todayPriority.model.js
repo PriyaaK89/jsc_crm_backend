@@ -81,6 +81,7 @@ exports.getFollowUps = async (employeeId, today, lookbackDays = 7) => {
            AND v2.customer_id = v.customer_id
            AND v2.id > v.id
            AND DATE(v2.created_at) >= v.reminder_date
+           AND v2.verification_status <> 'NOT_VERIFIED'
        )
      ORDER BY
        (v.reminder_date = ?) DESC,

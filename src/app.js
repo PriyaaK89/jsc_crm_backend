@@ -107,6 +107,8 @@ const businessPlanRoute = require("../src/routes/business-plan/businessPlan.rout
 const advanceBookingRoute = require("../src/routes/abs/abs.routes");
 const cropCatalogRoute = require("../src/routes/crop-catalog/cropCatalog.routes");
 const additionalDiscountRoute = require("../src/routes/additional-discount/adr.routes");
+const leaveRequestRoute = require("../src/routes/leaveRequest.routes");
+const accountSubGroupRoute = require("../src/routes/accountSubGroup.routes");
 
 // Health check
 app.get('/', (req, res) => {
@@ -194,6 +196,8 @@ app.use("/business-plan", businessPlanRoute);
 app.use("/abs", advanceBookingRoute);
 app.use("/crop-catalog", cropCatalogRoute);
 app.use("/additional-discount", additionalDiscountRoute);
+app.use(leaveRequestRoute);
+app.use(accountSubGroupRoute);
 app.use( groupLocationTracking),
 
 

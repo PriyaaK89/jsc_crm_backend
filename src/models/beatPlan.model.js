@@ -726,7 +726,8 @@ const getVisitedCustomerIds = async (userId, date) => {
      WHERE user_id = ?
        AND created_at >= ?
        AND created_at < DATE_ADD(?, INTERVAL 1 DAY)
-       AND customer_id IS NOT NULL`,
+       AND customer_id IS NOT NULL
+       AND verification_status <> 'NOT_VERIFIED'`,
     [userId, date, date],
   );
   return rows.map((r) => r.customer_id);
@@ -786,10 +787,10 @@ const clearChangeRequestNotifications = async (requestId) => {
 
 // Notification categories of the bell (same table, told apart by the type prefix):
 //   ABS = Advance Booking (ABS_*), BP = Business Plan + target sheets (BP_*),
-//   ADR = Additional Discount (ADR_*),
+//   ADR = Additional Discount (ADR_*), LEAVE = leave requests (LEAVE_*),
 //   BEAT = everything else (beat plans, change / party requests).
 // `category` is optional everywhere: without it nothing changes.
-const NOTIFICATION_CATEGORIES = ["ABS", "BP", "ADR", "BEAT"];
+const NOTIFICATION_CATEGORIES = ["ABS", "BP", "ADR", "LEAVE", "BEAT"];
 const categoryWhere = (category) => {
   switch (String(category || "").toUpperCase()) {
     case "ABS":
@@ -798,9 +799,11 @@ const categoryWhere = (category) => {
       return { sql: " AND SUBSTR(type, 1, 3) = 'BP_'", params: [] };
     case "ADR":
       return { sql: " AND SUBSTR(type, 1, 4) = 'ADR_'", params: [] };
+    case "LEAVE":
+      return { sql: " AND SUBSTR(type, 1, 6) = 'LEAVE_'", params: [] };
     case "BEAT":
       return {
-        sql: " AND (type IS NULL OR (SUBSTR(type, 1, 4) <> 'ABS_' AND SUBSTR(type, 1, 3) <> 'BP_' AND SUBSTR(type, 1, 4) <> 'ADR_'))",
+        sql: " AND (type IS NULL OR (SUBSTR(type, 1, 4) <> 'ABS_' AND SUBSTR(type, 1, 3) <> 'BP_' AND SUBSTR(type, 1, 4) <> 'ADR_' AND SUBSTR(type, 1, 6) <> 'LEAVE_'))",
         params: [],
       };
     default:
@@ -821,14 +824,15 @@ const countUnreadNotifications = async (userId, { category } = {}) => {
 const countUnreadByCategory = async (userId) => {
   const [rows] = await db.query(
     `SELECT CASE WHEN SUBSTR(type, 1, 4) = 'ABS_' THEN 'ABS' WHEN SUBSTR(type, 1, 3) = 'BP_' THEN 'BP'
-                 WHEN SUBSTR(type, 1, 4) = 'ADR_' THEN 'ADR' ELSE 'BEAT' END AS category,
+                 WHEN SUBSTR(type, 1, 4) = 'ADR_' THEN 'ADR' WHEN SUBSTR(type, 1, 6) = 'LEAVE_' THEN 'LEAVE'
+                 ELSE 'BEAT' END AS category,
             COUNT(*) AS c
      FROM beat_notifications
      WHERE user_id = ? AND is_read = 0
      GROUP BY category`,
     [userId],
   );
-  const out = { ABS: 0, BP: 0, ADR: 0, BEAT: 0 };
+  const out = { ABS: 0, BP: 0, ADR: 0, LEAVE: 0, BEAT: 0 };
   for (const r of rows) out[r.category] = Number(r.c) || 0;
   return out;
 };
@@ -919,6 +923,7 @@ const getWeekBeatDays = async (planId, userId) => {
               WHERE v.user_id = ?
                 AND v.created_at >= d.plan_date
                 AND v.created_at <  DATE_ADD(d.plan_date, INTERVAL 1 DAY)
+                AND v.verification_status <> 'NOT_VERIFIED'
                 AND (
                   NOT EXISTS (SELECT 1 FROM beat_parties b1
                               WHERE b1.beat_id = d.beat_id)
@@ -942,7 +947,8 @@ const getVisitDates = async (userId, start, end) => {
      FROM visits
      WHERE user_id = ?
        AND created_at >= ?
-       AND created_at <  DATE_ADD(?, INTERVAL 1 DAY)`,
+       AND created_at <  DATE_ADD(?, INTERVAL 1 DAY)
+       AND verification_status <> 'NOT_VERIFIED'`,
     [userId, start, end],
   );
   return rows.map((r) => r.d);

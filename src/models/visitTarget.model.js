@@ -71,6 +71,7 @@ exports.getVisitStats = async (userIds, type) => {
 
   WHERE v.user_id IN (${userIds.map(() => "?").join(",")})
   AND ${dateFilter}
+  AND v.verification_status <> 'NOT_VERIFIED'
 
   GROUP BY v.user_id, u.name, jr.name `,
     userIds,

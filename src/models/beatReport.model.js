@@ -80,6 +80,7 @@ const getVisitsByUserDate = async (userIds, start, end) => {
      FROM visits v
      WHERE v.user_id IN (?)
        AND ${IST_DAY("v.created_at")} BETWEEN ? AND ?
+       AND v.verification_status <> 'NOT_VERIFIED'
      GROUP BY v.user_id, d`,
     [userIds, start, end],
   );
@@ -214,6 +215,7 @@ const getApprovedDays = async ({ planOwnerIds = null, beatOwnerIds = null, start
             ON v.user_id = pd.user_id
            AND v.customer_id = bp.customer_id
            AND ${IST_DAY("v.created_at")} = pd.plan_date
+           AND v.verification_status <> 'NOT_VERIFIED'
      GROUP BY pd.beat_id, pd.beat_name, pd.user_id, pd.user_name, pd.plan_date`,
     params,
   );
@@ -227,7 +229,8 @@ const getTodayVisitSplit = async (userId, date, beatId) => {
             COUNT(DISTINCT CASE WHEN bp.id IS NOT NULL THEN v.customer_id END) AS in_beat
      FROM visits v
      LEFT JOIN beat_parties bp ON bp.customer_id = v.customer_id AND bp.beat_id = ?
-     WHERE v.user_id = ? AND ${IST_DAY("v.created_at")} = ?`,
+     WHERE v.user_id = ? AND ${IST_DAY("v.created_at")} = ?
+       AND v.verification_status <> 'NOT_VERIFIED'`,
     [beatId || 0, userId, date],
   );
   return {
@@ -277,6 +280,7 @@ const getLastVisitDates = async (customerIds) => {
     `SELECT customer_id, DATE_FORMAT(MAX(created_at), '%Y-%m-%d') AS last_visit
      FROM visits
      WHERE customer_id IN (?)
+       AND verification_status <> 'NOT_VERIFIED'
      GROUP BY customer_id`,
     [customerIds],
   );

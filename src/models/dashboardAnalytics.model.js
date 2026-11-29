@@ -254,14 +254,14 @@ exports.getVisits = async ({ from, to, userIds }) => {
     db.query(
       `SELECT DATE_FORMAT(v.created_at, '${BUCKET_FORMAT[granularity]}') AS bucket, COUNT(*) AS visits
        FROM visits v
-       WHERE v.created_at >= ? AND v.created_at < DATE_ADD(?, INTERVAL 1 DAY)${visitScope.sql}
+       WHERE v.created_at >= ? AND v.created_at < DATE_ADD(?, INTERVAL 1 DAY) AND v.verification_status <> 'NOT_VERIFIED'${visitScope.sql}
        GROUP BY bucket`,
       [from, to, ...visitScope.params]
     ),
     db.query(
       `SELECT COALESCE(v.visit_outcome, 'not_recorded') AS outcome_name, COUNT(*) AS count
        FROM visits v
-       WHERE v.created_at >= ? AND v.created_at < DATE_ADD(?, INTERVAL 1 DAY)${visitScope.sql}
+       WHERE v.created_at >= ? AND v.created_at < DATE_ADD(?, INTERVAL 1 DAY) AND v.verification_status <> 'NOT_VERIFIED'${visitScope.sql}
        GROUP BY outcome_name
        ORDER BY count DESC`,
       [from, to, ...visitScope.params]
@@ -269,7 +269,7 @@ exports.getVisits = async ({ from, to, userIds }) => {
     db.query(
       `SELECT COALESCE(v.visit_type, 'other') AS type_name, COUNT(*) AS count
        FROM visits v
-       WHERE v.created_at >= ? AND v.created_at < DATE_ADD(?, INTERVAL 1 DAY)${visitScope.sql}
+       WHERE v.created_at >= ? AND v.created_at < DATE_ADD(?, INTERVAL 1 DAY) AND v.verification_status <> 'NOT_VERIFIED'${visitScope.sql}
        GROUP BY type_name
        ORDER BY count DESC`,
       [from, to, ...visitScope.params]
@@ -282,7 +282,8 @@ exports.getVisits = async ({ from, to, userIds }) => {
                WHERE v.user_id = a.employee_id
                  AND v.visit_type = d.visit_type
                  AND v.created_at >= a.period_start
-                 AND v.created_at < DATE_ADD(a.period_end, INTERVAL 1 DAY)) AS achieved
+                 AND v.created_at < DATE_ADD(a.period_end, INTERVAL 1 DAY)
+                 AND v.verification_status <> 'NOT_VERIFIED') AS achieved
        FROM visit_target_assignments a
        INNER JOIN visit_target_assignment_details d ON d.assignment_id = a.id
        INNER JOIN users u ON u.id = a.employee_id

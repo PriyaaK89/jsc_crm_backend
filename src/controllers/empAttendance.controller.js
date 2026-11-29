@@ -7,6 +7,12 @@ const { uploadFileToMinio, getPresignedUrl } = require("../utils/fileUpload");
 const userModal = require("../models/user.model")
 const Holiday = require("../models/companyHoliday.model");
 const beatAttendance = require("./beatAttendance.controller");
+const { parsePoint, isTruthyFlag } = require("../utils/geo");
+
+// Odometer readings are exactly six digits (leading zeros allowed, e.g. "012345").
+const ODOMETER_RE = /^\d{6}$/;
+const hasValue = (v) => v !== undefined && v !== null && String(v).trim() !== "" &&
+  String(v).trim() !== "null" && String(v).trim() !== "undefined";
 
 const generateDailySalaryInternal = async (employeeId, date) => {
   const user = await SalaryDaily.getUserSalaryInfo(employeeId);
@@ -362,52 +368,36 @@ const getEmployeeDepartmentId = async (employeeId) => {
 
 exports.markAttendance = async (req, res) => {
   try {
-    const { employee_id, status } = req.body;
+    const { status } = req.body;
 
-    if (!employee_id || !status) { return res.status(400).json({ message: "Required fields missing" }); }
+    // Attendance is always marked for the logged-in employee (from the token). An
+    // employee_id in the body is never trusted: if it names somebody else the request is refused.
+    const employee_id = Number(req.user && req.user.id);
+    if (!employee_id) { return res.status(401).json({ message: "Invalid or expired token" }); }
+    if (hasValue(req.body.employee_id) && Number(req.body.employee_id) !== employee_id) {
+      return res.status(403).json({ message: "You can mark attendance only for yourself" });
+    }
+
+    if (!status) { return res.status(400).json({ message: "Required fields missing" }); }
 
     // await autoClosePreviousDay(employee_id);
     const todayAttendance = await Attendance.getTodayAttendance(employee_id);
 
+    /* ======================= LEAVE ======================= */
+    // Leave can no longer be marked directly: it is applied as a leave request
+    // (POST /leave-requests) and recorded in attendance only when it is approved.
     if (status === "leave") {
-      if (!req.body.leave_reason) {
-        return res.status(400).json({ message: "Leave reason required" });
-      }
-
-      if (todayAttendance) {
-        return res.status(400).json({ message: "Attendance already marked" });
-      }
-
-       await Attendance.createAttendance([
-    employee_id,
-    "leave",
-    "leave",
-    null, // work_type
-    null, // field_work_type
-    null, // travel_mode
-    null, // vehicle_type
-    null, // public_transport
-    null, // odometer
-    null, // visit_location
-    null, // district
-    null, // route
-    null, // check_in_time
-    null, // check_in_latitude
-    null, // check_in_longitude
-    null, // check_in_accuracy
-    null, // check_in_device
-    req.body.leave_reason,
-  ]);
-
-      await generateDailySalaryInternal(
-        employee_id,
-        new Date().toISOString().split("T")[0],
-      );
-      return res.json({ message: "Leave marked successfully" });
+      return res.status(400).json({
+        message: "Leave cannot be marked directly. Please apply for leave from Attendance > Leave; it is recorded once it is approved.",
+        code: "LEAVE_REQUEST_REQUIRED",
+      });
     }
 
     /* ======================= PRESENT ======================= */
     if (status === "present") {
+      if (todayAttendance && todayAttendance.status === "leave") {
+        return res.status(400).json({ message: "You are on approved leave today, so attendance cannot be marked." });
+      }
       if (todayAttendance) { return res.status(400).json({ message: "Attendance already marked" }); }
 
       const loginTime = await userModal.getEmployeeLoginTime(employee_id);
@@ -452,6 +442,24 @@ exports.markAttendance = async (req, res) => {
       if (work_type === "field" && travel_mode === "private" && !odometer_reading) {
         return res.status(400).json({ message: "Odometer reading required" });
       }
+      if (hasValue(odometer_reading) && !ODOMETER_RE.test(String(odometer_reading).trim())) {
+        return res.status(400).json({ message: "Odometer reading must be exactly 6 digits (for example 012345)", code: "ODOMETER_INVALID" });
+      }
+
+      // Current GPS position is mandatory; a mocked (fake-GPS) location is refused
+      const checkInPoint = parsePoint(check_in_latitude, check_in_longitude);
+      if (!checkInPoint) {
+        return res.status(400).json({
+          message: "Your current location could not be captured. Please turn on GPS, allow location access and try again. Attendance cannot be submitted without your location.",
+          code: "LOCATION_REQUIRED",
+        });
+      }
+      if (isTruthyFlag(req.body.check_in_is_mocked)) {
+        return res.status(400).json({
+          message: "Your phone is using a mock (fake) location. Turn off any fake-GPS app or mock location setting and try again.",
+          code: "MOCK_LOCATION",
+        });
+      }
 
       // ---- beat chosen in "Visit / Working Area" (field work only) ----
       // beat_id sent      -> must be today's planned / assigned beat of this employee
@@ -487,13 +495,13 @@ exports.markAttendance = async (req, res) => {
     travel_mode,
     vehicle_type,
     public_transport,
-    odometer_reading,
+    hasValue(odometer_reading) ? String(odometer_reading).trim() : odometer_reading,
     visit_location,
     district,
     route,
     new Date(),          // check_in_time
-    check_in_latitude || null,
-    check_in_longitude || null,
+    checkInPoint.lat,
+    checkInPoint.lng,
     check_in_accuracy || null,
     check_in_device || null,
     null, 
@@ -550,6 +558,35 @@ exports.markAttendance = async (req, res) => {
       ) {
         return res.status(400).json({ message: "Odometer reading required" });
       }
+      if (hasValue(day_over_odometer_reading)) {
+        const endReading = String(day_over_odometer_reading).trim();
+        if (!ODOMETER_RE.test(endReading)) {
+          return res.status(400).json({ message: "Odometer reading must be exactly 6 digits (for example 012345)", code: "ODOMETER_INVALID" });
+        }
+        const startReading = todayAttendance.odometer_reading;
+        if (hasValue(startReading) && /^\d+$/.test(String(startReading).trim()) &&
+            Number(endReading) < Number(String(startReading).trim())) {
+          return res.status(400).json({
+            message: `Ending odometer reading (${endReading}) cannot be less than the starting reading (${String(startReading).trim()}).`,
+            code: "ODOMETER_LESS_THAN_START",
+          });
+        }
+      }
+
+      // Current GPS position is mandatory; a mocked (fake-GPS) location is refused
+      const dayOverPoint = parsePoint(day_over_latitude, day_over_longitude);
+      if (!dayOverPoint) {
+        return res.status(400).json({
+          message: "Your current location could not be captured. Please turn on GPS, allow location access and try again. Day Over cannot be submitted without your location.",
+          code: "LOCATION_REQUIRED",
+        });
+      }
+      if (isTruthyFlag(req.body.day_over_is_mocked)) {
+        return res.status(400).json({
+          message: "Your phone is using a mock (fake) location. Turn off any fake-GPS app or mock location setting and try again.",
+          code: "MOCK_LOCATION",
+        });
+      }
 
       if (!req.files?.day_over_selfie) {
         return res.status(400).json({ message: "Day over selfie required", });
@@ -575,7 +612,9 @@ exports.markAttendance = async (req, res) => {
 
       if (todayAttendance.work_type === "field") {
         const [visitRows] = await db.query(
-          `SELECT COUNT(*) as total  FROM visits  WHERE user_id = ?  AND DATE(created_at) = CURDATE()`,
+          // Not Verified visits do not count towards the 4-visit minimum
+          `SELECT COUNT(*) as total  FROM visits  WHERE user_id = ?  AND DATE(created_at) = CURDATE()
+             AND verification_status <> 'NOT_VERIFIED'`,
           [employee_id],
         );
 
@@ -601,10 +640,10 @@ exports.markAttendance = async (req, res) => {
         workingMinutes,
         unit,
         late,
-          day_over_odometer_reading,
+          hasValue(day_over_odometer_reading) ? String(day_over_odometer_reading).trim() : day_over_odometer_reading,
     day_over_location,
-    day_over_latitude || null,
-    day_over_longitude || null,
+    dayOverPoint.lat,
+    dayOverPoint.lng,
     day_over_accuracy || null,
     day_over_device || null,
     todayAttendance.id,

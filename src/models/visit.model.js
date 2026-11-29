@@ -43,6 +43,12 @@ if (filters.user_ids && filters.user_ids.length > 0) {
     params.push(filters.from_date, filters.to_date);
   }
 
+  // NEW: verification filter (PENDING / VERIFIED / NOT_VERIFIED); without it every visit is listed
+  if (["PENDING", "VERIFIED", "NOT_VERIFIED"].includes(String(filters.verification_status || "").toUpperCase())) {
+    baseQuery += " AND v.verification_status = ?";
+    params.push(String(filters.verification_status).toUpperCase());
+  }
+
   //  SEARCH FILTER (MAIN PART)
   if (filters.search) {
     baseQuery += `
@@ -88,6 +94,13 @@ if (filters.user_ids && filters.user_ids.length > 0) {
 ) AS created_at,
 v.visit_start_time,
 v.visit_duration_seconds,
+      v.latitude,
+      v.longitude,
+      v.verification_status,
+      v.verification_remarks,
+      v.verified_by,
+      vb.name AS verified_by_name,
+      DATE_FORMAT(v.verified_at, '%Y-%m-%d %H:%i:%s') AS verified_at,
 
       c.name AS customer_name,
       c.firm_name,
@@ -98,7 +111,7 @@ v.visit_duration_seconds,
       c.district,
       c.pincode
 
-    ${baseQuery}
+    ${baseQuery.replace(" WHERE 1=1", " LEFT JOIN users vb ON vb.id = v.verified_by WHERE 1=1")}
     ORDER BY v.id DESC
     LIMIT ? OFFSET ?
   `;
@@ -109,10 +122,11 @@ v.visit_duration_seconds,
 };
 
 exports.getVisitReportSummary = async (filters) => {
+  // Not Verified visits are left out of this report's counts
   let baseQuery = ` FROM visits v
     LEFT JOIN customers c ON v.customer_id = c.id
     LEFT JOIN users u ON v.user_id = u.id
-    WHERE 1=1 `;
+    WHERE 1=1 AND v.verification_status <> 'NOT_VERIFIED' `;
 
   const params = [];
 
@@ -238,7 +252,7 @@ exports.getHierarchyVisitSummary = async (filters) => {
 
     FROM users u
     JOIN job_roles jr ON jr.id = u.job_role_id
-    LEFT JOIN visits v ON v.user_id = u.id ${rangeJoinClause}
+    LEFT JOIN visits v ON v.user_id = u.id AND v.verification_status <> 'NOT_VERIFIED' ${rangeJoinClause}
 
     WHERE u.id IN ( ${filters.user_ids.map(() => "?").join(",")} )
   `;
@@ -276,6 +290,7 @@ exports.getUserVisitDetails = async (userId, fromDate, toDate) => {
       v.id,  CONVERT_TZ(v.created_at, @@session.time_zone, '+05:30'),
   '%Y-%m-%dT%H:%i:%s+05:30'
 ) AS created_at, v.visit_type, v.customer_type, v.visit_purpose, v.comment, v.reminder_date, v.image_path,
+      v.verification_status, v.verification_remarks,
       u.id AS user_id, u.name AS employee_name, u.contact_no,
       c.id AS customer_id, c.name AS customer_name, c.firm_name, c.contact_number, c.address, c.area, c.district, c.pincode
     FROM visits v
@@ -337,7 +352,8 @@ exports.getMonthlySummary = async (userId, year, month) => {
       SUM(CASE WHEN visit_outcome = 'order_received' THEN 1 ELSE 0 END) AS orders_from_visits,
       SUM(CASE WHEN customer_type = 'new' THEN 1 ELSE 0 END) AS new_customers
      FROM visits
-     WHERE user_id = ? AND YEAR(created_at) = ? AND MONTH(created_at) = ?`,
+     WHERE user_id = ? AND YEAR(created_at) = ? AND MONTH(created_at) = ?
+       AND verification_status <> 'NOT_VERIFIED'`,
     [userId, year, month]
   );
   return rows[0];
@@ -397,6 +413,7 @@ exports.getFollowUpVisits = async (filters) => {
       WHERE x.user_id = v.user_id
         AND x.customer_id = v.customer_id
         AND x.id > v.id
+        AND x.verification_status <> 'NOT_VERIFIED'
     )
     WHERE v.visit_outcome = 'follow_up_required'
   `;
@@ -618,3 +635,53 @@ exports.getFollowUpVisits = async (filters) => {
 
 //   return rows;
 // };
+
+// ---------------------------------------------------------------------
+// NEW: duplicate-visit checks (visit.controller createVisit). "Today" is the same
+// calendar day the rest of the visit code uses (created_at on CURDATE()); uses the
+// existing idx_visits_user_created / idx_visits_user_cust indexes.
+// ---------------------------------------------------------------------
+const TODAY_RANGE = "v.created_at >= CURDATE() AND v.created_at < DATE_ADD(CURDATE(), INTERVAL 1 DAY)";
+
+exports.findTodayVisitForCustomer = async (userId, customerId) => {
+  const [rows] = await db.query(
+    `SELECT v.id, DATE_FORMAT(v.created_at, '%Y-%m-%d %H:%i:%s') AS created_at,
+            COALESCE(NULLIF(c.firm_name, ''), c.name) AS party_name
+     FROM visits v
+     LEFT JOIN customers c ON c.id = v.customer_id
+     WHERE v.user_id = ? AND v.customer_id = ? AND ${TODAY_RANGE}
+     ORDER BY v.id ASC
+     LIMIT 1`,
+    [userId, customerId]
+  );
+  return rows[0] || null;
+};
+
+// distributor visits are stored against the customers row that mirrors the ledger
+exports.findTodayVisitForDistributorLedger = async (userId, ledgerId) => {
+  const [rows] = await db.query(
+    `SELECT v.id, DATE_FORMAT(v.created_at, '%Y-%m-%d %H:%i:%s') AS created_at,
+            COALESCE(NULLIF(c.firm_name, ''), c.name) AS party_name
+     FROM visits v
+     INNER JOIN customers c ON c.id = v.customer_id
+     WHERE v.user_id = ? AND c.type = 'distributor' AND c.distributor_ledger_id = ? AND ${TODAY_RANGE}
+     ORDER BY v.id ASC
+     LIMIT 1`,
+    [userId, ledgerId]
+  );
+  return rows[0] || null;
+};
+
+// every GPS point this employee submitted today (distance is worked out in JS)
+exports.getTodayVisitPointsOfUser = async (userId) => {
+  const [rows] = await db.query(
+    `SELECT v.id, v.latitude, v.longitude, DATE_FORMAT(v.created_at, '%Y-%m-%d %H:%i:%s') AS created_at,
+            COALESCE(NULLIF(c.firm_name, ''), c.name) AS party_name
+     FROM visits v
+     LEFT JOIN customers c ON c.id = v.customer_id
+     WHERE v.user_id = ? AND ${TODAY_RANGE}
+       AND v.latitude IS NOT NULL AND v.longitude IS NOT NULL`,
+    [userId]
+  );
+  return rows;
+};

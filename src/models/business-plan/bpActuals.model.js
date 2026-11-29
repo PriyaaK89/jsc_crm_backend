@@ -584,6 +584,7 @@ const getEmployeeActivityMonthly = async (userId, from, to) => {
        WHERE v.user_id = ?
          AND COALESCE(v.visit_start_time, v.created_at) >= ?
          AND COALESCE(v.visit_start_time, v.created_at) < DATE_ADD(?, INTERVAL 1 DAY)
+         AND v.verification_status <> 'NOT_VERIFIED'
        GROUP BY ym, v.visit_type`,
       [userId, from, to],
     ),

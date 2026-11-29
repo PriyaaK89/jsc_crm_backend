@@ -265,7 +265,7 @@ const findLedgerByName = async (ledger_name) => {
 };
 
 const getLedgersModel = async (filters, limit, offset) => {
-  const { search, group_id, state, activate_interest_calculation, } = filters;
+  const { search, group_id, sub_group_id, state, activate_interest_calculation, } = filters;
 
   let whereConditions = [];
   let queryParams = [];
@@ -301,6 +301,14 @@ const getLedgersModel = async (filters, limit, offset) => {
     queryParams.push(group_id);
   }
 
+  // NEW: ledger sub-group filter ("none" = ledgers without a sub-group)
+  if (sub_group_id === "none") {
+    whereConditions.push(`l.sub_group_id IS NULL`);
+  } else if (sub_group_id) {
+    whereConditions.push(`l.sub_group_id = ?`);
+    queryParams.push(sub_group_id);
+  }
+
   if (state) {
     whereConditions.push(`l.state = ?`);
     queryParams.push(state);
@@ -327,6 +335,8 @@ const getLedgersModel = async (filters, limit, offset) => {
       l.ledger_name,
       l.group_id,
       ag.group_name,
+      l.sub_group_id,
+      sg.sub_group_name,
 
       l.employee_under,
 
@@ -451,6 +461,7 @@ const getLedgersModel = async (filters, limit, offset) => {
     FROM ledgers l
 
     LEFT JOIN account_groups ag ON ag.id = l.group_id
+    LEFT JOIN account_sub_groups sg ON sg.id = l.sub_group_id
     LEFT JOIN ledger_bank_details lbd ON lbd.ledger_id = l.id
     LEFT JOIN ledger_other_details lod ON lod.ledger_id = l.id
 
@@ -466,7 +477,7 @@ const getLedgersModel = async (filters, limit, offset) => {
 };
 const getLedgerCountModel = async (filters) => {
 
-  const { search, group_id, state, activate_interest_calculation, } = filters;
+  const { search, group_id, sub_group_id, state, activate_interest_calculation, } = filters;
 
   let whereConditions = [];
   let queryParams = [];
@@ -480,6 +491,14 @@ const getLedgerCountModel = async (filters) => {
   if (group_id) {
     whereConditions.push(`l.group_id = ?`);
     queryParams.push(group_id);
+  }
+
+  // NEW: ledger sub-group filter ("none" = ledgers without a sub-group)
+  if (sub_group_id === "none") {
+    whereConditions.push(`l.sub_group_id IS NULL`);
+  } else if (sub_group_id) {
+    whereConditions.push(`l.sub_group_id = ?`);
+    queryParams.push(sub_group_id);
   }
 
   if (state) {
@@ -522,6 +541,8 @@ const getLedgerByIdModel = async (connection,id) => {
       l.ledger_name,
       l.group_id,
       ag.group_name,
+      l.sub_group_id,
+      sg.sub_group_name,
       l.employee_under,
       u.name AS employee_under_name,
       l.opening_balance,
@@ -603,6 +624,7 @@ const getLedgerByIdModel = async (connection,id) => {
     FROM ledgers l
 
     LEFT JOIN account_groups ag ON ag.id = l.group_id
+    LEFT JOIN account_sub_groups sg ON sg.id = l.sub_group_id
     LEFT JOIN users u ON u.id = l.employee_under
     LEFT JOIN geo_states gs ON gs.id = l.state_id
     LEFT JOIN geo_districts gd ON gd.id = l.district_id

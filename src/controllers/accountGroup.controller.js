@@ -1,5 +1,6 @@
 const { createAccountGroup, findGroupByName, getAllGroups, getGroupById, updateAccountGroup,
   deleteAccountGroup,} = require("../models/accountGroup.model");
+const SubGroup = require("../models/accountSubGroup.model");
 
 const isValidBoolean = (value) => {
   return value === 0 || value === 1;
@@ -71,6 +72,14 @@ const createGroup = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Group already exists",
+      });
+    }
+
+    // NEW: group and sub-group names are unique across the whole tree (Tally style)
+    if (await SubGroup.findSubGroupByName(group_name.trim())) {
+      return res.status(400).json({
+        success: false,
+        message: "A sub-group with this name already exists",
       });
     }
 
@@ -281,6 +290,14 @@ const updateGroup = async (req, res) => {
       });
     }
 
+    // NEW: group and sub-group names are unique across the whole tree (Tally style)
+    if (await SubGroup.findSubGroupByName(group_name.trim())) {
+      return res.status(400).json({
+        success: false,
+        message: "A sub-group with this name already exists",
+      });
+    }
+
     // PARENT GROUP VALIDATION
     if (parent_group_id) {
 
@@ -347,6 +364,15 @@ const deleteGroup = async (req, res) => {
       return res.status(404).json({
         success: false,
         message: "Group not found",
+      });
+    }
+
+    // NEW: a group that still has ledger sub-groups cannot be deleted (they would be orphaned)
+    const subGroupCount = await SubGroup.countForGroup(id);
+    if (subGroupCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `This group has ${subGroupCount} sub-group(s). Delete or move them first.`,
       });
     }
 

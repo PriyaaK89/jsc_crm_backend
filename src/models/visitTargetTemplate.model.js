@@ -707,6 +707,7 @@ exports.getAssignmentProgress = async (assignmentId) => {
       FROM ${ACHIEVED_VISITS_TABLE}
       WHERE user_id = ?
         AND DATE(created_at) BETWEEN ? AND ?
+        AND verification_status <> 'NOT_VERIFIED'
       GROUP BY visit_type
     `,
     [assignment.employee_id, assignment.period_start, assignment.period_end]

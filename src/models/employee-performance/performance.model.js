@@ -93,6 +93,7 @@ exports.getVisitCountsByDay = async (userIds, start, end) => {
      WHERE user_id IN (?)
        AND created_at >= ?
        AND created_at < DATE_ADD(?, INTERVAL 1 DAY)
+       AND verification_status <> 'NOT_VERIFIED'
      GROUP BY user_id, d`,
     [userIds, start, end]
   );
@@ -144,6 +145,7 @@ exports.getVisitTargetTotals = async (userIds, start, end) => {
        ON v.user_id = a.employee_id
       AND v.created_at >= a.period_start
       AND v.created_at < DATE_ADD(LEAST(a.period_end, CAST(? AS DATE)), INTERVAL 1 DAY)
+      AND v.verification_status <> 'NOT_VERIFIED'
       AND EXISTS (
         SELECT 1 FROM visit_target_assignment_details d
         WHERE d.assignment_id = a.id AND d.visit_type = v.visit_type
@@ -189,6 +191,7 @@ exports.getFollowUpStats = async (userIds, start, end, today) => {
                     AND v2.id > v.id
                     AND DATE(v2.created_at) > DATE(v.created_at)
                     AND DATE(v2.created_at) <= v.reminder_date
+                    AND v2.verification_status <> 'NOT_VERIFIED'
                 )
               ) THEN 1 ELSE 0 END AS closed_on_time
        FROM visits v
@@ -221,6 +224,7 @@ exports.getOpenFollowUps = async (userId, from, to) => {
            AND v2.customer_id = v.customer_id
            AND v2.id > v.id
            AND DATE(v2.created_at) > DATE(v.created_at)
+           AND v2.verification_status <> 'NOT_VERIFIED'
        )`,
     [userId, from, to]
   );

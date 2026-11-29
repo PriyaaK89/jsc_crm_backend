@@ -4,6 +4,7 @@ const { createDistributor, insertPartners, insertCompanies, insertDocuments,
   updateDistributor, deletePartners, deleteCompanies,
   getRelatedData, deleteDistributor} = require("../models/distributor.model");
 const { uploadFileToMinio, getPresignedUrl } = require("../utils/fileUpload");
+const { parsePoint, isTruthyFlag, toNumberOrNull } = require("../utils/geo");
 
 
 exports.createDistributor = async (req, res) => {
@@ -78,6 +79,31 @@ exports.createDistributor = async (req, res) => {
     const fundTypes = ["own_funds", "loan", "investment"];
     distributorData.created_by = userId;
     distributorData.created_by_name = userName;
+
+    // NEW: GPS of the distributor's place.
+    // Mandatory for onboarding from the APK (the app sends location_source = APK);
+    // optional for entries made in the React dashboard (an office user is not at the shop).
+    const locationSource = String(body.location_source || "").trim().toUpperCase() === "APK" ? "APK" : "WEB";
+    const distributorPoint = parsePoint(body.latitude, body.longitude);
+    const sentAnyCoordinate = toNumberOrNull(body.latitude) !== null || toNumberOrNull(body.longitude) !== null;
+    if (locationSource === "APK") {
+      if (!distributorPoint) {
+        throw new Error("Distributor location is required. Please tap 'Capture Location' at the distributor's place and try again.");
+      }
+      if (isTruthyFlag(body.is_mock_location)) {
+        throw new Error("Your phone is using a mock (fake) location. Turn off any fake-GPS app and capture the location again.");
+      }
+    } else if (sentAnyCoordinate && !distributorPoint) {
+      throw new Error("Invalid distributor location (latitude / longitude)");
+    }
+    if (distributorPoint) {
+      const accuracy = toNumberOrNull(body.location_accuracy);
+      distributorData.latitude = distributorPoint.lat;
+      distributorData.longitude = distributorPoint.lng;
+      distributorData.location_accuracy = accuracy !== null && accuracy >= 0 && accuracy < 1000000 ? accuracy : null;
+      distributorData.location_captured_at = new Date();
+      distributorData.location_source = locationSource;
+    }
 
     if (
       distributorData.gst_type &&

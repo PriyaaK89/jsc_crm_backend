@@ -96,7 +96,8 @@ exports.getVisitsTodayCount = async (userId) => {
     `SELECT COUNT(*) AS c FROM visits
      WHERE user_id = ?
        AND created_at >= CURDATE()
-       AND created_at < DATE_ADD(CURDATE(), INTERVAL 1 DAY)`,
+       AND created_at < DATE_ADD(CURDATE(), INTERVAL 1 DAY)
+       AND verification_status <> 'NOT_VERIFIED'`,
     [userId]
   );
   return Number(row.c) || 0;

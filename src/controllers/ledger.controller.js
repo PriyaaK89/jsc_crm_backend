@@ -5,6 +5,7 @@ const {
   deleteLedgerModel, getLedgerDropdownModel, reassignLedgerEmployeeModel, getCurrentLedgerBalance, getMyAssignedLedgersModel, getLedgerWhatsappData
 } = require("../models/ledger.model");
 const { getGroupById } = require("../models/accountGroup.model");
+const SubGroup = require("../models/accountSubGroup.model");
 const db = require("../config/db");
 const whatsappService = require("../services/whatsapp.service");
 const companyConfig = require("../config/company");
@@ -107,6 +108,12 @@ const createLedgerController = async (req, res) => {
       });
     }
 
+    // NEW: optional sub-group; it must belong to the selected account group
+    const { subGroupId, error: subGroupError } = await SubGroup.resolveForLedger(group_id, req.body.sub_group_id);
+    if (subGroupError) {
+      return res.status(400).json({ success: false, message: subGroupError });
+    }
+
     // Boolean field validation
     const booleanFields = [
       maintain_bill_by_bill,
@@ -199,6 +206,10 @@ const createLedgerController = async (req, res) => {
       created_by: req.user?.id || null,
     });
 
+    if (subGroupId) {
+      await SubGroup.setLedgerSubGroup(ledgerId, subGroupId);
+    }
+
     // --- Bank Details ---
 
     if (bank_details) {
@@ -287,7 +298,7 @@ const createLedgerController = async (req, res) => {
 
 const getLedgers = async (req, res) => {
   try {
-    let { page = 1, limit = 10, search = "", group_id, state, activate_interest_calculation } = req.query;
+    let { page = 1, limit = 10, search = "", group_id, sub_group_id, state, activate_interest_calculation } = req.query;
 
     page = parseInt(page);
     limit = parseInt(limit);
@@ -297,6 +308,7 @@ const getLedgers = async (req, res) => {
     const filters = {
       search,
       group_id,
+      sub_group_id,
       state,
       activate_interest_calculation,
     };
@@ -312,6 +324,8 @@ const getLedgers = async (req, res) => {
         id: row.group_id,
         name: row.group_name,
       },
+
+      sub_group: row.sub_group_id ? { id: row.sub_group_id, name: row.sub_group_name } : null,
 
       basic_details: {
         employee_under: row.employee_under,
@@ -516,8 +530,30 @@ const updateLedgerController = async (req, res) => {
       });
     }
 
+    // NEW: sub-group. The effective account group is the one being saved (or the current one).
+    // sub_group_id given -> validated against that group; group changed without a sub-group
+    // -> the old sub-group (which belongs to the old group) is cleared.
+    const effectiveGroupId = ledger && ledger.group_id !== undefined ? ledger.group_id : existingLedger.group_id;
+    const subGroupRaw = req.body.sub_group_id !== undefined
+      ? req.body.sub_group_id
+      : (ledger && ledger.sub_group_id !== undefined ? ledger.sub_group_id : undefined);
+    let nextSubGroupId; // undefined = unchanged
+    if (subGroupRaw !== undefined) {
+      const { subGroupId, error: subGroupError } = await SubGroup.resolveForLedger(effectiveGroupId, subGroupRaw);
+      if (subGroupError) {
+        await connection.rollback();
+        return res.status(400).json({ success: false, message: subGroupError });
+      }
+      nextSubGroupId = subGroupId;
+    } else if (existingLedger.sub_group_id && Number(effectiveGroupId) !== Number(existingLedger.group_id)) {
+      nextSubGroupId = null;
+    }
+
     if (ledger) {
       await updateLedgerModel(connection, id, ledger);
+    }
+    if (nextSubGroupId !== undefined) {
+      await connection.query(`UPDATE ledgers SET sub_group_id = ? WHERE id = ?`, [nextSubGroupId, id]);
     }
     // geo omitted -> unchanged | geo: null (or no ids) -> cleared | geo: {...} -> replaced
     if (geo !== undefined) {

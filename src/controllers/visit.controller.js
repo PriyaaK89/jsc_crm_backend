@@ -8,6 +8,16 @@ const { getUsersByLevelAndHierarchy } = require("../models/rollingUser.model");
 const whatsappService = require("../services/whatsapp.service");
 const attendanceModel = require("../models/empAttendance.model");
 const beatAttendance = require("./beatAttendance.controller");
+const { parsePoint, distanceMeters, isTruthyFlag, visitDuplicateRadius, formatMeters } = require("../utils/geo");
+const { acquireNamedLock } = require("../utils/namedLock");
+
+// "2026-11-28 14:05:09" (or a Date) -> "2:05 PM"; used in duplicate-visit messages
+const shortTime = (value) => {
+  const m = String(value || "").match(/(\d{2}):(\d{2})/);
+  if (!m) return "";
+  const h = Number(m[1]);
+  return `${h % 12 === 0 ? 12 : h % 12}:${m[2]} ${h >= 12 ? "PM" : "AM"}`;
+};
 
 const validPurposes = [
   "new_dist_planning", "sales_order", "sales_return", "collection", "others",
@@ -73,9 +83,10 @@ const isPastVisitCutoff = () => {
 };
 
 exports.createVisit = async (req, res) => {
+  let releaseVisitLock = null;
   try {
     const {
-      user_id, visit_type, customer_type, customer_id,
+      visit_type, customer_type, customer_id,
       name, firm_name, firm_address, contact_number, alt_contact_number, gst_number,
       address, area, town, state, district, pincode, father_name,
       visit_purpose, visit_outcome, comment,
@@ -90,6 +101,18 @@ exports.createVisit = async (req, res) => {
       new_retailer_district, new_retailer_pincode,
       new_retailer_distributor_ledger_id
     } = req.body;
+
+    // The visit always belongs to the logged-in employee (from the token). A user_id in
+    // the request body is never trusted: if it names somebody else the request is refused.
+    const user_id = Number(req.user && req.user.id);
+    if (!user_id) {
+      return res.status(401).json({ success: false, message: "Invalid or expired token" });
+    }
+    const bodyUserId = req.body.user_id;
+    if (bodyUserId !== undefined && bodyUserId !== null && String(bodyUserId).trim() !== "" &&
+        Number(bodyUserId) !== user_id) {
+      return res.status(403).json({ success: false, message: "You can submit visits only for yourself" });
+    }
 
     console.log("createVisit called | user_id:", user_id, "| body keys:", Object.keys(req.body));
 
@@ -143,6 +166,26 @@ exports.createVisit = async (req, res) => {
       });
     }
 
+    // ============================================================
+    // 1b. LOCATION: the employee's current GPS position is mandatory, and a location the
+    //     phone reports as mocked (fake-GPS app) is refused.
+    // ============================================================
+    const visitPoint = parsePoint(latitude, longitude);
+    if (!visitPoint) {
+      return res.status(400).json({
+        success: false,
+        message: "Your current location could not be captured. Please turn on GPS, allow location access and try again. A visit cannot be submitted without your location.",
+        data: { code: "LOCATION_REQUIRED" },
+      });
+    }
+    if (isTruthyFlag(req.body.is_mock_location)) {
+      return res.status(400).json({
+        success: false,
+        message: "Your phone is using a mock (fake) location. Turn off any fake-GPS app or mock location setting and try again.",
+        data: { code: "MOCK_LOCATION" },
+      });
+    }
+
     // Visit start time and duration.
     // The client sends only the start epoch (seconds); the duration is
     // computed from the SERVER clock so the device clock can't fake it.
@@ -160,6 +203,61 @@ exports.createVisit = async (req, res) => {
     } else {
       startEpoch = null;
       durationSeconds = null;
+    }
+
+    // ============================================================
+    // 1c. DUPLICATE VISITS - checked BEFORE any customer / retailer is created.
+    //     One lock per employee, so two submissions sent at the same moment are checked
+    //     one after the other and cannot both pass.
+    // ============================================================
+    try {
+      releaseVisitLock = await acquireNamedLock(`crm_visit_submit_${user_id}`, 15);
+    } catch (lockErr) {
+      if (lockErr.code === "LOCK_BUSY") {
+        return res.status(429).json({ success: false, message: lockErr.message, data: { code: "VISIT_SUBMIT_BUSY" } });
+      }
+      throw lockErr;
+    }
+
+    // a) the same customer (or distributor) already visited by this employee today
+    let sameCustomerVisit = null;
+    if (visit_type === "distributor" && distributor_ledger_id) {
+      sameCustomerVisit = await visitModel.findTodayVisitForDistributorLedger(user_id, distributor_ledger_id);
+    } else if (customer_type === "existing" && customer_id) {
+      sameCustomerVisit = await visitModel.findTodayVisitForCustomer(user_id, customer_id);
+    }
+    if (sameCustomerVisit) {
+      const who = sameCustomerVisit.party_name || "this customer";
+      return res.status(409).json({
+        success: false,
+        message: `You have already submitted a visit for ${who} today${sameCustomerVisit.created_at ? ` at ${shortTime(sameCustomerVisit.created_at)}` : ""}. Only one visit per customer per day is allowed.`,
+        data: { code: "DUPLICATE_CUSTOMER_VISIT", visit_id: sameCustomerVisit.id },
+      });
+    }
+
+    // b) another visit of this employee today from the same place (within the radius),
+    //    whatever customer it was for
+    const radius = visitDuplicateRadius();
+    const todayPoints = await visitModel.getTodayVisitPointsOfUser(user_id);
+    let nearest = null;
+    for (const v of todayPoints) {
+      const p = parsePoint(v.latitude, v.longitude);
+      if (!p) continue;
+      const d = distanceMeters(visitPoint, p);
+      if (d <= radius && (!nearest || d < nearest.distance)) nearest = { ...v, distance: d };
+    }
+    if (nearest) {
+      const who = nearest.party_name || "another customer";
+      return res.status(409).json({
+        success: false,
+        message: `Visit rejected: you already submitted a visit from this location today (${who}${nearest.created_at ? ` at ${shortTime(nearest.created_at)}` : ""}, ${formatMeters(nearest.distance)} m away). A new visit must be at least ${radius} m away from your other visits of the day, even for a different customer.`,
+        data: {
+          code: "DUPLICATE_LOCATION_VISIT",
+          visit_id: nearest.id,
+          distance_meters: Math.round(nearest.distance * 10) / 10,
+          radius_meters: radius,
+        },
+      });
     }
 
     let finalCustomerId = customer_id;
@@ -315,11 +413,15 @@ exports.createVisit = async (req, res) => {
       imagePath,
       shopImagePath,
       documentImagePath,
-      clean(latitude),
-      clean(longitude),
+      visitPoint.lat,
+      visitPoint.lng,
       startEpoch,                                      // -> FROM_UNIXTIME(?) = visit_start_time
       durationSeconds                                  // -> visit_duration_seconds
     ]);
+
+    // the visit row exists now: a parallel submission will see it, so the lock can go
+    // before the (slow) WhatsApp message below
+    if (releaseVisitLock) await releaseVisitLock();
 
     // ============================================================
     // 6. LABELS + WHATSAPP
@@ -393,6 +495,8 @@ exports.createVisit = async (req, res) => {
       message: err.message,
       error: err
     });
+  } finally {
+    if (releaseVisitLock) await releaseVisitLock();
   }
 };
 
@@ -566,7 +670,8 @@ exports.getTodayVisitCount = async (req, res) => {
       `SELECT COUNT(*) as total 
        FROM visits 
        WHERE user_id = ? 
-       AND DATE(created_at) = CURDATE()`,
+       AND DATE(created_at) = CURDATE()
+       AND verification_status <> 'NOT_VERIFIED'`,
       [userId]
     );
     return res.json({

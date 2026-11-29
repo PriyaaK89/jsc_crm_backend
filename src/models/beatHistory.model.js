@@ -109,7 +109,8 @@ const getVisitedCustomerIds = async (userId, date) => {
     `SELECT DISTINCT v.customer_id
      FROM visits v
      WHERE v.user_id = ? AND ${IST_DAY("v.created_at")} = ?
-       AND v.customer_id IS NOT NULL`,
+       AND v.customer_id IS NOT NULL
+       AND v.verification_status <> 'NOT_VERIFIED'`,
     [userId, date],
   );
   return rows.map((r) => r.customer_id);

@@ -9,6 +9,7 @@ const {
   getVisitReport, getHierarchyVisits, getUsersBySelectedLevel,
   getUserVisitDetails, getMyVisitSummary, getMyVisitDetailsById, getFollowUpVisits
 } = require("../controllers/visit.controller");
+const { setVisitVerification, getVisitVerificationHistory } = require("../controllers/visitVerification.controller");
 const upload = require("../middleware/upload.middleware");
 const auth = require("../middleware/auth.middleware");
 
@@ -36,5 +37,9 @@ router.get( "/get-hierarchy-visits/:userId", auth, PM.checkPermissionOrTeam(["VI
 router.get("/my-visit-summary", auth, getMyVisitSummary);
 router.get("/my-visits/:id", auth, PM.requireFeature(APK.VISITS), getMyVisitDetailsById);
 router.get("/follow-up-visits", auth, PM.requireFeature(APK.VISITS), getFollowUpVisits);
+
+// Visit verification (React): Admin / Super Admin or VERIFY_VISIT, for every employee
+router.patch("/visits/:id/verification", auth, checkPermission("VERIFY_VISIT"), setVisitVerification);
+router.get("/visits/:id/verification-history", auth, PM.checkAnyPermission(["VERIFY_VISIT", "VIEW_VISIT_REPORT"]), getVisitVerificationHistory);
 
 module.exports = router;

@@ -1,3 +1,4 @@
+
 version: '3.9'
 
 services:
@@ -11,20 +12,21 @@ services:
         condition: service_healthy
     env_file:
       - .env
+    environment:
+      FIREBASE_SERVICE_ACCOUNT_PATH: /run/secrets/firebase-service-account.json
+    volumes:
+      - /opt/jsc-secrets/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
     restart: always
 
   mysql:
     image: mariadb:10.11
     container_name: mysql
     environment:
-      DB_PASS:  ${DB_PASS}
+      DB_PASS: ${DB_PASS}
       DB_NAME: ${DB_NAME}
-      FIREBASE_SERVICE_ACCOUNT_PATH: /run/secrets/firebase-service-account.json
     volumes:
       - mysql-data:/var/lib/mysql
       - ./crm_db:/docker-entrypoint-initdb.d
-    volumes:
-      - /opt/jsc-secrets/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
     restart: always
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -psqlroot1239 || exit 1"]

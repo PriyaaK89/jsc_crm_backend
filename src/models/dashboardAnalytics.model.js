@@ -654,5 +654,22 @@ exports.getBusiness = async ({ from, to, userIds }) => {
   };
 };
 
+// NEW — overdue of ONE party, with exactly the dashboard's definition (getCollections):
+// unpaid sales bills (pending_amount > 0) whose due date has passed, excluding cancelled
+// sales. Used by the APK Party Details and Party Ledger screens.
+exports.getLedgerOverdue = async (ledgerId, today) => {
+  const [[row]] = await db.query(
+    `SELECT COUNT(*) AS bills, COALESCE(SUM(sbr.pending_amount), 0) AS amount
+     FROM sales_bill_references sbr
+     WHERE sbr.ledger_id = ?
+       AND sbr.pending_amount > 0
+       AND sbr.due_date IS NOT NULL
+       AND sbr.due_date < ?
+       AND ${notCancelled("SALES", "sbr.sale_id")}`,
+    [ledgerId, today]
+  );
+  return { amount: round(row.amount), bills: num(row.bills) };
+};
+
 exports.getGranularity = getGranularity;
 exports.buildBuckets = buildBuckets;

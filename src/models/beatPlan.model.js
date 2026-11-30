@@ -788,9 +788,10 @@ const clearChangeRequestNotifications = async (requestId) => {
 // Notification categories of the bell (same table, told apart by the type prefix):
 //   ABS = Advance Booking (ABS_*), BP = Business Plan + target sheets (BP_*),
 //   ADR = Additional Discount (ADR_*), LEAVE = leave requests (LEAVE_*),
+//   AGR = distributor agreement requests (AGR_*),
 //   BEAT = everything else (beat plans, change / party requests).
 // `category` is optional everywhere: without it nothing changes.
-const NOTIFICATION_CATEGORIES = ["ABS", "BP", "ADR", "LEAVE", "BEAT"];
+const NOTIFICATION_CATEGORIES = ["ABS", "BP", "ADR", "LEAVE", "AGR", "PEN", "BEAT"];
 const categoryWhere = (category) => {
   switch (String(category || "").toUpperCase()) {
     case "ABS":
@@ -801,9 +802,13 @@ const categoryWhere = (category) => {
       return { sql: " AND SUBSTR(type, 1, 4) = 'ADR_'", params: [] };
     case "LEAVE":
       return { sql: " AND SUBSTR(type, 1, 6) = 'LEAVE_'", params: [] };
+    case "AGR":
+      return { sql: " AND SUBSTR(type, 1, 4) = 'AGR_'", params: [] };
+    case "PEN": // NEW (crm11) — penalty requests
+      return { sql: " AND SUBSTR(type, 1, 4) = 'PEN_'", params: [] };
     case "BEAT":
       return {
-        sql: " AND (type IS NULL OR (SUBSTR(type, 1, 4) <> 'ABS_' AND SUBSTR(type, 1, 3) <> 'BP_' AND SUBSTR(type, 1, 4) <> 'ADR_' AND SUBSTR(type, 1, 6) <> 'LEAVE_'))",
+        sql: " AND (type IS NULL OR (SUBSTR(type, 1, 4) <> 'ABS_' AND SUBSTR(type, 1, 3) <> 'BP_' AND SUBSTR(type, 1, 4) <> 'ADR_' AND SUBSTR(type, 1, 6) <> 'LEAVE_' AND SUBSTR(type, 1, 4) <> 'AGR_' AND SUBSTR(type, 1, 4) <> 'PEN_'))",
         params: [],
       };
     default:
@@ -825,6 +830,8 @@ const countUnreadByCategory = async (userId) => {
   const [rows] = await db.query(
     `SELECT CASE WHEN SUBSTR(type, 1, 4) = 'ABS_' THEN 'ABS' WHEN SUBSTR(type, 1, 3) = 'BP_' THEN 'BP'
                  WHEN SUBSTR(type, 1, 4) = 'ADR_' THEN 'ADR' WHEN SUBSTR(type, 1, 6) = 'LEAVE_' THEN 'LEAVE'
+                 WHEN SUBSTR(type, 1, 4) = 'AGR_' THEN 'AGR'
+                 WHEN SUBSTR(type, 1, 4) = 'PEN_' THEN 'PEN'
                  ELSE 'BEAT' END AS category,
             COUNT(*) AS c
      FROM beat_notifications
@@ -832,7 +839,7 @@ const countUnreadByCategory = async (userId) => {
      GROUP BY category`,
     [userId],
   );
-  const out = { ABS: 0, BP: 0, ADR: 0, LEAVE: 0, BEAT: 0 };
+  const out = { ABS: 0, BP: 0, ADR: 0, LEAVE: 0, AGR: 0, PEN: 0, BEAT: 0 };
   for (const r of rows) out[r.category] = Number(r.c) || 0;
   return out;
 };

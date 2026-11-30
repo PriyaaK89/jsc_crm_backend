@@ -5,11 +5,15 @@ const { createDistributor, insertPartners, insertCompanies, insertDocuments,
   getRelatedData, deleteDistributor} = require("../models/distributor.model");
 const { uploadFileToMinio, getPresignedUrl } = require("../utils/fileUpload");
 const { parsePoint, isTruthyFlag, toNumberOrNull } = require("../utils/geo");
+const Rules = require("../services/distributorRules"); // NEW — firm documents + duplicates
+const { acquireNamedLock } = require("../utils/namedLock"); // NEW — concurrent duplicates
+const AgreementRequests = require("../models/agreementRequest.model"); // NEW — link the letter to the approval
 
 
 exports.createDistributor = async (req, res) => {
   const conn = await db.getConnection();
   await conn.beginTransaction();
+  let releaseDupLock = null; // NEW — Mobile + GST lock, held until commit / rollback
 
   try {
     const body = req.body;
@@ -75,7 +79,8 @@ exports.createDistributor = async (req, res) => {
       }
     }
     const gstTypes = ["regular", "consumer", "unregistered", "composition"];
-    const firmTypes = ["proprietorship", "partnership", "private_limited"];
+    // CHANGED — "limited" (offered by the APK) was missing and was rejected as invalid
+    const firmTypes = Rules.FIRM_TYPES;
     const fundTypes = ["own_funds", "loan", "investment"];
     distributorData.created_by = userId;
     distributorData.created_by_name = userName;
@@ -124,6 +129,26 @@ exports.createDistributor = async (req, res) => {
       !fundTypes.includes(distributorData.source_of_funds.toLowerCase())
     ) {
       throw new Error("Invalid Source of Funds");
+    }
+
+    // NEW — firm type is required and decides the mandatory firm documents
+    if (!distributorData.firm_type) {
+      throw new Rules.RuleError(400, "Please select the Firm Type", "FIRM_TYPE_REQUIRED");
+    }
+    Rules.assertFirmDocuments(distributorData.firm_type.toLowerCase(), files);
+
+    // NEW — Mobile Number + GST Number must be unique. The named lock makes a second
+    // request with the same combination wait until this one is committed, so two
+    // simultaneous submissions cannot both pass the check.
+    if (Rules.normalizeMobile(distributorData.contact_number)) {
+      releaseDupLock = await acquireNamedLock(
+        Rules.lockName(distributorData.contact_number, distributorData.gst_number),
+        10,
+      );
+      await Rules.assertNotDuplicate(conn, {
+        mobile: distributorData.contact_number,
+        gst: distributorData.gst_number,
+      });
     }
 
     // normalize enums
@@ -213,6 +238,10 @@ distributorData.credit_amount   = toNumber(distributorData.credit_amount, "CC/OD
       "letter_head",
       "authority_letter",
       "partnership_deed",
+      // NEW — firm-type documents
+      "proprietorship_deed",
+      "moa",
+      "commencement_certificate",
     ];
 
     for (let field of singleDocs) {
@@ -347,12 +376,64 @@ distributorData.credit_amount   = toNumber(distributorData.credit_amount, "CC/OD
     });
   } catch (error) {
     await conn.rollback();
+    // NEW — duplicate (app check or the unique index) / missing documents / lock busy
+    if (Rules.isDuplicateKeyError(error)) {
+      return res.status(409).json({
+        success: false,
+        code: "DUPLICATE_DISTRIBUTOR",
+        message: "A distributor with the same Mobile Number and GST Number already exists.",
+      });
+    }
+    if (error instanceof Rules.RuleError) {
+      return res.status(error.status).json({
+        success: false,
+        code: error.code,
+        message: error.message,
+        ...(error.missing_documents ? { missing_documents: error.missing_documents } : {}),
+        ...(error.duplicate_of ? { duplicate_of: error.duplicate_of } : {}),
+      });
+    }
+    if (error && error.code === "LOCK_BUSY") {
+      return res.status(429).json({
+        success: false,
+        code: "LOCK_BUSY",
+        message: "The same distributor is being saved right now. Please try again in a moment.",
+      });
+    }
     res.status(400).json({
       success: false,
       message: error.message,
     });
   } finally {
+    if (releaseDupLock) await releaseDupLock();
     conn.release();
+  }
+};
+
+// NEW — GET /distributor-duplicate-check?mobile=&gst=
+// Lets the APK warn before the form is submitted. The final check is always the one
+// in createDistributor.
+exports.checkDistributorDuplicate = async (req, res) => {
+  try {
+    const mobile = String(req.query.mobile || "").trim();
+    const gst = String(req.query.gst || "").trim();
+    if (!Rules.normalizeMobile(mobile)) {
+      return res.status(400).json({ success: false, message: "Mobile number is required" });
+    }
+    const dup = await Rules.findDuplicate(db, { mobile, gst });
+    return res.json({
+      success: true,
+      data: dup
+        ? {
+            duplicate: true,
+            message: Rules.duplicateMessage(dup, mobile, gst),
+            duplicate_of: { id: dup.id, firm_name: dup.firm_name, customer_name: dup.customer_name },
+          }
+        : { duplicate: false, message: "" },
+    });
+  } catch (error) {
+    console.error("checkDistributorDuplicate error:", error);
+    return res.status(500).json({ success: false, message: "Could not check for duplicates" });
   }
 };
 
@@ -452,6 +533,17 @@ exports.updateDistributor = async (req, res) => {
       }
     }
 
+    // NEW — changing the mobile / GST must not create a duplicate combination
+    if (distributorData.contact_number !== undefined || distributorData.gst_number !== undefined) {
+      const [[current]] = await conn.query(
+        "SELECT contact_number, gst_number FROM distributors WHERE id = ?",
+        [id]
+      );
+      const mobile = distributorData.contact_number !== undefined ? distributorData.contact_number : current.contact_number;
+      const gst = distributorData.gst_number !== undefined ? distributorData.gst_number : current.gst_number;
+      await Rules.assertNotDuplicate(conn, { mobile, gst, excludeId: id });
+    }
+
     //  STEP 2: Update distributor
     if (Object.keys(distributorData).length > 0) {
       await updateDistributor(conn, id, distributorData);
@@ -514,7 +606,11 @@ exports.updateDistributor = async (req, res) => {
       "authority_letter",
       "partnership_deed",
       "aadhar_front",
-      "aadhar_back"
+      "aadhar_back",
+      // NEW — firm-type documents (replacing one keeps the others)
+      "proprietorship_deed",
+      "moa",
+      "commencement_certificate"
     ];
 
     for (let field of docFields) {
@@ -559,6 +655,17 @@ exports.updateDistributor = async (req, res) => {
   } catch (error) {
     await conn.rollback();
 
+    // NEW — duplicate Mobile + GST
+    if (error instanceof Rules.RuleError || Rules.isDuplicateKeyError(error)) {
+      return res.status(error.status || 409).json({
+        success: false,
+        code: error.code === "ER_DUP_ENTRY" ? "DUPLICATE_DISTRIBUTOR" : error.code,
+        message: error instanceof Rules.RuleError
+          ? error.message
+          : "A distributor with the same Mobile Number and GST Number already exists.",
+      });
+    }
+
     res.status(400).json({
       success: false,
       message: error.message,
@@ -585,11 +692,21 @@ exports.getAllDistributors = async (req, res) => {
       distributorIds,
     );
 
+    // NEW — latest agreement request status per distributor (React list buttons)
+    let agreementStatus = {};
+    try {
+      agreementStatus = await AgreementRequests.latestStatusByDistributor(distributorIds);
+    } catch (e) {
+      console.error("agreement status lookup skipped:", e.code || e.message);
+    }
+
     const result = await Promise.all(
       rows.map(async (d) => {
         const doc = documents.find((doc) => doc.distributor_id === d.id);
         return {
           ...d,
+          agreement_request_status: agreementStatus[d.id] ? agreementStatus[d.id].status : "NOT_REQUESTED", // NEW
+          agreement_request_id: agreementStatus[d.id] ? agreementStatus[d.id].request_id : null, // NEW
           partners: partners.filter((p) => p.distributor_id === d.id),
           companies: companies.filter((c) => c.distributor_id === d.id),
           documents: await generateDocumentUrls(doc),
@@ -690,6 +807,16 @@ exports.uploadAgreement = async (req, res) => {
         uploadRes.file_url,
       ]
     );
+
+    // NEW — link the generated letter to the approved agreement request (+ history)
+    try {
+      await AgreementRequests.markLetterGenerated(db, Number(distributor_id), {
+        userId: req.user && req.user.id,
+        filePath: uploadRes.object_path,
+      });
+    } catch (e) {
+      console.error("agreement letter link failed:", e.message);
+    }
 
     return res.json({
       success: true,

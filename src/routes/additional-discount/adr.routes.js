@@ -25,6 +25,7 @@ const requests = require("../../controllers/additional-discount/adrRequest.contr
 const approvals = require("../../controllers/additional-discount/adrApproval.controller");
 const reports = require("../../controllers/additional-discount/adrReport.controller");
 const settings = require("../../controllers/additional-discount/adrSettings.controller");
+const { isAdrBlockedDesignation, getDesignation } = require("../../utils/designationRules"); // NEW (crm11)
 
 const activeUser = async (req, res, next) => {
   try {
@@ -47,11 +48,36 @@ const files = upload.fields([
 
 router.use(auth, activeUser);
 
+// NEW (crm11) — Sales Officer and Field Assistant (job_roles.name) cannot use the Additional
+// Discount module, whatever permissions they hold. Admin / Super Admin are not affected.
+// Kept open for them: the two "Sales screens" routes the existing Sales Order page uses to
+// apply an already-approved discount (/eligible, /sales/:saleId) — the sales order flow is
+// unchanged.
+const SALES_SCREEN = (p) => p === "/eligible" || /^\/sales\/[^/]+$/.test(p);
+router.use(async (req, res, next) => {
+  try {
+    if (req.access && req.access.isAdmin) return next();
+    if (SALES_SCREEN(req.path)) return next();
+    const designation = await getDesignation(req.user.id);
+    if (isAdrBlockedDesignation(designation)) {
+      return res.status(403).json({
+        success: false,
+        code: "ADR_NOT_FOR_DESIGNATION",
+        message: `Additional Discount is not available for the ${designation} designation.`,
+      });
+    }
+    return next();
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // access summary, masters
 router.get("/me", requests.me);
 router.get("/form-data", requests.formData);
 router.get("/parties", checkAnyPermission([CREATE, EDIT]), requests.parties);
 router.get("/products", checkAnyPermission([CREATE, EDIT]), requests.products);
+router.get("/eligible-orders", checkAnyPermission([CREATE, EDIT]), requests.eligibleOrders); // NEW (crm9)
 router.post("/calculate", checkAnyPermission([CREATE, EDIT, "FINAL_APPROVE_ADDITIONAL_DISCOUNT"]), requests.calculate);
 
 // dashboard, reports, utilization

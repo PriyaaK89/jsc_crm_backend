@@ -821,8 +821,13 @@ exports.getEmployeeOrderStats = async (employeeId) => {
 };
 
 // Recent orders list with tab filter + pagination
-exports.getEmployeeOrderHistory = async (employeeId, filter, limit, offset) => {
-  const dateCondition = getDateCondition(filter);
+// CHANGED — optional custom range { from, to } (YYYY-MM-DD, inclusive) on the request
+// date; when given it replaces the today / week / month / all filter.
+exports.getEmployeeOrderHistory = async (employeeId, filter, limit, offset, range = null) => {
+  const dateCondition = range
+    ? `AND ta.created_at >= ? AND ta.created_at < DATE_ADD(?, INTERVAL 1 DAY)`
+    : getDateCondition(filter);
+  const dateParams = range ? [range.from, range.to] : [];
 
   const [approvals] = await db.query(
     `
@@ -840,14 +845,14 @@ exports.getEmployeeOrderHistory = async (employeeId, filter, limit, offset) => {
     ORDER BY ta.created_at DESC, ta.id DESC
     LIMIT ? OFFSET ?
     `,
-    [employeeId, limit, offset]
+    [employeeId, ...dateParams, limit, offset]
   );
 
   const [[{ total }]] = await db.query(
     `SELECT COUNT(*) AS total
      FROM transaction_approvals ta
      WHERE ta.transaction_type = 'SALES' AND ta.created_by = ? ${dateCondition}`,
-    [employeeId]
+    [employeeId, ...dateParams]
   );
 
   // customer name + amount come from the saved order payload

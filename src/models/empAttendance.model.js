@@ -119,10 +119,12 @@ exports.getDayWiseAttendance = async ({ employeeId, search, startDate, endDate, 
       ea.day_over_odometer_reading,
       ea.visit_location,
       ea.travel_mode, ea.work_type, ea.field_work_type, ea.vehicle_type, ea.leave_reason,
+      ea.beat_id, ea.beat_scope, bt.name AS beat_name, -- NEW — beat chosen at attendance
       u.id AS employee_id,
       u.name AS employee_name
     FROM emp_attendance ea
     JOIN users u ON u.id = ea.employee_id
+    LEFT JOIN beats bt ON bt.id = ea.beat_id
     WHERE 1=1
   `;
 
@@ -286,6 +288,7 @@ exports.getMyTeamAttendance = async ({ hierarchyIds, date, level, user_id }) => 
       ea.field_work_type,
       ea.vehicle_type,
       ea.leave_reason,
+      ea.beat_id, ea.beat_scope, bt.name AS beat_name, -- NEW — beat chosen at attendance
 
       u.id AS employee_id,
       u.name AS employee_name,
@@ -299,6 +302,7 @@ exports.getMyTeamAttendance = async ({ hierarchyIds, date, level, user_id }) => 
     LEFT JOIN emp_attendance ea
       ON ea.employee_id = u.id
       AND ea.attendance_date = ?
+    LEFT JOIN beats bt ON bt.id = ea.beat_id
 
     WHERE u.id IN (${hierarchyIds.map(() => "?").join(",")})
       AND u.is_active = 1`;

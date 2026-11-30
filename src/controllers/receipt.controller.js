@@ -7,6 +7,7 @@ const validateVoucherDate = require("../utils/validateVoucherDate");
 const ledgerModel = require("../models/ledger.model");
 const receiptNotifications = require("../services/sales/receiptNotifications.service");
 const { formatMobileForWhatsapp } = require("../utils/helper");
+const { parseDateRange, DateRangeError } = require("../utils/dateRange"); // NEW
 
 exports.createReceipt = async (req, res) => {
   const connection = await db.getConnection();
@@ -243,13 +244,25 @@ exports.getMyReceiptHistory = async (req, res) => {
     let filter = (req.query.filter || "week").toLowerCase();
     if (!ALLOWED_RECEIPT_FILTERS.includes(filter)) filter = "week";
 
+    // NEW — custom From / To date (optional; old apps keep using ?filter=)
+    let range = null;
+    try {
+      range = parseDateRange(req.query);
+    } catch (e) {
+      if (e instanceof DateRangeError) {
+        return res.status(400).json({ success: false, message: e.message, code: e.code });
+      }
+      throw e;
+    }
+    if (range) filter = "custom";
+
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit) || 20, 1), 100);
     const offset = (page - 1) * limit;
 
     const [stats, history] = await Promise.all([
       receiptModel.getEmployeeReceiptStats(employeeId),
-      receiptModel.getEmployeeReceiptHistory(employeeId, filter, limit, offset),
+      receiptModel.getEmployeeReceiptHistory(employeeId, filter, limit, offset, range),
     ]);
 
     return res.json({
@@ -261,6 +274,8 @@ exports.getMyReceiptHistory = async (req, res) => {
           today_amount: Number(stats.today_amount),
         },
         filter,
+        from_date: range ? range.from : null, // NEW
+        to_date: range ? range.to : null, // NEW
         receipts: history.rows,
         pagination: {
           page,

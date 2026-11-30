@@ -59,6 +59,14 @@ const getPlannedForDay = async (userIds, date) => {
       sales_target: Number(r.sales_target) || 0,
     }),
   );
+  // NEW — no approved plan day: the beat chosen at today's attendance
+  const missing = userIds.filter((id) => !out.has(id));
+  if (missing.length) {
+    const extra = await getAttendanceBeatDays({ planOwnerIds: missing, start: date, end: date });
+    extra.forEach((r) => {
+      if (!out.has(r.user_id)) out.set(r.user_id, { parties: Number(r.parties) || 0, sales_target: 0 });
+    });
+  }
   return out;
 };
 
@@ -219,7 +227,85 @@ const getApprovedDays = async ({ planOwnerIds = null, beatOwnerIds = null, start
      GROUP BY pd.beat_id, pd.beat_name, pd.user_id, pd.user_name, pd.plan_date`,
     params,
   );
-  return rows;
+  // NEW — days worked on a beat chosen at attendance (no approved plan day that date)
+  const attendanceDays = await getAttendanceBeatDays({ planOwnerIds, beatOwnerIds, start, end });
+  return [...rows.map((r) => ({ ...r, source: "PLAN" })), ...attendanceDays];
+};
+
+// NEW — beat selected in the attendance "Working Area" (emp_attendance.beat_id) on a day
+// that has NO approved plan day of that employee: same row shape as getApprovedDays
+// (targets 0, source 'ATTENDANCE'), so Beat Report / Team week / exceptions show it.
+// Nothing is written: no plan rows are created and approved plans are never touched.
+const getAttendanceBeatDays = async ({ planOwnerIds = null, beatOwnerIds = null, start, end }) => {
+  const where = [
+    "a.attendance_date BETWEEN ? AND ?",
+    "a.beat_id IS NOT NULL",
+    "(a.beat_scope IS NULL OR a.beat_scope <> 'MANUAL')",
+    `NOT EXISTS (SELECT 1 FROM beat_plan_days d
+                 JOIN beat_weekly_plans p ON p.id = d.plan_id
+                 WHERE p.user_id = a.employee_id AND d.plan_date = a.attendance_date AND ${APPROVED_DAY})`,
+  ];
+  const params = [start, end];
+  if (planOwnerIds) {
+    if (!planOwnerIds.length) return [];
+    where.push("a.employee_id IN (?)");
+    params.push(planOwnerIds);
+  }
+  if (beatOwnerIds) {
+    if (!beatOwnerIds.length) return [];
+    where.push("b.assigned_user_id IN (?)");
+    params.push(beatOwnerIds);
+  }
+  try {
+    const [rows] = await db.query(
+      `SELECT ad.beat_id, ad.beat_name, ad.user_id, ad.user_name,
+              DATE_FORMAT(ad.plan_date, '%Y-%m-%d') AS plan_date,
+              0 AS sales_target, 0 AS collection_target, 0 AS abs_target, 0 AS new_dealer_target,
+              MAX(ad.beat_scope) AS beat_scope,
+              COUNT(DISTINCT bp.customer_id) AS parties,
+              COUNT(DISTINCT CASE WHEN v.id IS NOT NULL THEN bp.customer_id END) AS done
+       FROM (
+          SELECT a.beat_id, b.name AS beat_name, a.employee_id AS user_id, u.name AS user_name,
+                 a.attendance_date AS plan_date, a.beat_scope
+          FROM emp_attendance a
+          JOIN beats b ON b.id = a.beat_id
+          JOIN users u ON u.id = a.employee_id
+          WHERE ${where.join(" AND ")}
+       ) ad
+       LEFT JOIN beat_parties bp ON bp.beat_id = ad.beat_id
+       LEFT JOIN visits v
+              ON v.user_id = ad.user_id
+             AND v.customer_id = bp.customer_id
+             AND ${IST_DAY("v.created_at")} = ad.plan_date
+             AND v.verification_status <> 'NOT_VERIFIED'
+       GROUP BY ad.beat_id, ad.beat_name, ad.user_id, ad.user_name, ad.plan_date`,
+      params,
+    );
+    return rows.map((r) => ({ ...r, source: "ATTENDANCE" }));
+  } catch (err) {
+    // e.g. emp_attendance.beat_id not migrated: reports work exactly as before
+    console.error("ATTENDANCE BEAT DAYS SKIPPED:", err.code || err.message);
+    return [];
+  }
+};
+
+// NEW — the beat chosen at attendance on one date (Beat History day view)
+const getAttendanceBeatForDay = async (userId, date) => {
+  try {
+    const [rows] = await db.query(
+      `SELECT a.beat_id, a.beat_scope, a.visit_location, b.name AS beat_name, b.market_area,
+              b.district, b.total_km, b.source, b.contact_mobile
+       FROM emp_attendance a
+       JOIN beats b ON b.id = a.beat_id
+       WHERE a.employee_id = ? AND a.attendance_date = ? AND a.beat_id IS NOT NULL
+       LIMIT 1`,
+      [userId, date],
+    );
+    return rows[0] || null;
+  } catch (err) {
+    console.error("ATTENDANCE BEAT SKIPPED:", err.code || err.message);
+    return null;
+  }
 };
 
 // today's visits of one employee: customers of the beat vs other customers
@@ -726,6 +812,8 @@ const listChangeHistory = async ({
 };
 
 module.exports = {
+  getAttendanceBeatDays, // NEW
+  getAttendanceBeatForDay, // NEW
   getAttendanceForDay,
   getPlannedForDay,
   getVisitsByUserDate,

@@ -9,6 +9,7 @@ const A = require("../../services/additional-discount/adrAccess");
 const W = require("../../services/additional-discount/adrWorkflow");
 const K = require("../../services/additional-discount/adrConstants");
 const AP = require("../../models/business-plan/bpApproval.model");
+const OL = require("../../services/additional-discount/adrOrderLink"); // NEW (crm9)
 const { uploadFileToMinio, getPresignedUrl } = require("../../utils/fileUpload");
 
 const { HttpError, ok, wrap } = X;
@@ -59,6 +60,7 @@ exports.formData = wrap(async (req, res) => {
       { value: "AMOUNT", label: "₹ per unit" },
     ],
     order_link_types: K.ORDER_LINK_TYPES,
+    linkable_order_types: OL.LINKABLE_TYPES, // NEW: these need a real Sales Order (eligible-orders)
     payment_terms: K.PAYMENT_TERMS,
     settings: {
       validity_days: settings.validity_days,
@@ -75,6 +77,16 @@ exports.parties = wrap(async (req, res) => {
   const acc = await A.access(req);
   const search = X.text(req.query.search, "Search", { max: 100 }) || "";
   ok(res, await M.searchParties({ userId: req.user.id, all: acc.isAdmin, search, limit: 50 }));
+});
+
+// NEW — Sales Orders that can be linked to an ADR of this party:
+// the caller's own SALES orders still PENDING in the Junior / Dispatcher / Senior workflow
+// (not returned, rejected or approved). ?party_ledger_id=<id>
+exports.eligibleOrders = wrap(async (req, res) => {
+  const partyId = X.toId(req.query.party_ledger_id, "party");
+  const party = await A.partyAllowed(req, partyId);
+  if (!party.ok) throw new HttpError(400, party.reason);
+  ok(res, await OL.listEligible({ employeeId: req.user.id, partyLedgerId: partyId }));
 });
 
 exports.products = wrap(async (req, res) => {
@@ -257,6 +269,7 @@ exports.detail = wrap(async (req, res) => {
     routing,
     other_open_requests: isApprover ? await M.openConflicts(r.party_ledger_id, ids, id) : [],
     other_active_approvals: isApprover || actions.can_edit ? await M.activeApprovalsFor(r.party_ledger_id, ids, id) : [],
+    linked_order: r.linked_approval_id ? await OL.linkedOrderView(r.linked_approval_id) : null, // NEW (crm9)
     actions,
   });
 });

@@ -110,6 +110,7 @@ const shapeRequest = (r) => {
   if (!r) return null;
   const out = { ...r };
   for (const k of ["id", "requested_by", "party_ledger_id", "round_no", "rsm_user_id", "reason_id", "final_decided_by", "cancelled_by", "credit_review_by", "version"]) out[k] = n(r[k]);
+  out.linked_approval_id = r.linked_approval_id === undefined ? null : n(r.linked_approval_id); // NEW (crm9)
   for (const k of MONEY) out[k] = r[k] === null || r[k] === undefined ? null : n0(r[k]);
   out.total_qty = n0(r.total_qty);
   out.rsm_skipped = Number(r.rsm_skipped) === 1;

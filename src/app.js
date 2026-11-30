@@ -109,6 +109,10 @@ const cropCatalogRoute = require("../src/routes/crop-catalog/cropCatalog.routes"
 const additionalDiscountRoute = require("../src/routes/additional-discount/adr.routes");
 const leaveRequestRoute = require("../src/routes/leaveRequest.routes");
 const accountSubGroupRoute = require("../src/routes/accountSubGroup.routes");
+const myHistoryRoute = require("../src/routes/myHistory.routes"); // NEW — My Order History
+const agreementRequestRoute = require("../src/routes/agreementRequest.routes"); // NEW — agreement requests
+const dayEndSummaryRoute = require("../src/routes/dayEndSummary.routes"); // NEW (crm10) — Day Over summary
+const penaltyRequestRoute = require("../src/routes/penaltyRequest.routes"); // NEW (crm11) — Penalty Requests
 
 // Health check
 app.get('/', (req, res) => {
@@ -198,6 +202,10 @@ app.use("/crop-catalog", cropCatalogRoute);
 app.use("/additional-discount", additionalDiscountRoute);
 app.use(leaveRequestRoute);
 app.use(accountSubGroupRoute);
+app.use(myHistoryRoute); // NEW
+app.use(agreementRequestRoute); // NEW
+app.use(dayEndSummaryRoute); // NEW (crm10)
+app.use(penaltyRequestRoute); // NEW (crm11)
 app.use( groupLocationTracking),
 
 

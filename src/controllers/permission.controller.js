@@ -7,6 +7,7 @@ const {
   isMarketingDepartment,
 } = require("../utils/marketingAccess");
 const { getScope } = require("./employee-performance/task.controller");
+const { isAdrBlockedDesignation, getDesignation } = require("../utils/designationRules"); // NEW (crm11)
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
@@ -130,12 +131,18 @@ exports.getMine = handle(async (req, res) => {
   const canAssignTasks =
     !!scope && (scope.hasAllAccess || (scope.canAssign && scope.teamIds.length > 0));
 
+  // NEW (crm11) — designation-based restrictions (job_roles.name from the database)
+  const designation = await getDesignation(access.id);
+  const adrBlocked = !access.isAdmin && isAdrBlockedDesignation(designation);
+
   return res.json({
     success: true,
     data: {
       user_id: access.id,
       role: access.role,
       is_admin: access.isAdmin,
+      designation: designation || null, // NEW (crm11)
+      restrictions: { additional_discount: adrBlocked }, // NEW (crm11): true = module hidden / refused
       audit_mode: isAuditMode(),
       can_assign_tasks: canAssignTasks,
       // everything the user may do (assigned + automatic); Admin: every permission

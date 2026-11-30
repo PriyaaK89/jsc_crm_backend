@@ -8,6 +8,7 @@ const userModal = require("../models/user.model")
 const Holiday = require("../models/companyHoliday.model");
 const beatAttendance = require("./beatAttendance.controller");
 const { parsePoint, isTruthyFlag } = require("../utils/geo");
+const LeavePay = require("../services/leavePay"); // NEW — one paid leave day per month
 
 // Odometer readings are exactly six digits (leading zeros allowed, e.g. "012345").
 const ODOMETER_RE = /^\d{6}$/;
@@ -77,6 +78,14 @@ const generateDailySalaryInternal = async (employeeId, date) => {
 
   let basicSalary = 0;
 
+  // NEW — on an approved leave day TA, DA and expenses are always 0. Basic salary is
+  // paid for ONE leave day per month: the leave that was approved first that month
+  // (services/leavePay.js); every other leave day of the month earns basic 0.
+  // The 'leave' row is always saved so the monthly sheet shows L and counts the leave.
+  // A value an admin entered by hand in Payment Hold is still respected.
+  const isLeaveDay =
+    attendance.status === "leave" || attendance.attendance_unit === "leave";
+
   if (attendance.attendance_unit === "full") {
     basicSalary = perDaySalary;
   } else if (attendance.attendance_unit === "half") {
@@ -86,6 +95,23 @@ const generateDailySalaryInternal = async (employeeId, date) => {
 }  else if (["absent", "leave"].includes(attendance.attendance_unit)) {
     basicSalary = 0;
     // Still continue — don't return early — so a ₹0 row gets saved
+  }
+
+  // NEW — the month's first approved leave day is paid basic salary
+  if (isLeaveDay) {
+    try {
+      if (await LeavePay.isPaidLeaveDay(employeeId, date)) {
+        basicSalary = perDaySalary;
+        console.log("PAID LEAVE DAY =>", employeeId, date);
+      } else {
+        basicSalary = 0;
+        console.log("UNPAID LEAVE DAY (paid leave of this month already used) =>", employeeId, date);
+      }
+    } catch (error) {
+      // cannot tell which leave is the paid one: keep it unpaid, an admin can correct it
+      basicSalary = 0;
+      console.error("PAID LEAVE CHECK FAILED =>", employeeId, date, error.sqlMessage || error.message);
+    }
   }
 
   /* ---------- Working Hours Format ---------- */
@@ -102,7 +128,7 @@ const generateDailySalaryInternal = async (employeeId, date) => {
   let totalReading = 0;
 
   // if (attendance.attendance_unit !== "week_off" && attendance.check_out_time && attendance.work_type !== "wfh") {
-  if (!["week_off", "holiday"].includes(attendance.attendance_unit) && attendance.check_out_time && attendance.work_type !== "wfh") {
+  if (!isLeaveDay && !["week_off", "holiday"].includes(attendance.attendance_unit) && attendance.check_out_time && attendance.work_type !== "wfh") {
     const startKm = Number(attendance.odometer_reading) || 0;
     const endKm = Number(attendance.day_over_odometer_reading) || 0;
 
@@ -245,6 +271,16 @@ const generateDailySalaryInternal = async (employeeId, date) => {
     if (exp.expense_type === "BUS_TRAIN_TOLL") {
       busTrainTollExpense = amount;
     }
+  }
+
+  // NEW — no expenses are paid on an approved leave day
+  if (isLeaveDay) {
+    if (expenses.length) {
+      console.log("LEAVE DAY => expenses not added to salary", employeeId, date, expenses);
+    }
+    hotelExpense = 0;
+    otherExpense = 0;
+    busTrainTollExpense = 0;
   }
 
   /* ---------- Final Salary ---------- */

@@ -5,6 +5,7 @@ const purchaseModal = require("../models/purchaseTxnMaster.model");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const adrSales = require("../services/additional-discount/adrSalesIntegration");
+const { parseDateRange, DateRangeError } = require("../utils/dateRange"); // NEW
 
 exports.createSales = async (req, res) => {
   const connection = await db.getConnection();
@@ -345,13 +346,25 @@ exports.getMyOrderHistory = async (req, res) => {
     let filter = (req.query.filter || "week").toLowerCase();
     if (!ALLOWED_FILTERS.includes(filter)) filter = "week";
 
+    // NEW — custom From / To date (optional; old apps keep using ?filter=)
+    let range = null;
+    try {
+      range = parseDateRange(req.query);
+    } catch (e) {
+      if (e instanceof DateRangeError) {
+        return res.status(400).json({ success: false, message: e.message, code: e.code });
+      }
+      throw e;
+    }
+    if (range) filter = "custom";
+
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit) || 20, 1), 100);
     const offset = (page - 1) * limit;
 
     const [stats, history] = await Promise.all([
       salesModel.getEmployeeOrderStats(employeeId),
-      salesModel.getEmployeeOrderHistory(employeeId, filter, limit, offset),
+      salesModel.getEmployeeOrderHistory(employeeId, filter, limit, offset, range),
     ]);
 
     return res.json({
@@ -363,6 +376,8 @@ exports.getMyOrderHistory = async (req, res) => {
           pending: Number(stats.pending),
         },
         filter,
+        from_date: range ? range.from : null, // NEW
+        to_date: range ? range.to : null, // NEW
         orders: history.rows.map((o) => ({
           id: o.id,
           order_no: o.order_no,

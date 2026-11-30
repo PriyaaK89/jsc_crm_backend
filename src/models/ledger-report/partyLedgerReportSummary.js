@@ -8,6 +8,39 @@
 
 const db = require("../../config/db");
 const partyLedgerReportModel = require("../../models/partyLedgerReport.model")
+const ledgerModel = require("../../models/ledger.model"); // NEW — current ledger balance
+const dashboardModel = require("../../models/dashboardAnalytics.model"); // NEW — overdue (same as dashboard)
+
+// NEW — today's date in IST (the dashboard uses the same)
+const todayIst = () => new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+/**
+ * NEW — balance figures of a party, from the existing accounting logic only:
+ *   ledger_balance / balance_type : ledger.model.getCurrentLedgerBalance (opening balance
+ *                                   + every non-cancelled ledger transaction; + Dr, - Cr)
+ *   credit_balance                : the ledger's ACTUAL credit (Cr) balance - the amount of
+ *                                   that balance when it is on the Cr side, else 0.
+ *                                   (Not credit limit minus outstanding.)
+ *   outstanding_balance           : the ledger balance when it is on the Dr side, else 0
+ *   overdue_amount / overdue_bills: dashboardAnalytics.getLedgerOverdue (unpaid bills past
+ *                                   their due date, cancelled sales excluded)
+ */
+exports.getPartyBalanceFigures = async (ledgerId) => {
+    const [balance, overdue] = await Promise.all([
+        ledgerModel.getCurrentLedgerBalance(db, ledgerId),
+        dashboardModel.getLedgerOverdue(ledgerId, todayIst()),
+    ]);
+    const b = round2(balance);
+    return {
+        ledger_balance: Math.abs(b),
+        balance_type: b < 0 ? "Cr" : "Dr",
+        credit_balance: b < 0 ? Math.abs(b) : 0,
+        outstanding_balance: b > 0 ? b : 0,
+        overdue_amount: overdue.amount,
+        overdue_bills: overdue.bills,
+    };
+};
 
 // ==========================================
 // TOTAL TRANSACTION COUNT (not date-filtered)
@@ -126,9 +159,10 @@ exports.getPartyLedgerSummary = async (ledgerId) => {
 
     if (!ledger) return null;
 
-    const [agingResult, transactionsCount] = await Promise.all([
+    const [agingResult, transactionsCount, figures] = await Promise.all([
         exports.getAgingAnalysis(ledgerId),
         exports.getLedgerTransactionsCount(ledgerId),
+        exports.getPartyBalanceFigures(ledgerId), // NEW
     ]);
 
     return {
@@ -138,6 +172,10 @@ exports.getPartyLedgerSummary = async (ledgerId) => {
         credit_limit: Number(ledger.credit_limit || 0),
         transactions_count: transactionsCount,
         gst_verified: !!ledger.gst_verified,
+
+        // NEW — added fields (existing ones unchanged): actual credit balance (green in
+        // the app) and overdue (red in the app), see getPartyBalanceFigures
+        ...figures,
 
         // TODO: there's no dispatch/order-status table in this model.
         // "Dispatch: Clear" needs a real query once you tell me which

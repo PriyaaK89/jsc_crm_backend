@@ -22,6 +22,8 @@ router.post("/conversations/:id/mute", c.setMute);
 router.delete("/messages/:id", c.deleteMessage);
 router.post("/upload", upload.single("file"), c.uploadFile);
 router.get("/presence/:userId", c.getPresence);
+// NEW — phone number for the call buttons (only for people you share a chat / group with)
+router.get("/users/:userId/phone", require("../controllers/chatPhone.controller").getChatUserPhone);
 
 // groups
 router.post("/groups", c.createGroup);

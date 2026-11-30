@@ -1,4 +1,6 @@
 const express = require("express");
+// NEW — agreement letters only after the agreement request is finally approved
+const { requireApprovedAgreement } = require("../controllers/agreementRequest.controller");
 const router = express.Router();
 const { checkAnyPermission, checkPermission } = require("../middleware/permission.middleware");
 const controller = require("../controllers/distributor.controller");
@@ -23,6 +25,10 @@ const uploadFields = [
   { name: "letter_head", maxCount: 1 },
   { name: "authority_letter", maxCount: 1 },
   { name: "partnership_deed", maxCount: 1 },
+  // NEW — firm-type documents
+  { name: "proprietorship_deed", maxCount: 1 },
+  { name: "moa", maxCount: 1 },
+  { name: "commencement_certificate", maxCount: 1 },
 
   { name: "approver_image", maxCount: 1 },
   { name: "owner_photo", maxCount: 1 },
@@ -35,16 +41,18 @@ const uploadFields = [
   { name: "partner_photo_4", maxCount: 1 },
 ];
 
-router.post( "/create-distributor", auth, upload.fields(uploadFields), controller.createDistributor);
-router.get("/get-distributor/:id", auth, checkAnyPermission([ "UPDATE_DISTRIBUTOR"]), controller.getDistributor);
+router.post( "/create-distributor", auth, checkPermission("CREATE_DISTRIBUTOR"), upload.fields(uploadFields), controller.createDistributor);
+// NEW — early duplicate warning for the APK (the real check is in create-distributor)
+router.get("/distributor-duplicate-check", auth, checkPermission("CREATE_DISTRIBUTOR"), controller.checkDistributorDuplicate);
+router.get("/get-distributor/:id", auth, checkAnyPermission(["VIEW_DISTRIBUTOR", "UPDATE_DISTRIBUTOR"]), controller.getDistributor);
 router.put(
   "/update-distributor/:id", auth, checkPermission("UPDATE_DISTRIBUTOR"),
   upload.fields(uploadFields),
   controller.updateDistributor
 );
-router.get("/get-distributorsList", auth, controller.getAllDistributors);
+router.get("/get-distributorsList", auth, checkPermission("VIEW_DISTRIBUTOR"), controller.getAllDistributors);
 router.delete( "/delete-distributor/:id", auth, checkPermission("DELETE_DISTRIBUTOR"), controller.deleteDistributor);
-router.post("/upload-agreement", auth, checkPermission("UPDATE_DISTRIBUTOR"), upload.single("file"), controller.uploadAgreement);
+router.post("/upload-agreement", auth, checkPermission("UPDATE_DISTRIBUTOR"), upload.single("file"), requireApprovedAgreement, controller.uploadAgreement);
 
 router.get("/get-distributor-agreement/:distributor_id", auth, controller.getDistributorDocument);
 

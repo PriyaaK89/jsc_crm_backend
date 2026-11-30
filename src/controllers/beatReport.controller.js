@@ -87,7 +87,8 @@ const buildExceptions = async (userIds, today) => {
         type: "NO_VISITS",
         severity: "HIGH",
         title: r.user_name,
-        subtitle: `No visits on planned beat "${r.beat_name}" (${r.plan_date})`,
+        // CHANGED — the beat may also be the one selected at attendance (no plan day)
+        subtitle: `No visits on ${r.source === "ATTENDANCE" ? "selected" : "planned"} beat "${r.beat_name}" (${r.plan_date})`,
         date: r.plan_date,
       });
     } else if (visited / parties < LOW_COVERAGE_RATIO) {

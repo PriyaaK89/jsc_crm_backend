@@ -14,6 +14,9 @@ const Permission = require("../models/permission.model");
 const userModel = require("../models/user.model");
 const dealers = require("../models/dealerList.model");
 const { VIEW_ALL_DISTRIBUTORS } = require("../middleware/ledgerAccess.middleware");
+const db = require("../config/db"); // NEW — Party Details
+const ledgerModel = require("../models/ledger.model"); // NEW
+const ledgerSummary = require("../models/ledger-report/partyLedgerReportSummary"); // NEW
 
 // { access, seesAll, userIds } for the logged-in user; null when the account is inactive
 const resolveScope = async (req) => {
@@ -101,3 +104,85 @@ exports.getDealerVisits = async (req, res) => {
 };
 
 exports._resolveScope = resolveScope;
+
+// NEW — GET /dealer-list/:ledger_id/party-details  ("View Party Details" in the menu)
+// The route checks the dealer itself (allowOwnLedgerOr), exactly like History.
+// Everything comes from the existing ledger record and the existing balance /
+// overdue logic (partyLedgerReportSummary.getPartyBalanceFigures); nothing is
+// calculated differently here.
+const clean = (v) => (v === null || v === undefined ? "" : String(v).trim());
+const money = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+exports.getPartyDetails = async (req, res) => {
+  try {
+    const ledgerId = Number(req.params.ledger_id);
+    if (!Number.isInteger(ledgerId) || ledgerId <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid dealer" });
+    }
+    const scope = await resolveScope(req);
+    if (!scope) return inactive(res);
+
+    const l = await ledgerModel.getLedgerByIdModel(db, ledgerId);
+    if (!l || !l.id) {
+      return res.status(404).json({ success: false, message: "Party not found" });
+    }
+    const figures = await ledgerSummary.getPartyBalanceFigures(ledgerId);
+
+    const phones = [];
+    for (const v of [l.contact, l.responsible_person_contact]) {
+      for (const part of clean(v).split(/[\/,;|]+/)) {
+        const digits = part.replace(/[^\d+]/g, "");
+        if (digits.replace(/\D/g, "").length >= 6 && !phones.includes(digits)) phones.push(digits);
+      }
+    }
+    const address = [l.address, l.landmark, l.geo_village_name, l.tehsil || l.geo_tehsil_name,
+      l.location, l.district || l.geo_district_name, l.crm_state || l.state || l.geo_state_name,
+      l.crm_pincode || l.pincode]
+      .map(clean)
+      .filter((v, i, a) => v && a.findIndex((x) => x.toLowerCase() === v.toLowerCase()) === i)
+      .join(", ");
+
+    return res.status(200).json({
+      success: true,
+      message: "Party details fetched successfully",
+      data: {
+        ledger_id: l.id,
+        party_name: clean(l.ledger_name),
+        firm_name: clean(l.firm_name) || clean(l.mailing_name),
+        mailing_name: clean(l.mailing_name),
+        contact_person: clean(l.customer_name) || clean(l.responsible_person_name),
+        responsible_person: clean(l.responsible_person_name),
+        mobile_numbers: phones,
+        email: clean(l.firm_email),
+        gst_no: clean(l.gst_no),
+        gst_type: clean(l.firm_gstn_type),
+        pan_no: clean(l.pan_no) || clean(l.firm_pan),
+        firm_type: clean(l.firm_type),
+        address,
+        state: clean(l.geo_state_name) || clean(l.crm_state) || clean(l.state),
+        district: clean(l.geo_district_name) || clean(l.district),
+        tehsil: clean(l.geo_tehsil_name) || clean(l.tehsil),
+        pincode: clean(l.crm_pincode) || clean(l.pincode),
+        account_group: clean(l.group_name),
+        account_sub_group: clean(l.sub_group_name),
+        officer_name: clean(l.employee_under_name),
+        is_mine: Number(l.employee_under) === Number(req.user.id),
+        credit_limit: money(l.credit_limit),
+        credit_days: Number(l.default_credit_period) || 0,
+        seed_licence_no: clean(l.seed_licence_no),
+        fertilizer_licence_no: clean(l.fert_licence_no),
+        pesticide_licence_no: clean(l.pest_licence_no),
+        // existing accounting figures (see getPartyBalanceFigures)
+        ledger_balance: figures.ledger_balance,
+        balance_type: figures.balance_type,
+        credit_balance: figures.credit_balance,
+        outstanding_balance: figures.outstanding_balance,
+        overdue_amount: figures.overdue_amount,
+        overdue_bills: figures.overdue_bills,
+      },
+    });
+  } catch (error) {
+    console.error("getPartyDetails Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch party details" });
+  }
+};

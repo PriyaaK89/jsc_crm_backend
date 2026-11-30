@@ -159,13 +159,19 @@ exports.createDemo = async (req, res) => {
 exports.listDemos = async (req, res) => {
   await run(res, null, async () => {
     const { status, party_id, crop_id, search, page = 1, limit = 20 } = req.query;
+    // NEW — ?mine=1 : only the logged-in employee's own demos (APK My Order History),
+    // even for approvers / managers who otherwise also see others' demos
+    const mineOnly = ['1', 'true', 'yes'].includes(String(req.query.mine || '').toLowerCase());
 
     const approver = await m.canApprove(db, req.user);
     const isManager = await m.hasDirectReports(db, req.user.id);
 
     const where = [];
     const vals = [];
-    if (!approver) {
+    if (mineOnly) {
+      where.push('(d.created_by = ? OR d.field_officer_id = ?)');
+      vals.push(req.user.id, req.user.id);
+    } else if (!approver) {
       where.push(`(d.created_by = ? OR d.field_officer_id = ?
         OR d.created_by IN (SELECT id FROM users WHERE reporting_under = ?)
         OR d.field_officer_id IN (SELECT id FROM users WHERE reporting_under = ?))`);

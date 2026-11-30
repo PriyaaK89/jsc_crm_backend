@@ -248,7 +248,7 @@ const getApproverIds = async (conn, exceptUserId) => {
        AND (r.name IN ('ADMIN', 'SUPER_ADMIN')
             OR EXISTS (SELECT 1 FROM user_permissions up
                        JOIN permissions p ON p.id = up.permission_id
-                       WHERE up.user_id = u.id AND p.code = 'APPROVE_LEAVE_REQUEST'))`,
+                       WHERE up.user_id = u.id AND up.is_allowed = 1 AND p.code = 'APPROVE_LEAVE_REQUEST'))`,
     [exceptUserId],
   );
   return rows.map((r) => Number(r.id));

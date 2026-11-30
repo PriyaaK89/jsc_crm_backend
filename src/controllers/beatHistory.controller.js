@@ -1,5 +1,6 @@
 const plan = require("../models/beatPlan.model");
 const hist = require("../models/beatHistory.model");
+const rpt = require("../models/beatReport.model"); // NEW — beat chosen at attendance
 const D = require("../utils/beatDates");
 const { HttpError, wrap, ok, toId, clean } = require("../utils/beatHttp");
 
@@ -111,11 +112,38 @@ exports.planDay = wrap(async (req, res) => {
   const employee = await loadEmployee(userId);
   const row = await hist.getPlanDay(userId, date);
   const newDealers = await hist.getNewDealers(userId, date, date);
+  // NEW — the beat selected in the attendance Working Area on that date (planned or
+  // assigned beat). Shown with the plan, and on its own when there is no plan day.
+  const attBeat = await rpt.getAttendanceBeatForDay(userId, date);
+  let attendanceBeat = null;
+  if (attBeat) {
+    const [attParties, attVisited] = await Promise.all([
+      hist.getPartiesForBeats([attBeat.beat_id]),
+      hist.getVisitedCustomerIds(userId, date),
+    ]);
+    const attVisitedIds = new Set(attVisited);
+    const attMapped = attParties.map((p) => mapParty(p, attVisitedIds));
+    attendanceBeat = {
+      scope: attBeat.beat_scope || "",
+      beat: {
+        id: attBeat.beat_id,
+        name: attBeat.beat_name,
+        market_area: attBeat.market_area || "",
+        district: attBeat.district || "",
+        total_km: Number(attBeat.total_km) || 0,
+        is_new_location: attBeat.source === "ADHOC",
+        contact_mobile: attBeat.contact_mobile || "",
+      },
+      parties: attMapped,
+      parties_visited: attMapped.filter((p) => p.visited).length,
+    };
+  }
   const base = {
     date,
     employee,
     new_dealers_done: newDealers.length,
     new_dealers: newDealers,
+    attendance_beat: attendanceBeat, // NEW
   };
 
   // a draft is not submitted yet, so only its owner sees it

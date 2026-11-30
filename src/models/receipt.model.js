@@ -439,8 +439,13 @@ exports.getEmployeeReceiptStats = async (employeeId) => {
 };
 
 // Receipt list with tab filter + pagination
-exports.getEmployeeReceiptHistory = async (employeeId, filter, limit, offset) => {
-  const dateCondition = getReceiptDateCondition(filter);
+// CHANGED — optional custom range { from, to } (YYYY-MM-DD, inclusive) on receipt_date;
+// when given it replaces the today / week / month / all filter.
+exports.getEmployeeReceiptHistory = async (employeeId, filter, limit, offset, range = null) => {
+  const dateCondition = range
+    ? `AND r.receipt_date >= ? AND r.receipt_date <= ?`
+    : getReceiptDateCondition(filter);
+  const dateParams = range ? [range.from, range.to] : [];
 
   const [receipts] = await db.query(
     `
@@ -458,14 +463,14 @@ exports.getEmployeeReceiptHistory = async (employeeId, filter, limit, offset) =>
     ORDER BY r.receipt_date DESC, r.id DESC
     LIMIT ? OFFSET ?
     `,
-    [employeeId, limit, offset]
+    [employeeId, ...dateParams, limit, offset]
   );
 
   const [[{ total }]] = await db.query(
     `SELECT COUNT(*) AS total
      FROM receipts r
      WHERE r.created_by = ? ${dateCondition}`,
-    [employeeId]
+    [employeeId, ...dateParams]
   );
 
   // party names + payment mode come from the receipt entries

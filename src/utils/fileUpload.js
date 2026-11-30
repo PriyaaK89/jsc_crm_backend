@@ -30,6 +30,7 @@ const folderMap = {
   demo_results: "demo/results",
   task_proof: "task/task_proof",
   adr_documents: "additional-discount/documents",
+  penalty_evidence: "hr/penalty/evidence", // NEW (crm11) — penalty request evidence
   chat_documents: "chat/documents", chat_images: "chat/images", chat_kyc: "chat/kyc", chat_groups: "chat/groups",
 };
 

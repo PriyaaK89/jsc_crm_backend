@@ -64,6 +64,12 @@ const insertDocuments = async (conn, distributorId, docs) => {
     letter_head: docs.letter_head || null,
     authority_letter: docs.authority_letter || null,
     partnership_deed: docs.partnership_deed || null,
+
+    // NEW — firm-type documents (columns from migration 04_crm9_schema.sql);
+    // only written when uploaded
+    ...(docs.proprietorship_deed ? { proprietorship_deed: docs.proprietorship_deed } : {}),
+    ...(docs.moa ? { moa: docs.moa } : {}),
+    ...(docs.commencement_certificate ? { commencement_certificate: docs.commencement_certificate } : {}),
   });
 };
 

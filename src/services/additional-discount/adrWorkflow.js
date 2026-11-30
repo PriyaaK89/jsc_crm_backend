@@ -21,6 +21,7 @@ const A = require("./adrAccess");
 const N = require("./adrNotify");
 const C = require("./adrCalc");
 const K = require("./adrConstants");
+const OL = require("./adrOrderLink"); // NEW — real Sales Order link (crm9)
 
 const { HttpError } = H;
 const { STATUS, ITEM, NOTIFY, CODES } = K;
@@ -250,6 +251,13 @@ const submitInside = async (conn, request, { actorId, settings }) => {
   if (settings.require_attachment && (await M.countAttachments(request.id, conn)) === 0) {
     throw new HttpError(400, "Attach at least one supporting document before submitting");
   }
+  // NEW — a linked Sales Order must still be eligible at the moment of submit
+  if (OL.LINKABLE_TYPES.includes(request.order_link_type)) {
+    await OL.resolveLink(
+      { linkType: request.order_link_type, approvalId: request.linked_approval_id, employeeId: request.requested_by, partyLedgerId: request.party_ledger_id },
+      conn,
+    );
+  }
   const conflicts = await M.openConflicts(request.party_ledger_id, items.map((i) => i.stock_item_id), request.id, conn);
   if (conflicts.length) {
     const c = conflicts[0];
@@ -279,11 +287,20 @@ const create = async (req, body) => {
   const doSubmit = submitFlag(body.submit);
   const header = await readHeader(body, { forSubmit: doSubmit });
   const lines = await buildLines(body.items, settings);
+  // NEW — Sales Order / Existing Order: store the real approval id (validated)
+  const link = await OL.resolveLink({
+    linkType: header.order_link_type,
+    approvalId: body.linked_approval_id,
+    employeeId: req.user.id,
+    partyLedgerId: partyId,
+    reference: header.order_reference,
+  });
+  header.order_reference = link.order_reference;
 
   return txn(async (conn) => {
     const id = await M.insertRequest(conn, { ...header, requested_by: req.user.id, party_ledger_id: partyId }, settings.request_prefix);
     await M.replaceItems(conn, id, partyId, lines);
-    await M.updateRequest(conn, id, totalsOf(lines));
+    await M.updateRequest(conn, id, { ...totalsOf(lines), ...(link.column ? { linked_approval_id: link.linked_approval_id } : {}) });
     await M.addHistory(conn, {
       requestId: id,
       round: 0,
@@ -321,6 +338,26 @@ const update = async (req, id, body) => {
     const header = await readHeader({ ...pickHeader(r), ...body }, { forSubmit: false });
     const before = { items: await M.getItems(id, conn), header: pickHeader(r) };
     const fields = { ...header, party_ledger_id: partyId };
+    // NEW — order link: re-validated whenever the link type, the linked order or the party
+    // changes; otherwise the stored link (and its order number) is kept as it is.
+    const linkChanged =
+      body.order_link_type !== undefined || body.linked_approval_id !== undefined || Number(partyId) !== Number(r.party_ledger_id);
+    if (linkChanged) {
+      const link = await OL.resolveLink(
+        {
+          linkType: header.order_link_type,
+          approvalId: body.linked_approval_id !== undefined ? body.linked_approval_id : r.linked_approval_id,
+          employeeId: r.requested_by,
+          partyLedgerId: partyId,
+          reference: header.order_reference,
+        },
+        conn,
+      );
+      fields.order_reference = link.order_reference;
+      if (link.column) fields.linked_approval_id = link.linked_approval_id;
+    } else if (OL.LINKABLE_TYPES.includes(r.order_link_type)) {
+      fields.order_reference = r.order_reference;
+    }
     if (body.items !== undefined) {
       const lines = await buildLines(body.items, settings, conn);
       await M.replaceItems(conn, id, partyId, lines);
@@ -361,6 +398,7 @@ const pickHeader = (r) => ({
   justification: r.justification,
   order_link_type: r.order_link_type,
   order_reference: r.order_reference,
+  linked_approval_id: r.linked_approval_id === undefined ? null : r.linked_approval_id,
   payment_terms: r.payment_terms,
   payment_note: r.payment_note,
   competitor_name: r.competitor_name,

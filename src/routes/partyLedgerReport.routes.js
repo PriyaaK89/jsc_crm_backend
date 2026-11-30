@@ -23,6 +23,8 @@ router.get("/dealer-list", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_D
 // Dealer List three-dot menu
 // History: visits made to this dealer (own / team dealer, any dealer for VIEW_ALL_DISTRIBUTORS, admin)
 router.get("/dealer-list/:ledger_id/visits", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), allowOwnLedgerOr([]), dealerListController.getDealerVisits);
+// NEW — View Party Details (same dealer check as History)
+router.get("/dealer-list/:ledger_id/party-details", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), allowOwnLedgerOr([]), dealerListController.getPartyDetails);
 // Add Reminder / History -> Reminders (same dealer check; ledger_id from body / query)
 router.post("/dealer-reminders", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), allowOwnLedgerOr([]), dealerReminderController.createReminder);
 router.get("/dealer-reminders", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), allowOwnLedgerOr([]), dealerReminderController.listReminders);

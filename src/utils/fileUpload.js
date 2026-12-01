@@ -16,6 +16,7 @@ const folderMap = {
   visits_documents: "employee/visits/documents", // NEW
   distributor_documents: "employee/dist-documents",
   distributor_agreement: 'distributor/dist-letters',
+  
   company: 'company/images',
   txn_payments: "txn-master/payment",
   txn_receipt: "txn-master/receipt",
@@ -31,6 +32,9 @@ const folderMap = {
   task_proof: "task/task_proof",
   adr_documents: "additional-discount/documents",
   penalty_evidence: "hr/penalty/evidence", // NEW (crm11) — penalty request evidence
+  distributor_drafts: "distributor/drafts",   // FIX 01-Dec — distributor onboarding drafts (distributorDraft.controller)
+  abs_payment: "abs/payment-proofs",          // FIX 01-Dec — ABS advance payment proof (absPayment.controller)
+  abs_delivery: "abs/delivery-pod",           // FIX 01-Dec — ABS proof of delivery (absDispatch.controller)
   chat_documents: "chat/documents", chat_images: "chat/images", chat_kyc: "chat/kyc", chat_groups: "chat/groups",
 };
 

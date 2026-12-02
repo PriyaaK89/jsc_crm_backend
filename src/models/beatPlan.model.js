@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { sharedBeatPartySql } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 // Use this value in transitionStatus() when a column should be set to NOW()
 const NOW = Symbol("NOW");
@@ -533,7 +534,12 @@ const countPartiesInScope = async (partyIds, teamIds) => {
 };
 
 // which of these parties already sit in another ACTIVE master beat
-const findPartyConflicts = async (partyIds, excludeBeatId = null) => {
+// Parties that already sit in another active master beat.
+// assignedUserId (the employee of the beat being saved, optional): a distributor whose ledger is
+// assigned to several employees may also sit in the beats of the other assigned employees, so
+// those beats are not a conflict (utils/ledgerAssignment.sharedBeatPartySql). Without
+// assignedUserId every other active beat is a conflict, as before.
+const findPartyConflicts = async (partyIds, excludeBeatId = null, assignedUserId = null) => {
   if (!partyIds.length) return [];
   const params = [partyIds];
   let exclude = "";
@@ -541,21 +547,28 @@ const findPartyConflicts = async (partyIds, excludeBeatId = null) => {
     exclude = "AND b.id <> ?";
     params.push(excludeBeatId);
   }
+  let shared = "";
+  if (assignedUserId) {
+    const s = sharedBeatPartySql("b", "c", "?", Number(assignedUserId));
+    shared = `AND NOT ${s.sql}`;
+    params.push(...s.params);
+  }
   const [rows] = await db.query(
     `SELECT bp.customer_id AS party_id, ${PARTY_NAME} AS party_name,
             b.id AS beat_id, b.name AS beat_name
      FROM beat_parties bp
      JOIN beats b ON b.id = bp.beat_id AND b.is_active = 1 AND b.source = 'MASTER'
      JOIN customers c ON c.id = bp.customer_id
-     WHERE bp.customer_id IN (?) ${exclude}`,
+     WHERE bp.customer_id IN (?) ${exclude} ${shared}`,
     params,
   );
   return rows;
 };
 
-// beat that each party is already in (for the picker badges)
-const getPartyBeatMap = async (partyIds, excludeBeatId = null) => {
-  const rows = await findPartyConflicts(partyIds, excludeBeatId);
+// beat that each party is already in (for the picker badges); with assignedUserId only the
+// beats that would really block this employee are returned
+const getPartyBeatMap = async (partyIds, excludeBeatId = null, assignedUserId = null) => {
+  const rows = await findPartyConflicts(partyIds, excludeBeatId, assignedUserId);
   return new Map(rows.map((r) => [r.party_id, r]));
 };
 

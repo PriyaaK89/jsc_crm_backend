@@ -348,8 +348,10 @@ const parsePartyIds = (value) => {
   return [...new Set(value.map((p) => toId(p, "party id")))];
 };
 
-// parties must belong to the manager's team and may sit in only ONE active beat
-const validateParties = async (partyIds, teamIds, excludeBeatId) => {
+// parties must belong to the manager's team and may sit in only ONE active beat.
+// assignedUserId = employee of the beat: a distributor whose ledger has several employees may
+// also sit in the beats of the other employees assigned to that ledger (one beat per employee).
+const validateParties = async (partyIds, teamIds, excludeBeatId, assignedUserId = null) => {
   if (!partyIds.length) return;
 
   const inTeam = await model.countPartiesInScope(partyIds, teamIds);
@@ -357,7 +359,7 @@ const validateParties = async (partyIds, teamIds, excludeBeatId) => {
     throw new HttpError(400, "Some parties do not belong to your team");
   }
 
-  const conflicts = await model.findPartyConflicts(partyIds, excludeBeatId);
+  const conflicts = await model.findPartyConflicts(partyIds, excludeBeatId, assignedUserId);
   if (conflicts.length) {
     const c = conflicts[0];
     const more = conflicts.length > 1 ? ` (and ${conflicts.length - 1} more)` : "";
@@ -495,7 +497,7 @@ exports.createBeat = wrap(async (req, res) => {
 
   const partyIds = parsePartyIds(req.body.party_ids) || [];
   if (!partyIds.length) throw new HttpError(400, "Select at least one party");
-  await validateParties(partyIds, team, null);
+  await validateParties(partyIds, team, null, assignedUserId);
 
   const id = await model.createBeat({
     ...base,
@@ -527,7 +529,17 @@ exports.updateBeat = wrap(async (req, res) => {
   const partyIds = parsePartyIds(req.body.party_ids);
   if (partyIds) {
     if (!partyIds.length) throw new HttpError(400, "Select at least one party");
-    await validateParties(partyIds, team, beatId);
+    await validateParties(partyIds, team, beatId, assignedUserId);
+  } else if (assignedUserId !== beat.assigned_user_id) {
+    // reassigned with the same parties: a shared distributor must not end up twice for the new employee
+    // (only the beat-conflict check; the parties themselves are unchanged)
+    const existing = await model.getBeatParties(beatId);
+    const conflicts = await model.findPartyConflicts(existing.map((p) => p.id), beatId, assignedUserId);
+    if (conflicts.length) {
+      const c = conflicts[0];
+      const more = conflicts.length > 1 ? ` (and ${conflicts.length - 1} more)` : "";
+      throw new HttpError(409, `${c.party_name} is already in beat "${c.beat_name}"${more}`);
+    }
   }
 
   const today = D.todayIST();
@@ -579,6 +591,7 @@ exports.setBeatStatus = wrap(async (req, res) => {
     parties.map((p) => p.id),
     await model.getSubordinateIds(me),
     beatId,
+    beat.assigned_user_id,
   );
   await model.setBeatActive(beatId, true);
   return ok(res, await beatPayload(beatId), "Beat activated");
@@ -613,9 +626,12 @@ exports.searchParties = wrap(async (req, res) => {
     offset,
   });
 
+  // with assigned_user_id: a shared distributor already in another assigned employee's beat is
+  // NOT shown as taken for this employee
   const beatMap = await model.getPartyBeatMap(
     rows.map((r) => r.id),
     excludeBeatId,
+    ownerId,
   );
 
   return ok(res, {

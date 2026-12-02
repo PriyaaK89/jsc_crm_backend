@@ -56,8 +56,31 @@ const isLedgerAssignedTo = async (runner, ledgerId, userId) => {
   return rows.length > 0;
 };
 
+// BEATS: a distributor normally sits in ONE active master beat. When its ledger has several
+// employees, it may also sit in the beats of the OTHER employees assigned to that ledger
+// (one beat per employee). This fragment is TRUE when the existing beat <otherBeatAlias> may
+// keep the party while the beat of employee <uidExpr> also gets it:
+//   - the party (<customerAlias>) is a distributor with a ledger,
+//   - the other beat belongs to a different employee,
+//   - employee <uidExpr> is assigned to that ledger (primary or additional).
+// uidExpr: "?" (params returned) or an SQL column such as "b.assigned_user_id" (no params).
+const sharedBeatPartySql = (otherBeatAlias, customerAlias, uidExpr = "?", userId = null) => ({
+  sql: `(${customerAlias}.type = 'distributor' AND ${customerAlias}.distributor_ledger_id IS NOT NULL
+         AND ${uidExpr} IS NOT NULL
+         AND ${otherBeatAlias}.assigned_user_id IS NOT NULL AND ${otherBeatAlias}.assigned_user_id <> ${uidExpr}
+         AND EXISTS (
+           SELECT 1 FROM ledgers sl
+           WHERE sl.id = ${customerAlias}.distributor_ledger_id
+             AND (sl.employee_under = ${uidExpr} OR EXISTS (
+               SELECT 1 FROM ${TABLE} slea
+               WHERE slea.ledger_id = sl.id AND slea.user_id = ${uidExpr} AND slea.is_active = 1))))`,
+  // one value per "?" above (4)
+  params: uidExpr === "?" ? [userId, userId, userId, userId] : [],
+});
+
 module.exports = {
   TABLE,
+  sharedBeatPartySql,
   assignedToUserSql,
   assignedToAnySql,
   getAdditionalEmployeeIds,

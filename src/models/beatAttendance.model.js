@@ -3,6 +3,7 @@
 // beat_plan_days, beat_notifications. New: emp_attendance.beat_id / beat_scope
 // and the beat_party_requests table (see sql/beat_attendance_party_requests.sql).
 const db = require("../config/db");
+const { sharedBeatPartySql } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 const PARTY_NAME = `COALESCE(NULLIF(c.firm_name, ''), c.name)`;
 
@@ -182,15 +183,19 @@ const getBeat = async (beatId) => {
   return rows[0] || null;
 };
 
-// another active manager beat that already holds this party (a party sits in one master beat)
-const findOtherMasterBeat = async (customerId, excludeBeatId, runner = db) => {
+// another active manager beat that already holds this party (a party sits in one master beat).
+// assignedUserId = employee of the beat the party is being added to: a distributor whose ledger
+// has several employees may also sit in the beats of the other assigned employees.
+const findOtherMasterBeat = async (customerId, excludeBeatId, runner = db, assignedUserId = null) => {
+  const s = assignedUserId ? sharedBeatPartySql("b", "c", "?", Number(assignedUserId)) : null;
   const [rows] = await runner.query(
     `SELECT b.id, b.name
      FROM beat_parties bp
      JOIN beats b ON b.id = bp.beat_id AND b.is_active = 1 AND b.source = 'MASTER'
-     WHERE bp.customer_id = ? AND b.id <> ?
+     JOIN customers c ON c.id = bp.customer_id
+     WHERE bp.customer_id = ? AND b.id <> ?${s ? ` AND NOT ${s.sql}` : ""}
      LIMIT 1`,
-    [customerId, excludeBeatId],
+    [customerId, excludeBeatId, ...(s ? s.params : [])],
   );
   return rows[0] || null;
 };
@@ -211,6 +216,7 @@ const REQUEST_SELECT = `
             FROM beat_parties obp
             JOIN beats ob ON ob.id = obp.beat_id AND ob.is_active = 1 AND ob.source = 'MASTER'
            WHERE obp.customer_id = r.customer_id AND ob.id <> r.beat_id
+             AND NOT ${sharedBeatPartySql("ob", "c", "b.assigned_user_id").sql}
            LIMIT 1) AS other_beat_name
   FROM beat_party_requests r
   JOIN users u ON u.id = r.user_id
@@ -316,7 +322,7 @@ const approveRequest = async (id, deciderId, remark) => {
     }
 
     const [[beat]] = await conn.query(
-      `SELECT id, is_active FROM beats WHERE id = ? FOR UPDATE`,
+      `SELECT id, is_active, assigned_user_id FROM beats WHERE id = ? FOR UPDATE`,
       [request.beat_id],
     );
     if (!beat || !beat.is_active) {
@@ -324,7 +330,7 @@ const approveRequest = async (id, deciderId, remark) => {
       return { code: "BEAT_INACTIVE" };
     }
 
-    const other = await findOtherMasterBeat(request.customer_id, request.beat_id, conn);
+    const other = await findOtherMasterBeat(request.customer_id, request.beat_id, conn, beat.assigned_user_id);
     if (other) {
       await conn.rollback();
       return { code: "OTHER_BEAT", otherBeatName: other.name };

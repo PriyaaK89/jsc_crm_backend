@@ -90,9 +90,9 @@ const generateDailySalaryInternal = async (employeeId, date) => {
     basicSalary = perDaySalary;
   } else if (attendance.attendance_unit === "half") {
     basicSalary = perDaySalary * 0.5;
-  }  else if (["week_off", "holiday"].includes(attendance.attendance_unit)) {
-  basicSalary = perDaySalary; // paid, no work required
-}  else if (["absent", "leave"].includes(attendance.attendance_unit)) {
+  } else if (["week_off", "holiday"].includes(attendance.attendance_unit)) {
+    basicSalary = perDaySalary; // paid, no work required
+  } else if (["absent", "leave"].includes(attendance.attendance_unit)) {
     basicSalary = 0;
     // Still continue — don't return early — so a ₹0 row gets saved
   }
@@ -362,7 +362,7 @@ const formatTimeTo12Hour = (timeStr) => {
 };
 
 const deriveDayStatus = (row) => {
-  if (row.attendance_unit === 'holiday') return 'holiday'; 
+  if (row.attendance_unit === 'holiday') return 'holiday';
   if (row.status === 'leave') return 'leave';
   if (row.attendance_unit === 'absent') return 'absent';
   if (row.attendance_unit === 'half') return 'half_day';
@@ -446,11 +446,11 @@ exports.markAttendance = async (req, res) => {
 
 
       const {
-    work_type, field_work_type, travel_mode, vehicle_type,
-    public_transport, odometer_reading, visit_location,
-    district, route,
-    check_in_latitude, check_in_longitude, check_in_accuracy, check_in_device,
-  } = req.body;
+        work_type, field_work_type, travel_mode, vehicle_type,
+        public_transport, odometer_reading, visit_location,
+        district, route,
+        check_in_latitude, check_in_longitude, check_in_accuracy, check_in_device,
+      } = req.body;
 
       if (!work_type) { return res.status(400).json({ message: "Work type required" }); }
       if (work_type === "field" && !field_work_type) { return res.status(400).json({ message: "Field work type required" }); }
@@ -461,8 +461,8 @@ exports.markAttendance = async (req, res) => {
         });
       }
       if (work_type === "field" && travel_mode && !["public", "private", "company"].includes(travel_mode)) {
-    return res.status(400).json({ message: "Invalid travel mode" });
-  }
+        return res.status(400).json({ message: "Invalid travel mode" });
+      }
 
       if (work_type === "office") {
         const departmentId = await getEmployeeDepartmentId(employee_id);
@@ -523,24 +523,24 @@ exports.markAttendance = async (req, res) => {
       }
 
       const attendanceId = await Attendance.createAttendance([
-         employee_id,
-    "present",
-    null,
-    work_type,
-    field_work_type,
-    travel_mode,
-    vehicle_type,
-    public_transport,
-    hasValue(odometer_reading) ? String(odometer_reading).trim() : odometer_reading,
-    visit_location,
-    district,
-    route,
-    new Date(),          // check_in_time
-    checkInPoint.lat,
-    checkInPoint.lng,
-    check_in_accuracy || null,
-    check_in_device || null,
-    null, 
+        employee_id,
+        "present",
+        null,
+        work_type,
+        field_work_type,
+        travel_mode,
+        vehicle_type,
+        public_transport,
+        hasValue(odometer_reading) ? String(odometer_reading).trim() : odometer_reading,
+        visit_location,
+        district,
+        route,
+        new Date(),          // check_in_time
+        checkInPoint.lat,
+        checkInPoint.lng,
+        check_in_accuracy || null,
+        check_in_device || null,
+        null,
       ], beatToSave);
 
       if (req.files) {
@@ -586,9 +586,9 @@ exports.markAttendance = async (req, res) => {
       }
 
       const {
-    day_over_odometer_reading, day_over_location,
-    day_over_latitude, day_over_longitude, day_over_accuracy, day_over_device,
-  } = req.body;
+        day_over_odometer_reading, day_over_location,
+        day_over_latitude, day_over_longitude, day_over_accuracy, day_over_device,
+      } = req.body;
 
       if (todayAttendance.work_type === "field" && todayAttendance.travel_mode === "private" && !day_over_odometer_reading
       ) {
@@ -601,7 +601,7 @@ exports.markAttendance = async (req, res) => {
         }
         const startReading = todayAttendance.odometer_reading;
         if (hasValue(startReading) && /^\d+$/.test(String(startReading).trim()) &&
-            Number(endReading) < Number(String(startReading).trim())) {
+          Number(endReading) < Number(String(startReading).trim())) {
           return res.status(400).json({
             message: `Ending odometer reading (${endReading}) cannot be less than the starting reading (${String(startReading).trim()}).`,
             code: "ODOMETER_LESS_THAN_START",
@@ -672,17 +672,24 @@ exports.markAttendance = async (req, res) => {
 
       // ================== NEW LOGIC END ==================
 
+      let { unit, late } = calculateAttendanceUnit({
+        checkInTime: todayAttendance.check_in_time,
+        workingMinutes,
+      });
+      const message = "Day over marked successfully";
+      const totalVisits = null;
+
       await Attendance.updateDayOver([
         workingMinutes,
         unit,
         late,
-          hasValue(day_over_odometer_reading) ? String(day_over_odometer_reading).trim() : day_over_odometer_reading,
-    day_over_location,
-    dayOverPoint.lat,
-    dayOverPoint.lng,
-    day_over_accuracy || null,
-    day_over_device || null,
-    todayAttendance.id,
+        hasValue(day_over_odometer_reading) ? String(day_over_odometer_reading).trim() : day_over_odometer_reading,
+        day_over_location,
+        dayOverPoint.lat,
+        dayOverPoint.lng,
+        day_over_accuracy || null,
+        day_over_device || null,
+        todayAttendance.id,
       ]);
       await generateDailySalaryInternal(employee_id, new Date().toISOString().split("T")[0],);
 
@@ -776,7 +783,7 @@ exports.getMyAttendance = async (req, res) => {
       offset,
     });
 
-      const attendanceWithStatus = attendance.map((row) => ({
+    const attendanceWithStatus = attendance.map((row) => ({
       ...row,
       day_status: deriveDayStatus(row),
     }));
@@ -796,7 +803,7 @@ exports.getMyAttendance = async (req, res) => {
         total_pages: Math.ceil(totalRecords / limit),
       },
       // attendance,
-        attendance: attendanceWithStatus, 
+      attendance: attendanceWithStatus,
     });
   } catch (error) {
     console.error("My Attendance Error:", error);
@@ -823,7 +830,7 @@ exports.getDayWiseAttendance = async (req, res) => {
       offset,
     });
 
-     const attendanceWithStatus = attendance.map((row) => ({
+    const attendanceWithStatus = attendance.map((row) => ({
       ...row,
       day_status: deriveDayStatus(row),
     }));
@@ -849,7 +856,7 @@ exports.getDayWiseAttendance = async (req, res) => {
         total_pages: Math.ceil(totalRecords / limit),
       },
       // attendance,
-       attendance: attendanceWithStatus,
+      attendance: attendanceWithStatus,
     });
   } catch (error) {
     console.error("Day-wise Attendance Error:", error);
@@ -983,7 +990,7 @@ exports.getMyTeamAttendance = async (req, res) => {
 
 exports.getMyTodayAttendance = async (req, res) => {
   try {
-  const { employee_id } = req.params; // CHANGED — matches the route's :employee_id
+    const { employee_id } = req.params; // CHANGED — matches the route's :employee_id
 
     if (!employee_id) {
       return res.status(401).json({ success: false, message: "Unauthorized" });
@@ -1009,11 +1016,11 @@ exports.getMyTodayAttendance = async (req, res) => {
     const formatIST = (date) =>
       date
         ? date.toLocaleTimeString("en-IN", {
-            timeZone: "Asia/Kolkata",
-            hour: "numeric",
-            minute: "2-digit",
-            hour12: true,
-          })
+          timeZone: "Asia/Kolkata",
+          hour: "numeric",
+          minute: "2-digit",
+          hour12: true,
+        })
         : null;
 
     return res.json({
@@ -1191,7 +1198,7 @@ module.exports.generateDailySalaryInternal = generateDailySalaryInternal;
 
 //   // Check if month locked
 //   const [[lockedRow]] = await require("../config/db").query(
-//     `SELECT salary_locked FROM emp_salary 
+//     `SELECT salary_locked FROM emp_salary
 //      WHERE employee_id = ? AND month = ? AND year = ?`,
 //     [employeeId, month, year],
 //   );

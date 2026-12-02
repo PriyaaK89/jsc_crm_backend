@@ -36,6 +36,7 @@ const salesModel = require("../../models/sales.model");
 const { getCurrentLedgerBalance } = require("../../models/ledger.model");
 const P = require("../../models/abs/absPayment.model");
 const A = require("./absHelpers");
+const { getAssignedEmployeeIds } = require("../../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 const { HttpError, wrap, ok } = A;
 
@@ -456,7 +457,8 @@ const deleteScheme = wrap(async (req, res) => {
 // GET /abs/parties?search — distributors / dealers this user may book for
 const listParties = wrap(async (req, res) => {
   const scope = await A.scopeIds(req);
-  const rows = await bpSettings.listDistributors({ userIds: scope, search: A.text(req.query.search, "search", { max: 100 }), page: req.query.page, limit: req.query.limit || 50 });
+  // includeAdditional: parties where the user (or his team) is an additional employee too
+  const rows = await bpSettings.listDistributors({ userIds: scope, search: A.text(req.query.search, "search", { max: 100 }), page: req.query.page, limit: req.query.limit || 50, includeAdditional: true });
   return ok(res, rows);
 });
 
@@ -466,8 +468,12 @@ const getPartySummary = wrap(async (req, res) => {
   const party = await setup.getParty(id);
   if (!party) throw new HttpError(404, "Party not found (a ledger under Sundry Debtors)");
   const scope = await A.scopeIds(req);
-  if (scope !== null && !(party.employee_under && A.canSeeUser(scope, party.employee_under))) {
-    throw new HttpError(403, "This party is not in your area");
+  if (scope !== null) {
+    // primary or additional employee of the party is in the user's area
+    const assigned = await getAssignedEmployeeIds(db, party.ledger_id, party.employee_under);
+    if (!assigned.some((id) => A.canSeeUser(scope, id))) {
+      throw new HttpError(403, "This party is not in your area");
+    }
   }
   const conn = await db.getConnection();
   try {

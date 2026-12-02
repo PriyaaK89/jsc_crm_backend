@@ -1024,6 +1024,8 @@ const deleteLedgerModel = async (connection, id) => {
   await connection.query( `DELETE FROM ledger_bank_details WHERE ledger_id = ?`, [id] );
   await connection.query( `DELETE FROM ledger_interest_config WHERE ledger_id = ?`, [id] );
   await connection.query( `DELETE FROM ledger_other_details WHERE ledger_id = ?`, [id] );
+  // NEW: the ledger's additional employees go with the ledger (same transaction)
+  await connection.query( `DELETE FROM ledger_employee_assignments WHERE ledger_id = ?`, [id] );
   await connection.query( `DELETE FROM ledgers WHERE id = ?`, [id] );
 };
 
@@ -1060,6 +1062,13 @@ const getLedgerDropdownModel = async (search = "") => {
       l.employee_under,
 
       COALESCE(u.name, '') AS employee_name,
+
+      -- NEW: number of additional employees on the ledger
+      (
+        SELECT COUNT(*)
+        FROM ledger_employee_assignments lea
+        WHERE lea.ledger_id = l.id AND lea.is_active = 1
+      ) AS additional_employee_count,
 
       l.group_id,
       ag.group_name,
@@ -1247,12 +1256,19 @@ const getMyAssignedLedgersModel = async (employeeId) => {
         LIMIT 1
       ) AS credit_interest_rate,
 
-      l.created_at
+      l.created_at,
+
+      -- NEW: PRIMARY = ledgers.employee_under, ADDITIONAL = ledger_employee_assignments
+      CASE WHEN l.employee_under = ? THEN 'PRIMARY' ELSE 'ADDITIONAL' END AS assignment_type
     FROM ledgers l
     WHERE l.employee_under = ?
+       OR EXISTS (
+         SELECT 1 FROM ledger_employee_assignments lea
+         WHERE lea.ledger_id = l.id AND lea.user_id = ? AND lea.is_active = 1
+       )
     ORDER BY l.ledger_name ASC
     `,
-    [employeeId]
+    [employeeId, employeeId, employeeId]
   );
 
   return rows;

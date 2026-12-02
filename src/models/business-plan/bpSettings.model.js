@@ -1,5 +1,6 @@
 // Business Plan: settings, dropdown lists, territories and lookups.
 const db = require("../../config/db");
+const { assignedToAnySql } = require("../../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 const LIST_KEYS = ["FINANCIAL_YEAR", "SEASON", "PLAN_TYPE", "GAP_REASON"];
 
@@ -348,13 +349,21 @@ const getEmployee = async (id) => {
 //   userIds          : only ledgers assigned (employee_under) to these users (null = all)
 //   excludePlanId    : leave out the ledgers already in this plan
 //   excludeOwnerIds  : leave out ledgers assigned to these users (the person preparing the plan)
-const listDistributors = async ({ userIds, search, page, limit, excludePlanId = null, excludeOwnerIds = [] }) => {
+//   includeAdditional: also ledgers where these users are additional employees (Advance Booking).
+//                      Business Plan keeps the primary employee only (targets are not counted twice).
+const listDistributors = async ({ userIds, search, page, limit, excludePlanId = null, excludeOwnerIds = [], includeAdditional = false }) => {
   const where = ["ag.group_name = ?"];
   const params = [DEBTOR_GROUP];
   if (userIds) {
     if (!userIds.length) return [];
-    where.push("l.employee_under IN (?)");
-    params.push(userIds);
+    if (includeAdditional) {
+      const a = assignedToAnySql("l", userIds);
+      where.push(a.sql);
+      params.push(...a.params);
+    } else {
+      where.push("l.employee_under IN (?)");
+      params.push(userIds);
+    }
   }
   const notOwners = (excludeOwnerIds || []).filter(Boolean);
   if (notOwners.length) {

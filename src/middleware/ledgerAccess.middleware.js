@@ -3,8 +3,9 @@
 // allowOwnLedgerOr(codes, key = "ledger_id")
 //   Lets the request through when ANY of these is true:
 //     1. the user is Admin / Super Admin, or has one of `codes` (the normal permission check)
-//     2. the ledger (read from params / query / body `key`) is assigned (ledgers.employee_under)
-//        to the user or to somebody below him in the reporting line (users.reporting_under)
+//     2. the ledger (read from params / query / body `key`) is assigned (ledgers.employee_under,
+//        or an additional employee in ledger_employee_assignments) to the user or to somebody
+//        below him in the reporting line (users.reporting_under)
 //     3. the ledger is a dealer ("Sundry Debtors") and the user has VIEW_ALL_DISTRIBUTORS
 //        (he sees every dealer on the Dealer List, so he may open their ledger)
 //   Otherwise it answers 403 exactly like checkPermission (the same audit-mode rule too).
@@ -57,9 +58,10 @@ const allowOwnLedgerOr = (codes, key = "ledger_id") => {
       if (ledger.group_name === dealers.DEBTOR_GROUP && access.codes.has(VIEW_ALL_DISTRIBUTORS)) return next();
 
       // 2. own ledger or a ledger of the reporting team
-      if (ledger.employee_under) {
-        const team = await userModel.getSubordinateIds(req.user.id);
-        if (team.map(Number).includes(Number(ledger.employee_under))) return next();
+      const assigned = ledger.assigned_employee_ids || (ledger.employee_under ? [Number(ledger.employee_under)] : []);
+      if (assigned.length) {
+        const team = (await userModel.getSubordinateIds(req.user.id)).map(Number);
+        if (assigned.some((id) => team.includes(Number(id)))) return next();
       }
       return deny(req, res, next, list);
     } catch (err) {

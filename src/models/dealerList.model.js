@@ -11,6 +11,7 @@
 //   total_debit   = sum of the Dr balances
 //   total_credit  = sum of the Cr balances (shown as a positive amount)
 const db = require("../config/db");
+const { assignedToAnySql, TABLE: ASSIGN_TABLE } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 const DEBTOR_GROUP = "Sundry Debtors";
 const MAX_LIMIT = 100;
@@ -30,8 +31,10 @@ const buildWhere = ({ userIds, search }) => {
   const params = [DEBTOR_GROUP];
   if (userIds) {
     if (!userIds.length) return null;
-    where.push("l.employee_under IN (?)");
-    params.push(userIds);
+    // primary employee or an additional employee is one of these users
+    const a = assignedToAnySql("l", userIds);
+    where.push(a.sql);
+    params.push(...a.params);
   }
   if (search) {
     const s = `%${search}%`;
@@ -92,6 +95,11 @@ const shapeDealer = (r) => {
     pincode: r.pincode || "",
     officer_id: r.employee_under || null,
     officer_name: r.officer_name || "",
+    // NEW: additional employees of the dealer (ids); the primary is officer_id
+    additional_employee_ids: String(r.additional_employee_ids || "")
+      .split(",")
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n > 0),
     credit_limit: round2(r.credit_limit),
     balance, // signed: + Dr, - Cr
     balance_amount: Math.abs(balance),
@@ -128,6 +136,8 @@ const listDealers = async ({ userIds, search = "", page = 1, limit = 20 }) => {
   const [rows] = await db.query(
     `SELECT l.id, l.ledger_name, l.location, l.state, l.pincode, l.gst_no, l.credit_limit, l.employee_under,
             u.name AS officer_name,
+            (SELECT GROUP_CONCAT(lea2.user_id) FROM ${ASSIGN_TABLE} lea2
+              WHERE lea2.ledger_id = l.id AND lea2.is_active = 1) AS additional_employee_ids,
             lod.contact, lod.customer_name AS contact_person, lod.address, lod.district,
             (SELECT c.contact_number FROM customers c
               WHERE c.type = 'distributor' AND c.distributor_ledger_id = l.id
@@ -184,13 +194,24 @@ const listDealers = async ({ userIds, search = "", page = 1, limit = 20 }) => {
 // owner of a ledger (for the party-ledger access check); null when it does not exist
 const getLedgerOwner = async (ledgerId) => {
   const [rows] = await db.query(
-    `SELECT l.id, l.employee_under, ag.group_name
+    `SELECT l.id, l.employee_under, ag.group_name,
+            (SELECT GROUP_CONCAT(lea.user_id) FROM ${ASSIGN_TABLE} lea
+              WHERE lea.ledger_id = l.id AND lea.is_active = 1) AS additional_employee_ids
      FROM ledgers l
      LEFT JOIN account_groups ag ON ag.id = l.group_id
      WHERE l.id = ?`,
     [ledgerId],
   );
-  return rows[0] || null;
+  if (!rows[0]) return null;
+  // NEW: assigned_employee_ids = primary + additional employees
+  const extra = String(rows[0].additional_employee_ids || "")
+    .split(",")
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n > 0);
+  const assigned = [];
+  if (rows[0].employee_under) assigned.push(Number(rows[0].employee_under));
+  for (const id of extra) if (!assigned.includes(id)) assigned.push(id);
+  return { ...rows[0], assigned_employee_ids: assigned };
 };
 
 /**

@@ -663,6 +663,8 @@ const getLedgerDropdown = async (req, res) => {
         name: row.group_name,
       },
       emp_name: row.employee_name,
+      employee_under: row.employee_under ?? null, // NEW: primary employee id
+      additional_employee_count: Number(row.additional_employee_count) || 0, // NEW
 
       state: row.state,
       gst_no: row.gst_no,

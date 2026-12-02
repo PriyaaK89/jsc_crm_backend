@@ -6,6 +6,8 @@ const { getPresignedUrl } = require("../../utils/fileUpload");
 const salesModel = require("../../models/sales.model");
 const purchaseModal = require("../../models/purchaseTxnMaster.model");
 const adrSales = require("../../services/additional-discount/adrSalesIntegration");
+// NEW — record every sales order / collection under the employee who actually did it
+const { applySalesPerformer, applyReceiptPerformer } = require("../../utils/activityOwner");
 
 const addPresignedUrls = async (payload) => {
   if (!payload) { return payload; }
@@ -75,6 +77,10 @@ const customerLedger = await purchaseModal.getLedgerById(
 if (!customerLedger) {
   throw new Error("Customer ledger not found");
 }
+
+// NEW: the order is recorded under the employee who raised it (never automatically the ledger's
+// primary employee); an office entry keeps the employee chosen in the form
+await applySalesPerformer(connection, data, employeeId);
 
 // Additional discount: check and price the lines that use an approved discount (no-op
 // without such lines), before the credit check so it sees the discounted total
@@ -360,6 +366,10 @@ exports.createReceiptApprovalRequest = async (req, res) => {
           : data.entries || [],
       attachment,
     };
+
+    // NEW: the collection is recorded under the employee who collected it (the APK used to send
+    // the ledger's primary employee); an office entry keeps the employee chosen in the form
+    await applyReceiptPerformer(connection, payload, employeeId);
 
     const approvalId = await transactionApprovalModel.createApprovalRequest(connection, {
       transaction_type: "RECEIPT",

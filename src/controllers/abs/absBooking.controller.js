@@ -29,6 +29,7 @@ const AP = require("../../models/business-plan/bpApproval.model");
 const WF = require("../business-plan/bpWorkflow");
 const pricing = require("../../services/abs/absPricing");
 const A = require("./absHelpers");
+const { getAssignedEmployeeIds } = require("../../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 const { HttpError, wrap, ok } = A;
 
@@ -164,8 +165,12 @@ const readBooking = async (req, body, existing = null) => {
   const party = await setup.getParty(partyId);
   if (!party) throw new HttpError(400, "Party not found (select a distributor / dealer ledger)");
   const scope = await A.scopeIds(req);
-  if (scope !== null && !(party.employee_under && A.canSeeUser(scope, party.employee_under))) {
-    throw new HttpError(403, "You can book only for parties in your area");
+  if (scope !== null) {
+    // primary or additional employee of the party is in the user's area
+    const assigned = await getAssignedEmployeeIds(db, party.ledger_id, party.employee_under);
+    if (!assigned.some((id) => A.canSeeUser(scope, id))) {
+      throw new HttpError(403, "You can book only for parties in your area");
+    }
   }
 
   const from = A.date(body.requested_delivery_from, "Requested delivery from");

@@ -2,6 +2,7 @@ const db = require("../../config/db");
 const transactionApprovalModel = require("../../models/transaction-flow/transactionApproval.model");
 const { validateApprover } = require("./validation");
 const receiptApprovalService = require("../../services/sales/createReceiptTransaction.service");
+const { applyReceiptPerformer } = require("../../utils/activityOwner"); // NEW — activity owner
 
 exports.approveReceiptOrder = async (req, res) => {
   const connection = await db.getConnection();
@@ -87,6 +88,9 @@ exports.approveReceiptOrder = async (req, res) => {
 
     } else if (approval.approval_level === "SENIOR") {
       /* FINAL APPROVAL -> actually create the receipt + ledger entries */
+      // NEW: the collection is recorded under the employee who collected it (also fixes requests
+      // raised before this update that still carry the ledger's primary employee)
+      await applyReceiptPerformer(connection, newPayload, approval.created_by);
       const result = await receiptApprovalService.executeApprovedReceipt(
         connection,
         newPayload,

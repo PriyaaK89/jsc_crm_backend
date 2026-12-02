@@ -409,26 +409,32 @@ const listManagedBeats = async ({
 const PARTY_NAME = `COALESCE(NULLIF(c.firm_name, ''), c.name)`;
 
 // Customers that belong to these employees:
-//   distributor        -> its ledger is assigned to the employee (ledgers.employee_under)
+//   distributor        -> its ledger is assigned to the employee (ledgers.employee_under, or an
+//                         additional employee in ledger_employee_assignments)
 //   retailer / farmer  -> registered by the employee, or sitting under one of his distributors
+// ledger <alias> assigned to the employees (primary or additional); 2 params: ids, ids
+const ASSIGNED = (alias) => `(${alias}.employee_under IN (?) OR EXISTS (
+        SELECT 1 FROM ledger_employee_assignments lea_${alias}
+        WHERE lea_${alias}.ledger_id = ${alias}.id AND lea_${alias}.user_id IN (?) AND lea_${alias}.is_active = 1))`;
 const PARTY_SCOPE = `(
-     (c.type = 'distributor' AND dl.employee_under IN (?))
+     (c.type = 'distributor' AND ${ASSIGNED("dl")})
   OR (c.type IN ('retailer', 'farmer') AND c.created_by IN (?))
   OR (c.type = 'retailer' AND EXISTS (
         SELECT 1 FROM retailer_distributors rd
         JOIN ledgers l2 ON l2.id = rd.distributor_ledger_id
-        WHERE rd.retailer_id = c.id AND l2.employee_under IN (?)))
+        WHERE rd.retailer_id = c.id AND ${ASSIGNED("l2")}))
   OR (c.type = 'farmer' AND EXISTS (
         SELECT 1 FROM farmer_distributors fd
         JOIN ledgers l3 ON l3.id = fd.distributor_ledger_id
-        WHERE fd.farmer_id = c.id AND l3.employee_under IN (?)))
+        WHERE fd.farmer_id = c.id AND ${ASSIGNED("l3")}))
   OR (c.type = 'farmer' AND EXISTS (
         SELECT 1 FROM farmer_retailers fr
         JOIN retailer_distributors rd2 ON rd2.retailer_id = fr.retailer_id
         JOIN ledgers l4 ON l4.id = rd2.distributor_ledger_id
-        WHERE fr.farmer_id = c.id AND l4.employee_under IN (?)))
+        WHERE fr.farmer_id = c.id AND ${ASSIGNED("l4")}))
 )`;
-const scopeParams = (ids) => [ids, ids, ids, ids, ids];
+// order of the ? in PARTY_SCOPE: dl(2), created_by(1), l2(2), l3(2), l4(2)
+const scopeParams = (ids) => [ids, ids, ids, ids, ids, ids, ids, ids, ids];
 
 const PARTY_FROM = `
   FROM customers c
@@ -446,12 +452,14 @@ const ensureDistributorCustomers = async (employeeIds) => {
      SELECT 'distributor', l.ledger_name, l.ledger_name, l.gst_no, l.state, l.pincode,
             l.id, l.employee_under
      FROM ledgers l
-     WHERE l.employee_under IN (?)
+     WHERE (l.employee_under IN (?) OR EXISTS (
+             SELECT 1 FROM ledger_employee_assignments lea
+             WHERE lea.ledger_id = l.id AND lea.user_id IN (?) AND lea.is_active = 1))
        AND NOT EXISTS (
          SELECT 1 FROM customers c
          WHERE c.type = 'distributor' AND c.distributor_ledger_id = l.id
        )`,
-    [employeeIds],
+    [employeeIds, employeeIds],
   );
 };
 

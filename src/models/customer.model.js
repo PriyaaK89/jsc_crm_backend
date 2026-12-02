@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { assignedToUserSql } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 exports.createCustomer = async (data) => {
   const query = `INSERT INTO customers
@@ -53,13 +54,15 @@ const [ledgerRows] = await db.query(
 
 // "Assigned ledger list" — used for visit_type = distributor, AND as the
 // distributor picker whenever a new retailer or new farmer's retailer is created.
+// Assigned = primary employee (ledgers.employee_under) or an additional employee.
 exports.getAssignedDistributorLedgers = async (employeeId) => {
+  const a = assignedToUserSql("l", employeeId);
   const [rows] = await db.query(
-    `SELECT id, ledger_name, location, state, district
-     FROM ledgers
-     WHERE employee_under = ?
-     ORDER BY ledger_name ASC`,
-    [employeeId]
+    `SELECT l.id, l.ledger_name, l.location, l.state, l.district
+     FROM ledgers l
+     WHERE ${a.sql}
+     ORDER BY l.ledger_name ASC`,
+    a.params
   );
   return rows;
 };
@@ -256,10 +259,14 @@ exports.canManageCustomer = async (customerId, employeeId, isAdmin) => {
 exports.getLedgerForEmployee = async (ledgerId, employeeId, isAdmin) => {
   const [rows] = isAdmin
     ? await db.query(`SELECT id FROM ledgers WHERE id = ? LIMIT 1`, [ledgerId])
-    : await db.query(
-        `SELECT id FROM ledgers WHERE id = ? AND employee_under = ? LIMIT 1`,
-        [ledgerId, employeeId]
-      );
+    : await (() => {
+        // primary or additional employee of the ledger
+        const a = assignedToUserSql("l", employeeId);
+        return db.query(
+          `SELECT l.id FROM ledgers l WHERE l.id = ? AND ${a.sql} LIMIT 1`,
+          [ledgerId, ...a.params]
+        );
+      })();
   return rows[0] || null;
 };
 

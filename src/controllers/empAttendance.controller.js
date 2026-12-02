@@ -644,31 +644,31 @@ exports.markAttendance = async (req, res) => {
 
       // ================== NEW LOGIC START ==================
 
-      let totalVisits = 0;
+      // let totalVisits = 0;
 
-      if (todayAttendance.work_type === "field") {
-        const [visitRows] = await db.query(
-          // Not Verified visits do not count towards the 4-visit minimum
-          `SELECT COUNT(*) as total  FROM visits  WHERE user_id = ?  AND DATE(created_at) = CURDATE()
-             AND verification_status <> 'NOT_VERIFIED'`,
-          [employee_id],
-        );
+      // if (todayAttendance.work_type === "field") {
+      //   const [visitRows] = await db.query(
+      //     // Not Verified visits do not count towards the 4-visit minimum
+      //     `SELECT COUNT(*) as total  FROM visits  WHERE user_id = ?  AND DATE(created_at) = CURDATE()
+      //        AND verification_status <> 'NOT_VERIFIED'`,
+      //     [employee_id],
+      //   );
 
-        totalVisits = visitRows[0].total;
-      }
+      //   totalVisits = visitRows[0].total;
+      // }
 
-      // Default calculation
-      let { unit, late } = calculateAttendanceUnit({
-        checkInTime: todayAttendance.check_in_time,
-        workingMinutes,
-      });
+      // // Default calculation
+      // let { unit, late } = calculateAttendanceUnit({
+      //   checkInTime: todayAttendance.check_in_time,
+      //   workingMinutes,
+      // });
 
-      let message = "Day over marked successfully";
-      //  FORCE HALF DAY IF VISITS < 4
-      if (todayAttendance.work_type === "field" && totalVisits < 4) {
-        unit = "half";
-        message = `Day over marked successfully. Only ${totalVisits} visits completed. Minimum 4 required. Half day counted.`;
-      }
+      // let message = "Day over marked successfully";
+      // //  FORCE HALF DAY IF VISITS < 4
+      // if (todayAttendance.work_type === "field" && totalVisits < 4) {
+      //   unit = "half";
+      //   message = `Day over marked successfully. Only ${totalVisits} visits completed. Minimum 4 required. Half day counted.`;
+      // }
 
       // ================== NEW LOGIC END ==================
 
@@ -1083,6 +1083,54 @@ exports.getTodayAttendance = async (req, res) => {
   }
 };
 
+exports.adminMarkFullDay = async (req, res) => {
+  try {
+    const { employee_id, attendance_date, remark } = req.body;
+
+    if (!employee_id || !/^\d{4}-\d{2}-\d{2}$/.test(String(attendance_date || ""))) {
+      return res.status(400).json({ message: "employee_id and attendance_date (YYYY-MM-DD) are required" });
+    }
+
+    const attendance = await Attendance.getAttendanceByEmployeeDate(employee_id, attendance_date);
+    if (!attendance) {
+      return res.status(404).json({ message: "No attendance found for this employee on this date" });
+    }
+
+    const protectedStates = ["leave", "holiday", "week_off", "WEEK_OFF"];
+    if (protectedStates.includes(attendance.status) || protectedStates.includes(attendance.attendance_unit)) {
+      return res.status(400).json({ message: "Leave / holiday / week-off days cannot be changed here" });
+    }
+
+    if (attendance.status === "day_over" && attendance.attendance_unit === "full") {
+      return res.status(400).json({ message: "This day is already marked as Full Day" });
+    }
+
+    // generateDailySalaryInternal silently skips locked months, so refuse up front
+    const year = Number(attendance_date.slice(0, 4));
+    const month = Number(attendance_date.slice(5, 7));
+    const [[lockedRow]] = await db.query(
+      `SELECT salary_locked FROM emp_salary WHERE employee_id = ? AND month = ? AND year = ?`,
+      [employee_id, month, year],
+    );
+    if (lockedRow && lockedRow.salary_locked === 1) {
+      return res.status(400).json({ message: "Salary for this month is locked. Unlock it before changing attendance." });
+    }
+
+    await Attendance.adminMarkFullDay({
+      attendanceId: attendance.id,
+      adminId: req.user.id,
+      remark: remark ? String(remark).trim().slice(0, 255) : null,
+    });
+
+    // Re-generate that day's salary -> basic = full per-day salary
+    await generateDailySalaryInternal(Number(employee_id), attendance_date);
+
+    return res.json({ message: "Day marked as Full Day and salary updated" });
+  } catch (error) {
+    console.error("Admin Mark Full Day Error:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+};
 
 module.exports.generateDailySalaryInternal = generateDailySalaryInternal;
 

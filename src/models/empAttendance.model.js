@@ -517,6 +517,33 @@ exports.getMonthlyAttendanceSummary = async (employeeId, month, year) => {
   };
 };
 
+// Attendance row of ANY date (getTodayAttendance only works for CURDATE())
+exports.getAttendanceByEmployeeDate = async (employeeId, date) => {
+  const [rows] = await db.query(
+    `SELECT * FROM emp_attendance WHERE employee_id = ? AND attendance_date = ?`,
+    [employeeId, date],
+  );
+  return rows[0];
+};
+
+// Admin forces the day to Day Over + Full Day.
+// If the employee never did day over, check_out_time falls back to check_in_time
+// (so the day counts as closed and salary generation runs).
+exports.adminMarkFullDay = async ({ attendanceId, adminId, remark }) => {
+  const [result] = await db.query(
+    `UPDATE emp_attendance SET
+       status = 'day_over',
+       attendance_unit = 'full',
+       check_out_time = COALESCE(check_out_time, check_in_time),
+       admin_marked_by = ?,
+       admin_marked_at = NOW(),
+       admin_remark = ?
+     WHERE id = ?`,
+    [adminId, remark || null, attendanceId],
+  );
+  return result.affectedRows;
+};
+
 // exports.getTodayAttendance = async (employeeId) => {
 //   const [rows] = await db.query(
 //     `SELECT id, status, work_type, field_work_type, visit_location,

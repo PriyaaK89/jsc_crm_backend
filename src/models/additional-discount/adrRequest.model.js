@@ -1,6 +1,7 @@
 // Additional Discount (ADR): requests, items, approvals, history, attachments.
 const db = require("../../config/db");
 const { STATUS_LABEL, IN_APPROVAL } = require("../../services/additional-discount/adrConstants");
+const { assignedToUserSql } = require("../../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 const n = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
 const n0 = (v) => Number(v || 0);
@@ -61,13 +62,14 @@ const searchProducts = async ({ search = "", limit = 30 } = {}, runner = db) => 
   }));
 };
 
-// Sundry Debtors parties: own (employee_under = user) or all (admin)
+// Sundry Debtors parties: own (primary or additional employee = user) or all (admin)
 const searchParties = async ({ userId, all = false, search = "", limit = 50 } = {}, runner = db) => {
   const where = ["ag.group_name = 'Sundry Debtors'", "l.ledger_name LIKE ?"];
   const params = [`%${search}%`];
   if (!all) {
-    where.push("l.employee_under = ?");
-    params.push(userId);
+    const a = assignedToUserSql("l", userId);
+    where.push(a.sql);
+    params.push(...a.params);
   }
   const [rows] = await runner.query(
     `SELECT l.id, l.ledger_name, l.state, l.gst_no, l.employee_under, eu.name AS employee_name

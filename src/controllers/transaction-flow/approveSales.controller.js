@@ -5,6 +5,7 @@ const salesApprovalService = require("../../services/sales/createSalesTransactio
 const adrSales = require("../../services/additional-discount/adrSalesIntegration");
 const { uploadFileToMinio,getPresignedUrl, fetchMinioObjectAsBuffer } = require("../../utils/fileUpload");
 const salesOrderNotifications = require("../../services/sales/salesOrderNotifications.service");
+const { applySalesPerformer } = require("../../utils/activityOwner"); // NEW — activity owner
 const ledgerModel = require("../../models/ledger.model");
 const {formatMobileForWhatsapp, formatOrderNoForWhatsapp} = require("../../utils/helper");
 
@@ -165,6 +166,9 @@ exports.approveSalesOrder = async (req, res) => {
 
     // ── SENIOR → FINALIZE ────────────────────────────────────────────────
     } else if (approval.approval_level === "SENIOR") {
+      // NEW: the sale is recorded under the employee who raised the order (also fixes requests
+      // that were raised before this update and are still pending)
+      await applySalesPerformer(connection, newPayload, approval.created_by);
       const result = await salesApprovalService.executeApprovedSales(
         connection,
         newPayload,

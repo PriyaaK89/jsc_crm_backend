@@ -35,6 +35,13 @@ router.get( "/today-attendance/:employee_id", auth, PM.checkPermissionOrTeam(["V
 router.get( "/my-team-attendance", auth, attendanceController.getMyTeamAttendance );
 router.get("/get-my-today-attendance/:employee_id", auth, PM.checkPermissionOrTeam(["VIEW_ATTENDANCE_REPORT"], "employee_id"), attendanceController.getMyTodayAttendance);
 
+router.post(
+  "/admin-mark-day-over",
+  auth,
+  checkPermission("MARK_DAY_OVER_ADMIN"),   // or checkAdmin if you don't want a new permission
+  attendanceController.adminMarkFullDay,
+);
+
 router.get("/test-sunday-salary", auth, checkAdmin, async (req, res) => {
   try {
     await attendanceController.generateDailySalaryInternal(1, "2026-05-31"); // real employee id, last sunday

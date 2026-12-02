@@ -5,6 +5,7 @@ const db = require('../../config/db'); // mysql2/promise pool (same as the rest 
 const { uploadFileToMinio, getPresignedUrl } = require('../../utils/fileUpload');
 const { HttpError } = require('./httpError');
 const customerModel = require('../customer.model');
+const { isLedgerAssignedTo } = require('../../utils/ledgerAssignment'); // NEW — several employees per ledger
 
 // ---- CONFIG -----------------------------------------------------------
 const APPROVER_ROLES = ['ADMIN', 'SUPER_ADMIN']; // always approve, no permission needed
@@ -151,7 +152,8 @@ async function resolveDistributor(conn, b, user, isApprover) {
   );
   if (!rows.length) throw new HttpError(400, 'Selected distributor was not found');
   const l = rows[0];
-  if (!isApprover && Number(l.assigned) !== Number(user.id)) {
+  // primary employee, or one of the ledger's additional employees
+  if (!isApprover && Number(l.assigned) !== Number(user.id) && !(await isLedgerAssignedTo(conn, l.id, user.id))) {
     throw new HttpError(403, 'This distributor is not assigned to you');
   }
 

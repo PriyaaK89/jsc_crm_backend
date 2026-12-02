@@ -3,12 +3,12 @@
 //
 // Who sees which dealers:
 //   - Admin / Super Admin, or a user with VIEW_ALL_DISTRIBUTORS: every dealer
-//   - everybody else: dealers assigned (ledgers.employee_under) to him or to anybody below him
+//   - everybody else: dealers assigned (ledgers.employee_under or an additional employee) to him or to anybody below him
 //     in the reporting line (users.reporting_under, user.model.getSubordinateIds)
 // The access comes from the existing permission model (Permission.getUserAccess), the same one
 // the permission middleware uses.
 //
-// is_mine on each dealer = assigned to the logged-in user himself. The app allows
+// is_mine on each dealer = assigned to the logged-in user himself (primary or additional employee). The app allows
 // Visit / Order / Payment only for these (the forms list the user's own assigned ledgers).
 const Permission = require("../models/permission.model");
 const userModel = require("../models/user.model");
@@ -17,6 +17,7 @@ const { VIEW_ALL_DISTRIBUTORS } = require("../middleware/ledgerAccess.middleware
 const db = require("../config/db"); // NEW — Party Details
 const ledgerModel = require("../models/ledger.model"); // NEW
 const ledgerSummary = require("../models/ledger-report/partyLedgerReportSummary"); // NEW
+const { isLedgerAssignedTo } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 // { access, seesAll, userIds } for the logged-in user; null when the account is inactive
 const resolveScope = async (req) => {
@@ -49,7 +50,10 @@ exports.getDealerList = async (req, res) => {
       success: true,
       message: "Dealer list fetched successfully",
       data: {
-        items: result.items.map((d) => ({ ...d, is_mine: Number(d.officer_id) === me })),
+        items: result.items.map((d) => ({
+          ...d,
+          is_mine: Number(d.officer_id) === me || (d.additional_employee_ids || []).includes(me),
+        })),
         summary: result.summary,
         pagination: result.pagination,
         scope: scope.seesAll ? "ALL" : "TEAM",
@@ -127,6 +131,7 @@ exports.getPartyDetails = async (req, res) => {
       return res.status(404).json({ success: false, message: "Party not found" });
     }
     const figures = await ledgerSummary.getPartyBalanceFigures(ledgerId);
+    const isMine = await isLedgerAssignedTo(db, ledgerId, req.user.id); // primary or additional
 
     const phones = [];
     for (const v of [l.contact, l.responsible_person_contact]) {
@@ -166,7 +171,7 @@ exports.getPartyDetails = async (req, res) => {
         account_group: clean(l.group_name),
         account_sub_group: clean(l.sub_group_name),
         officer_name: clean(l.employee_under_name),
-        is_mine: Number(l.employee_under) === Number(req.user.id),
+        is_mine: isMine,
         credit_limit: money(l.credit_limit),
         credit_days: Number(l.default_credit_period) || 0,
         seed_licence_no: clean(l.seed_licence_no),

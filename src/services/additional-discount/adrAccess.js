@@ -13,6 +13,7 @@ const H = require("../../controllers/business-plan/bpHelpers");
 const AP = require("../../models/business-plan/bpApproval.model");
 const userModel = require("../../models/user.model");
 const { CODES, ADMIN_ROLES, MAX_CHAIN_DEPTH } = require("./adrConstants");
+const { isLedgerAssignedTo } = require("../../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 const loadNode = async (runner, id) => {
   const [rows] = await runner.query(
@@ -142,7 +143,8 @@ const canSeeRequest = async (req, r) => {
   return false;
 };
 
-// Parties the user may raise a request for: own parties (ledgers.employee_under = me);
+// Parties the user may raise a request for: own parties (ledgers.employee_under = me, or an
+// additional employee of the ledger);
 // Admin / Super Admin: every Sundry Debtors ledger.
 const partyAllowed = async (req, partyLedgerId, runner = db) => {
   const acc = await access(req);
@@ -156,6 +158,7 @@ const partyAllowed = async (req, partyLedgerId, runner = db) => {
   const p = rows[0];
   if (!p) return { ok: false, reason: "Party not found (it must be a Sundry Debtors ledger)" };
   if (acc.isAdmin || Number(p.employee_under) === Number(req.user.id)) return { ok: true, party: p };
+  if (await isLedgerAssignedTo(runner, p.id, req.user.id)) return { ok: true, party: p };
   return { ok: false, reason: "You can raise a request only for parties assigned to you" };
 };
 

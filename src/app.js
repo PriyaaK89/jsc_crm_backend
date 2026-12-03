@@ -113,6 +113,8 @@ const myHistoryRoute = require("../src/routes/myHistory.routes"); // NEW — My 
 const agreementRequestRoute = require("../src/routes/agreementRequest.routes"); // NEW — agreement requests
 const dayEndSummaryRoute = require("../src/routes/dayEndSummary.routes"); // NEW (crm10) — Day Over summary
 const penaltyRequestRoute = require("../src/routes/penaltyRequest.routes"); // NEW (crm11) — Penalty Requests
+const careersPublicRoute = require("../src/routes/careers/careersPublic.routes"); // NEW (careers) — website job openings + apply (no login)
+const careersRoute = require("../src/routes/careers/careers.routes"); // NEW (careers) — CRM job openings + applications
 
 // Health check
 app.get('/', (req, res) => {
@@ -206,6 +208,8 @@ app.use(myHistoryRoute); // NEW
 app.use(agreementRequestRoute); // NEW
 app.use(dayEndSummaryRoute); // NEW (crm10)
 app.use(penaltyRequestRoute); // NEW (crm11)
+app.use("/public/careers", careersPublicRoute); // NEW (careers)
+app.use("/careers", careersRoute); // NEW (careers)
 app.use( groupLocationTracking),
 
 

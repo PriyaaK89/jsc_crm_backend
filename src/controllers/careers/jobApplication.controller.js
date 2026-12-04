@@ -1,6 +1,6 @@
 // NEW (careers) — candidate applications.
 //   Website (no login):  POST /public/careers/apply  (multipart: job_id?, full_name, phone, email,
-//                        submission_key, resume)  - job_id empty = General Application
+//                        submission_key, applicant_type (general only), extra fields, resume)  - job_id empty = General Application
 //   CRM (login + permission):
 //     list, detail, resume preview / download   VIEW_JOB_APPLICATIONS
 //     status change (+ remarks, history)        MANAGE_JOB_APPLICATIONS
@@ -19,6 +19,7 @@ const db = require("../../config/db");
 const A = require("../../models/careers/jobApplication.model");
 const J = require("../../models/careers/jobOpening.model");
 const R = require("../../services/careers/careerRules");
+const F = require("../../services/careers/careerFormFields");
 const storage = require("../../services/careers/resumeStorage");
 const { notifyNewApplication } = require("../../services/careers/careerNotify");
 
@@ -43,13 +44,18 @@ exports.apply = wrap(async (req, res) => {
 
   // 2. the job must be open
   let jobTitle = null;
+  let job = null;
   if (!general) {
-    const job = await J.getPublic(values.job_opening_id);
+    job = await J.getPublic(values.job_opening_id);
     if (!job) {
       throw new CareerError(410, "This job is no longer accepting applications.", "JOB_NOT_AVAILABLE");
     }
     jobTitle = job.title;
   }
+
+  // extra fields: which form applies is decided from the job's department
+  const extra = F.validateExtra(req.body || {}, F.profileFor(job, (req.body || {}).applicant_type));
+  fieldErrors(extra.errors);
 
   // 3. the same form submitted again
   const already = await A.findByKey(db, values.submission_key);
@@ -101,6 +107,7 @@ exports.apply = wrap(async (req, res) => {
         throw new CareerError(409, DUPLICATE_MESSAGE(general), "DUPLICATE_APPLICATION");
       }
       const id = await A.insert(conn, {
+        ...extra.values,
         job_opening_id: values.job_opening_id,
         full_name: values.full_name,
         phone: values.phone,
@@ -185,6 +192,7 @@ const toRow = (r) => ({
   source: r.source,
   created_at: r.created_at,
   updated_at: r.updated_at,
+  ...F.toResponse(r),
 });
 
 const readFilters = (req, forcedJobId) => {

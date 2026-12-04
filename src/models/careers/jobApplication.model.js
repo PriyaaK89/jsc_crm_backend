@@ -2,6 +2,7 @@
 // resume_path (the MinIO key) is selected only by getResumeInfo(), which only the resume
 // stream endpoint uses; list and detail queries never return it.
 const db = require("../../config/db");
+const F = require("../../services/careers/careerFormFields");
 
 const likeOf = (s) => `%${String(s).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
@@ -31,6 +32,7 @@ const insert = async (conn, v) => {
   const cols = [
     "job_opening_id", "full_name", "phone", "email", "resume_path", "resume_name", "resume_mime",
     "resume_size", "status", "submission_key", "source", "ip_address", "user_agent",
+    ...F.COLUMNS,
   ];
   const [r] = await conn.query(
     `INSERT INTO job_applications (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
@@ -50,7 +52,8 @@ const addHistory = async (conn, { applicationId, fromStatus, toStatus, remarks, 
 // ------------------------------------------------------------------ CRM
 const LIST_COLS = `a.id, a.job_opening_id, a.full_name, a.phone, a.email, a.resume_name, a.resume_mime,
   a.resume_size, a.status, a.remarks, a.status_updated_at, a.source, a.created_at, a.updated_at,
-  j.title AS job_title, j.is_deleted AS job_is_deleted, su.name AS status_updated_by_name`;
+  j.title AS job_title, j.is_deleted AS job_is_deleted, su.name AS status_updated_by_name,
+  ${F.COLUMNS.map((c) => `a.${c}`).join(", ")}`;
 
 const LIST_FROM = `FROM job_applications a
   LEFT JOIN job_openings j ON j.id = a.job_opening_id

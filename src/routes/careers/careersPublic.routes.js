@@ -26,9 +26,11 @@ const applyLimit = (req, res, next) => {
 const resumeUpload = (req, res, next) =>
   multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: R.resumeMaxBytes(), files: 1, fields: 10, fieldSize: 10 * 1024, parts: 12 },
+    // the application form sends up to 24 text fields + 1 resume
+    limits: { fileSize: R.resumeMaxBytes(), files: 1, fields: 40, fieldSize: 16 * 1024, parts: 45 },
   }).single("resume")(req, res, (err) => {
     if (!err) return next();
+    console.error("[careers] upload error:", err.code, err.message);
     const max = Math.round(R.resumeMaxBytes() / 1024 / 1024);
     const message = err.code === "LIMIT_FILE_SIZE"
       ? `The resume must be ${max} MB or smaller`

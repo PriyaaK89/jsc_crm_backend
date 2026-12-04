@@ -254,6 +254,41 @@ const getApproverIds = async (conn, exceptUserId) => {
   return rows.map((r) => Number(r.id));
 };
 
+// creates missing LEAVE_SUBMITTED notifications for pending requests,
+// e.g. when the approve permission was given after the leave was submitted
+const syncApproverNotifications = async (userId) => {
+  await db.query(
+    `INSERT INTO beat_notifications
+       (user_id, plan_id, ref_id, type, title, message, created_at)
+     SELECT me.id, NULL, lr.id, 'LEAVE_SUBMITTED',
+            LEFT(CONCAT('Leave request from ', COALESCE(NULLIF(e.name, ''), 'an employee')), 255),
+            LEFT(CONCAT(
+              COALESCE(NULLIF(e.name, ''), 'An employee'), ' applied for leave on ',
+              DATE_FORMAT(lr.from_date, '%d-%m-%Y'),
+              IF(lr.from_date = lr.to_date, '', CONCAT(' to ', DATE_FORMAT(lr.to_date, '%d-%m-%Y'))),
+              ' (', CAST(lr.total_days AS UNSIGNED), IF(lr.total_days = 1, ' day', ' days'), '). Reason: ',
+              lr.reason
+            ), 1000),
+            lr.created_at
+     FROM leave_requests lr
+     JOIN users e ON e.id = lr.employee_id
+     JOIN users me ON me.id = ? AND me.is_active = 1
+     LEFT JOIN roles r ON r.id = me.role_id
+     LEFT JOIN beat_notifications bn
+            ON bn.user_id = me.id AND bn.ref_id = lr.id
+           AND bn.plan_id IS NULL AND bn.type = 'LEAVE_SUBMITTED'
+     WHERE lr.status = 'PENDING'
+       AND lr.employee_id <> me.id
+       AND bn.id IS NULL
+       AND (r.name IN ('ADMIN', 'SUPER_ADMIN')
+            OR EXISTS (SELECT 1 FROM user_permissions up
+                       JOIN permissions p ON p.id = up.permission_id
+                       WHERE up.user_id = me.id AND up.is_allowed = 1
+                         AND p.code = 'APPROVE_LEAVE_REQUEST'))`,
+    [userId],
+  );
+};
+
 module.exports = {
   lockEmployee,
   findActiveDays,
@@ -272,5 +307,5 @@ module.exports = {
   getById,
   list,
   countByStatus,
-  getApproverIds,
+  getApproverIds, syncApproverNotifications
 };

@@ -2,6 +2,7 @@ const model = require("../models/beatPlan.model");
 const rpt = require("../models/beatReport.model");
 const hist = require("../models/beatHistory.model");
 const D = require("../utils/beatDates");
+const Leave = require("../models/leaveRequest.model");
 
 // ------------------------------------------------------------------
 //  RULES (change here if your company policy changes)
@@ -1202,9 +1203,14 @@ const notificationCategory = (q) => {
   const c = String((q && q.category) || "").trim().toUpperCase();
   return model.NOTIFICATION_CATEGORIES.includes(c) ? c : undefined;
 };
+// a failed sync must never break the bell
+const syncLeaveAlerts = (userId) =>
+  Leave.syncApproverNotifications(userId)
+    .catch((e) => console.error("LEAVE NOTIFY SYNC ERROR:", e));
 
 // GET /notifications?unread=1&page=1&limit=10&category=
 exports.myNotifications = wrap(async (req, res) => {
+    await syncLeaveAlerts(req.user.id);
   const page = Math.max(Number(req.query.page) || 1, 1);
   const limit = Math.min(Math.max(Number(req.query.limit) || 10, 1), 50);
   const out = await model.listNotifications(req.user.id, {
@@ -1224,6 +1230,7 @@ exports.myNotifications = wrap(async (req, res) => {
 
 // GET /notifications/unread-count[?category=]  -> { unread_count, by_category: { ABS, BP, ADR, BEAT } }
 exports.unreadNotificationCount = wrap(async (req, res) => {
+    await syncLeaveAlerts(req.user.id);
   const [count, byCategory] = await Promise.all([
     model.countUnreadNotifications(req.user.id, { category: notificationCategory(req.query) }),
     model.countUnreadByCategory(req.user.id),

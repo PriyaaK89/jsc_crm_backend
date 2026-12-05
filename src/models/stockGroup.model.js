@@ -30,26 +30,27 @@ exports.getHiddenGroupIds = async (departmentId) => {
   return [...hidden];
 };
 
-exports.create = async ({ name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing }) => {
+// Create
+exports.create = async ({ name, parent_id, hide_from_marketing }) => {
   const [result] = await db.query(
-    `INSERT INTO stock_groups
-     (name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing ? 1 : 0]
+    `INSERT INTO stock_groups (name, parent_id, hide_from_marketing)
+     VALUES (?, ?, ?)`,
+    [name, parent_id, hide_from_marketing ? 1 : 0]
   );
 
   const [rows] = await db.query(
-    `SELECT id, name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing
+    `SELECT id, name, parent_id, hide_from_marketing
      FROM stock_groups WHERE id = ?`,
     [result.insertId]
   );
   return rows[0];
 };
 
+// Get all
 exports.getAllStockGroups = async (hiddenGroupIds = []) => {
   const where = hiddenGroupIds.length ? `WHERE id NOT IN (?)` : ``;
   const [rows] = await db.query(
-    `SELECT id, name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing
+    `SELECT id, name, parent_id, hide_from_marketing
      FROM stock_groups
      ${where}
      ORDER BY name ASC`,
@@ -58,25 +59,29 @@ exports.getAllStockGroups = async (hiddenGroupIds = []) => {
   return rows;
 };
 
-exports.getStockGroupById = async (id)=>{
-    const [rows] = await db.query( `SELECT * FROM stock_groups WHERE id = ? `,[id]  );
-    return rows[0];
+// Get by id
+exports.getStockGroupById = async (id) => {
+  const [rows] = await db.query(
+    `SELECT id, name, parent_id, hide_from_marketing, created_at
+     FROM stock_groups WHERE id = ?`,
+    [id]
+  );
+  return rows[0];
 };
 
-exports.updateStockGroup = async ({ id, name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing }) => {
+// Update
+exports.updateStockGroup = async ({ id, name, parent_id, hide_from_marketing }) => {
   const [result] = await db.query(
     `UPDATE stock_groups
-     SET name = ?, parent_id = ?, add_quantity = ?, gst_enabled = ?, overdue_limit = ?, hide_from_marketing = ?
+     SET name = ?, parent_id = ?, hide_from_marketing = ?
      WHERE id = ?`,
-    [name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing ? 1 : 0, id]
+    [name, parent_id, hide_from_marketing ? 1 : 0, id]
   );
   return result;
 };
 
 // Delete
 exports.deleteStockGroup = async (id) => {
-  const [result] = await db.query( `DELETE FROM stock_groups WHERE id = ?`, [id] );
-
+  const [result] = await db.query(`DELETE FROM stock_groups WHERE id = ?`, [id]);
   return result;
 };
-

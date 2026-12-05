@@ -3,7 +3,7 @@ const { getHiddenGroupIdsForRequest } = require("../utils/stockVisibility");
 
 exports.createStockGroup = async (req, res) => {
   try {
-    const { name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing } = req.body;
+    const { name, parent_id, hide_from_marketing } = req.body;
 
     if (!name) {
       return res.status(400).json({ error: "Name is required" });
@@ -12,9 +12,6 @@ exports.createStockGroup = async (req, res) => {
     const result = await StockGroup.create({
       name,
       parent_id: parent_id || null,
-      add_quantity,
-      gst_enabled,
-      overdue_limit,
       hide_from_marketing
     });
 
@@ -75,7 +72,7 @@ exports.getStockGroupById = async (req, res) => {
 exports.updateStockGroup = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, parent_id, add_quantity, gst_enabled, overdue_limit, hide_from_marketing } = req.body;
+    const { name, parent_id, hide_from_marketing } = req.body;
 
     if (!name) {
       return res.status(400).json({ error: "Name is required" });
@@ -91,9 +88,6 @@ exports.updateStockGroup = async (req, res) => {
       id,
       name,
       parent_id: parent_id || null,
-      add_quantity,
-      gst_enabled,
-      overdue_limit,
       hide_from_marketing
     });
 

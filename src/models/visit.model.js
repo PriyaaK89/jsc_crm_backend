@@ -284,18 +284,71 @@ exports.getHierarchyVisitSummary = async (filters) => {
   return rows;
 };
 
+// exports.getUserVisitDetails = async (userId, fromDate, toDate) => {
+//   let query = `
+//     SELECT
+//       v.id,  CONVERT_TZ(v.created_at, @@session.time_zone, '+05:30'),
+//   '%Y-%m-%dT%H:%i:%s+05:30'
+// ) AS created_at, v.visit_type, v.customer_type, v.visit_purpose, v.comment, v.reminder_date, v.image_path,
+//       v.verification_status, v.verification_remarks,
+//       u.id AS user_id, u.name AS employee_name, u.contact_no,
+//       c.id AS customer_id, c.name AS customer_name, c.firm_name, c.contact_number, c.address, c.area, c.district, c.pincode
+//     FROM visits v
+//     LEFT JOIN users u ON u.id = v.user_id
+//     LEFT JOIN customers c ON c.id = v.customer_id
+//     WHERE v.user_id = ?
+//   `;
+
+//   const params = [userId];
+
+//   if (fromDate && toDate) {
+//     query += ` AND DATE(v.created_at) BETWEEN ? AND ?`;
+//     params.push(fromDate, toDate);
+//   }
+//   query += ` ORDER BY v.created_at DESC`;
+//   const [rows] = await db.query(query, params);
+//   return rows;
+// };
+
+
 exports.getUserVisitDetails = async (userId, fromDate, toDate) => {
   let query = `
     SELECT
-      v.id,  CONVERT_TZ(v.created_at, @@session.time_zone, '+05:30'),
-  '%Y-%m-%dT%H:%i:%s+05:30'
-) AS created_at, v.visit_type, v.customer_type, v.visit_purpose, v.comment, v.reminder_date, v.image_path,
-      v.verification_status, v.verification_remarks,
-      u.id AS user_id, u.name AS employee_name, u.contact_no,
-      c.id AS customer_id, c.name AS customer_name, c.firm_name, c.contact_number, c.address, c.area, c.district, c.pincode
+      v.id,
+      DATE_FORMAT(
+        CONVERT_TZ(
+          v.created_at,
+          @@session.time_zone,
+          '+05:30'
+        ),
+        '%Y-%m-%dT%H:%i:%s+05:30'
+      ) AS created_at,
+      v.visit_type,
+      v.customer_type,
+      v.visit_purpose,
+      v.comment,
+      v.reminder_date,
+      v.image_path,
+      v.verification_status,
+      v.verification_remarks,
+
+      u.id AS user_id,
+      u.name AS employee_name,
+      u.contact_no,
+
+      c.id AS customer_id,
+      c.name AS customer_name,
+      c.firm_name,
+      c.contact_number,
+      c.address,
+      c.area,
+      c.district,
+      c.pincode
+
     FROM visits v
     LEFT JOIN users u ON u.id = v.user_id
     LEFT JOIN customers c ON c.id = v.customer_id
+
     WHERE v.user_id = ?
   `;
 
@@ -305,11 +358,13 @@ exports.getUserVisitDetails = async (userId, fromDate, toDate) => {
     query += ` AND DATE(v.created_at) BETWEEN ? AND ?`;
     params.push(fromDate, toDate);
   }
+
   query += ` ORDER BY v.created_at DESC`;
+
   const [rows] = await db.query(query, params);
+
   return rows;
 };
-
 
 
 exports.getVisitWhatsappData = async (visitId) => {

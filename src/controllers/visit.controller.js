@@ -10,6 +10,7 @@ const attendanceModel = require("../models/empAttendance.model");
 const beatAttendance = require("./beatAttendance.controller");
 const { parsePoint, distanceMeters, isTruthyFlag, visitDuplicateRadius, formatMeters } = require("../utils/geo");
 const { acquireNamedLock } = require("../utils/namedLock");
+const Permission = require("../models/permission.model");
 
 // "2026-11-28 14:05:09" (or a Date) -> "2:05 PM"; used in duplicate-visit messages
 const shortTime = (value) => {
@@ -507,45 +508,100 @@ const clean = (value) => {
   return value;
 };
 
+// null = no restriction, otherwise the user ids this person may see
+const getVisibleUserIds = async (user) => {
+  if (["ADMIN", "SUPER_ADMIN"].includes(user.role)) return null;
+
+  const access = await Permission.getUserAccess(user.id);
+  if (access && access.isActive && (access.isAdmin || access.codes.has("VERIFY_VISIT"))) {
+    return null;
+  }
+
+  const team = await User.getSubordinateIds(user.id);
+  return [...new Set([user.id, ...(team || [])].map(Number))];
+};
+
 exports.getVisits = async (req, res) => {
   try {
-    const loggedInUser = req.user;
     const filters = {
       user_id: clean(req.query.user_id),
       visit_type: clean(req.query.visit_type),
       district: clean(req.query.district),
       from_date: clean(req.query.from_date),
       to_date: clean(req.query.to_date),
+      verification_status: clean(req.query.verification_status),
       search: clean(req.query.search),
       page: req.query.page || 1,
       limit: req.query.limit || 10,
     };
 
-    let userIds = null; //  default = no restriction
-
-    //  Only apply hierarchy for NON-admin users
-    if (!["ADMIN", "SUPER_ADMIN"].includes(loggedInUser.role)) {
-      userIds = await User.getSubordinateIds(loggedInUser.id);
-    }
+    // null = no restriction (Admin / Super Admin / VERIFY_VISIT), otherwise own + team
+    const userIds = await getVisibleUserIds(req.user);
 
     const result = await visitModel.getVisits({ ...filters, user_ids: userIds });
 
     const data = await Promise.all(
       result.data.map(async (item) => ({
-        ...item, image_url: item.image_path ? await getPresignedUrl(item.image_path) : null
+        ...item,
+        image_url: item.image_path ? await getPresignedUrl(item.image_path) : null,
       }))
     );
 
-    res.status(200).json({
-      success: true, total: result.total, page: result.page,
-      limit: result.limit, totalPages: result.totalPages,
-      data
+    return res.status(200).json({
+      success: true,
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      totalPages: result.totalPages,
+      data,
     });
-
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error("getVisits Error:", err);
+    return res.status(500).json({ error: err.message });
   }
 };
+
+// exports.getVisits = async (req, res) => {
+//   try {
+//     const loggedInUser = req.user;
+//     const filters = {
+//       user_id: clean(req.query.user_id),
+//       visit_type: clean(req.query.visit_type),
+//       district: clean(req.query.district),
+//       from_date: clean(req.query.from_date),
+//       to_date: clean(req.query.to_date),
+//       search: clean(req.query.search),
+//       page: req.query.page || 1,
+//       limit: req.query.limit || 10,
+//     };
+
+//     // let userIds = null; //  default = no restriction
+//         const userIds = await getVisibleUserIds(loggedInUser);
+
+//     //  Only apply hierarchy for NON-admin users
+//     if (!["ADMIN", "SUPER_ADMIN"].includes(loggedInUser.role)) {
+//       // userIds = await User.getSubordinateIds(loggedInUser.id);
+//           const userIds = await getVisibleUserIds(loggedInUser);
+//     }
+
+//     const result = await visitModel.getVisits({ ...filters, user_ids: userIds });
+
+//     const data = await Promise.all(
+//       result.data.map(async (item) => ({
+//         ...item, image_url: item.image_path ? await getPresignedUrl(item.image_path) : null
+//       }))
+//     );
+
+//     res.status(200).json({
+//       success: true, total: result.total, page: result.page,
+//       limit: result.limit, totalPages: result.totalPages,
+//       data
+//     });
+
+//   } catch (err) {
+//     res.status(500).json({ error: err.message });
+//   }
+// };
 
 exports.getMyVisits = async (req, res) => {
   try {
@@ -645,9 +701,12 @@ exports.getMyVisits = async (req, res) => {
 //   }
 // };
 
+
+
 exports.getTodayVisit = async (req, res) => {
   try {
-    const today = new Date().toISOString().split("T")[0];
+    // const today = new Date().toISOString().split("T")[0];
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
 
     const result = await visitModel.getVisits({
       user_ids: [req.user.id],
@@ -830,21 +889,21 @@ exports.getMyVisitSummary = async (req, res) => {
 exports.getMyVisitDetailsById = async (req, res) => {
   try {
     const visitId = req.params.id;
-    const isAdmin = ["ADMIN", "SUPER_ADMIN"].includes(req.user.role);
 
-     const visit = isAdmin
-      ? await visitModel.getVisitByIdAdmin(visitId)
-      : await visitModel.getVisitByIdForUser(visitId, req.user.id);
+    // fetch the visit first, access is checked below
+    const visit = await visitModel.getVisitByIdAdmin(visitId);
 
     if (!visit) {
       return res.status(404).json({ success: false, message: "Visit not found" });
     }
 
-    // Non-admins can open their own visits and their team's visits
-    if (!isAdmin) {
-      const allowedUserIds = await User.getSubordinateIds(req.user.id);
+    // Own visit, team's visit, or any visit for Admin / Super Admin / VERIFY_VISIT
+    const isOwnVisit = Number(visit.user_id) === Number(req.user.id);
 
-      if (!allowedUserIds.includes(Number(visit.user_id))) {
+    if (!isOwnVisit) {
+      const allowedUserIds = await getVisibleUserIds(req.user); // null = no restriction
+
+      if (allowedUserIds && !allowedUserIds.includes(Number(visit.user_id))) {
         return res.status(404).json({ success: false, message: "Visit not found" });
       }
     }
@@ -858,6 +917,7 @@ exports.getMyVisitDetailsById = async (req, res) => {
 
     return res.status(200).json({ success: true, data });
   } catch (err) {
+    console.error("getMyVisitDetailsById Error:", err);
     return res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -867,12 +927,21 @@ exports.getMyVisitDetailsById = async (req, res) => {
 //     const visitId = req.params.id;
 //     const isAdmin = ["ADMIN", "SUPER_ADMIN"].includes(req.user.role);
 
-//     const visit = isAdmin
+//      const visit = isAdmin
 //       ? await visitModel.getVisitByIdAdmin(visitId)
 //       : await visitModel.getVisitByIdForUser(visitId, req.user.id);
 
 //     if (!visit) {
 //       return res.status(404).json({ success: false, message: "Visit not found" });
+//     }
+
+//     // Non-admins can open their own visits and their team's visits
+//     if (!isAdmin) {
+//       const allowedUserIds = await User.getSubordinateIds(req.user.id);
+
+//       if (!allowedUserIds.includes(Number(visit.user_id))) {
+//         return res.status(404).json({ success: false, message: "Visit not found" });
+//       }
 //     }
 
 //     const data = {
@@ -887,6 +956,7 @@ exports.getMyVisitDetailsById = async (req, res) => {
 //     return res.status(500).json({ success: false, message: err.message });
 //   }
 // };
+
 
 exports.getFollowUpVisits = async (req, res) => {
   try {
@@ -909,6 +979,7 @@ exports.getFollowUpVisits = async (req, res) => {
 
     // "en-CA" formats the date as YYYY-MM-DD
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+    
 
     const result = await visitModel.getFollowUpVisits({
       today,

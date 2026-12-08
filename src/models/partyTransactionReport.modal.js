@@ -106,6 +106,148 @@ exports.getBillDropdown = async (transactionType, ledgerId) => {
   return rows;
 };
 
+/* ------------------------------------------------------------------ */
+/* Helpers for the report. "v" is always the voucher table.            */
+/* ------------------------------------------------------------------ */
+
+// Ledger name for a ledger id column on the voucher table
+const ledgerName = (column) =>
+  `(SELECT ledger_name FROM ledgers WHERE id = v.${column})`;
+
+// Payment / Receipt: party = every posted ledger except the cash/bank account
+const postedPartyNames = (type) => `(
+  SELECT GROUP_CONCAT(DISTINCT l.ledger_name SEPARATOR ', ')
+  FROM ledger_transactions x
+  JOIN ledgers l ON l.id = x.ledger_id
+  WHERE x.transaction_type = '${type}'
+    AND x.reference_id = v.id
+    AND x.is_cancelled = 0
+    AND x.ledger_id <> v.account_ledger_id
+)`;
+
+const postedPartyFilter = (type) => `EXISTS (
+  SELECT 1
+  FROM ledger_transactions x
+  WHERE x.transaction_type = '${type}'
+    AND x.reference_id = v.id
+    AND x.is_cancelled = 0
+    AND x.ledger_id = ?
+)`;
+
+// Journal: ledger names on one side (Dr or Cr)
+const journalNames = (entryType) => `(
+  SELECT GROUP_CONCAT(DISTINCT l.ledger_name SEPARATOR ', ')
+  FROM journal_entries e
+  JOIN ledgers l ON l.id = e.ledger_id
+  WHERE e.journal_id = v.id
+    AND e.entry_type = '${entryType}'
+)`;
+
+const VOUCHER_CONFIG = {
+  SALES: {
+    table: "sales",
+    dateColumn: "sales_date",
+    amountColumn: "total_amount",
+    hasStatus: true,
+    partyName: ledgerName("customer_ledger_id"),
+    subLedger: ledgerName("sales_ledger_id"),
+    entryType: "'Dr'",
+    partyFilter: "v.customer_ledger_id = ?",
+    billTable: "sales_bill_references",
+    billKey: "sale_id",
+  },
+  PURCHASE: {
+    table: "purchases",
+    dateColumn: "purchase_date",
+    amountColumn: "total_amount",
+    hasStatus: true,
+    partyName: ledgerName("supplier_ledger_id"),
+    subLedger: ledgerName("purchase_ledger_id"),
+    entryType: "'Cr'",
+    partyFilter: "v.supplier_ledger_id = ?",
+    billTable: "purchase_bill_references",
+    billKey: "purchase_id",
+  },
+  CREDIT_NOTE: {
+    table: "credit_notes",
+    dateColumn: "credit_note_date",
+    amountColumn: "total_amount",
+    hasStatus: true,
+    partyName: ledgerName("customer_ledger_id"),
+    subLedger: ledgerName("sales_return_ledger_id"),
+    entryType: "'Cr'",
+    partyFilter: "v.customer_ledger_id = ?",
+  },
+  DEBIT_NOTE: {
+    table: "debit_notes",
+    dateColumn: "debit_note_date",
+    amountColumn: "total_amount",
+    hasStatus: true,
+    partyName: ledgerName("supplier_ledger_id"),
+    subLedger: ledgerName("purchase_return_ledger_id"),
+    entryType: "'Dr'",
+    partyFilter: "v.supplier_ledger_id = ?",
+  },
+  RECEIPT: {
+    table: "receipts",
+    dateColumn: "receipt_date",
+    amountColumn: "total_amount",
+    hasStatus: false,
+    partyName: postedPartyNames("RECEIPT"),
+    subLedger: ledgerName("account_ledger_id"),
+    entryType: "'Cr'",
+    partyFilter: postedPartyFilter("RECEIPT"),
+  },
+  PAYMENT: {
+    table: "payments",
+    dateColumn: "payment_date",
+    amountColumn: "total_amount",
+    hasStatus: false,
+    partyName: postedPartyNames("PAYMENT"),
+    subLedger: ledgerName("account_ledger_id"),
+    entryType: "'Dr'",
+    partyFilter: postedPartyFilter("PAYMENT"),
+  },
+  JOURNAL: {
+    table: "journal_master",
+    dateColumn: "journal_date",
+    amountColumn: "total_debit",
+    hasStatus: true,
+    partyName: journalNames("Dr"),
+    subLedger: journalNames("Cr"),
+    entryType: "'Dr'",
+    partyFilter: `EXISTS (
+      SELECT 1 FROM journal_entries e
+      WHERE e.journal_id = v.id AND e.ledger_id = ?
+    )`,
+  },
+  CONTRA: {
+    table: "contra_master",
+    dateColumn: "contra_date",
+    amountColumn: "total_amount",
+    hasStatus: true,
+    partyName: `(
+      SELECT GROUP_CONCAT(DISTINCT l.ledger_name SEPARATOR ', ')
+      FROM contra_entries e
+      JOIN ledgers l ON l.id = e.ledger_id
+      WHERE e.contra_id = v.id
+    )`,
+    subLedger: ledgerName("account_ledger_id"),
+    entryType: `(
+      SELECT GROUP_CONCAT(DISTINCT e.entry_type)
+      FROM contra_entries e
+      WHERE e.contra_id = v.id
+    )`,
+    partyFilter: `(
+      v.account_ledger_id = ?
+      OR EXISTS (
+        SELECT 1 FROM contra_entries e
+        WHERE e.contra_id = v.id AND e.ledger_id = ?
+      )
+    )`,
+  },
+};
+
 exports.getPartyTransactionReport = async ({
   transaction_type,
   employee_id,
@@ -117,332 +259,131 @@ exports.getPartyTransactionReport = async ({
   page = 1,
   limit = 20,
 }) => {
+  const config = VOUCHER_CONFIG[transaction_type];
+
+  if (!config) {
+    return {
+      rows: [],
+      totalRecords: 0,
+      grandTotal: 0,
+      currentPage: Number(page),
+      totalPages: 0,
+    };
+  }
+
   const offset = (page - 1) * limit;
-  let where = `  WHERE lt.is_cancelled = 0 `;
-  const params = [];
 
-  if (transaction_type) { where += ` AND lt.transaction_type = ? `;
-    params.push(transaction_type);
+  // Hide vouchers cancelled from this report (is_cancelled in ledger_transactions)
+  let where = `
+    WHERE EXISTS (
+      SELECT 1
+      FROM ledger_transactions lt
+      WHERE lt.transaction_type = ?
+        AND lt.reference_id = v.id
+        AND lt.is_cancelled = 0
+    )
+  `;
+  const params = [transaction_type];
+
+  if (config.hasStatus) {
+    where += ` AND v.status = 'ACTIVE' `;
   }
 
-  if (ledger_id) { where += `  AND lt.ledger_id = ? `;
-    params.push(ledger_id);
+  if (ledger_id) {
+    where += ` AND ${config.partyFilter} `;
+    const placeholders = config.partyFilter.match(/\?/g).length;
+    params.push(...Array(placeholders).fill(ledger_id));
   }
 
-  if (voucher_no) { where += `  AND lt.voucher_no  LIKE ?  `;
+  if (voucher_no) {
+    where += ` AND v.voucher_no LIKE ? `;
     params.push(`%${voucher_no}%`);
   }
 
-  if (from_date && to_date) { where += `  AND lt.transaction_date  BETWEEN ? AND ? `;
-    params.push(from_date, to_date);
-  } else if (from_date) { where += `  AND lt.transaction_date >= ? `;
+  if (from_date) {
+    where += ` AND v.${config.dateColumn} >= ? `;
     params.push(from_date);
-  } else if (to_date) { where += `  AND lt.transaction_date <= ? `;
+  }
+
+  if (to_date) {
+    where += ` AND v.${config.dateColumn} <= ? `;
     params.push(to_date);
   }
 
   if (employee_id) {
-    where += `
-            AND (
-                p.employee_under_id = ?
-                OR s.employee_under_id = ?
-                OR dn.employee_under_id = ?
-                OR cn.employee_under_id = ?
-                OR pay.employee_under_id = ?
-                OR rec.employee_under_id = ?
-                OR jm.employee_under_id = ?
-                OR cm.employee_under_id = ?
-            )
-        `;
-
-    params.push(
-      employee_id,
-      employee_id,
-      employee_id,
-      employee_id,
-      employee_id,
-      employee_id,
-      employee_id,
-      employee_id,
-    );
+    where += ` AND v.employee_under_id = ? `;
+    params.push(employee_id);
   }
 
-  if (bill_id) { where += `  AND (  pbr.id = ?  OR sbr.id = ? ) `;
-    params.push(bill_id, bill_id);
+  if (bill_id) {
+    if (config.billTable) {
+      where += `
+        AND EXISTS (
+          SELECT 1
+          FROM ${config.billTable} b
+          WHERE b.${config.billKey} = v.id AND b.id = ?
+        )
+      `;
+      params.push(bill_id);
+    } else {
+      // Bill filter is only linked for Sales and Purchase
+      where += ` AND 1 = 0 `;
+    }
   }
 
-  const [countRows] = await db.query(
-    `
-            SELECT
-                COUNT(DISTINCT lt.id) total
-
-            FROM ledger_transactions lt
-
-            LEFT JOIN purchases p
-                ON lt.reference_id = p.id
-                AND lt.transaction_type='PURCHASE'
-
-            LEFT JOIN sales s
-                ON lt.reference_id = s.id
-                AND lt.transaction_type='SALES'
-
-            LEFT JOIN purchase_bill_references pbr
-                ON pbr.purchase_id = p.id
-
-            LEFT JOIN sales_bill_references sbr
-                ON sbr.sale_id = s.id
-
-            LEFT JOIN debit_notes dn
-                ON lt.reference_id = dn.id
-                AND lt.transaction_type='DEBIT_NOTE'
-
-            LEFT JOIN credit_notes cn
-                ON lt.reference_id = cn.id
-                AND lt.transaction_type='CREDIT_NOTE'
-
-            LEFT JOIN payments pay
-                ON lt.reference_id = pay.id
-                AND lt.transaction_type='PAYMENT'
-
-            LEFT JOIN receipts rec
-                ON lt.reference_id = rec.id
-                AND lt.transaction_type='RECEIPT'
-
-            LEFT JOIN journal_master jm
-                ON lt.reference_id = jm.id
-                AND lt.transaction_type='JOURNAL'
-
-            LEFT JOIN contra_master cm
-                ON lt.reference_id = cm.id
-                AND lt.transaction_type='CONTRA'
-
-            ${where}
-            `,
-    params,
-  );
-
-  const [totalAmountRows] = await db.query(
+  const [summaryRows] = await db.query(
     `
     SELECT
-        SUM(x.bill_amount) AS grandTotal
-    FROM (
-        SELECT
-            lt.id,
-           
-            lt.amount AS bill_amount
-
-        FROM ledger_transactions lt
-
-        LEFT JOIN purchases p
-            ON lt.reference_id = p.id
-            AND lt.transaction_type = 'PURCHASE'
-
-        LEFT JOIN sales s
-            ON lt.reference_id = s.id
-            AND lt.transaction_type = 'SALES'
-
-        LEFT JOIN purchase_bill_references pbr
-            ON pbr.purchase_id = p.id
-
-        LEFT JOIN sales_bill_references sbr
-            ON sbr.sale_id = s.id
-
-        LEFT JOIN debit_notes dn
-            ON lt.reference_id = dn.id
-            AND lt.transaction_type = 'DEBIT_NOTE'
-
-        LEFT JOIN credit_notes cn
-            ON lt.reference_id = cn.id
-            AND lt.transaction_type = 'CREDIT_NOTE'
-
-        LEFT JOIN payments pay
-            ON lt.reference_id = pay.id
-            AND lt.transaction_type = 'PAYMENT'
-
-        LEFT JOIN receipts rec
-            ON lt.reference_id = rec.id
-            AND lt.transaction_type = 'RECEIPT'
-
-        LEFT JOIN journal_master jm
-            ON lt.reference_id = jm.id
-            AND lt.transaction_type = 'JOURNAL'
-
-        LEFT JOIN contra_master cm
-            ON lt.reference_id = cm.id
-            AND lt.transaction_type = 'CONTRA'
-
-        ${where}
-
-        GROUP BY lt.id
-    ) x
+      COUNT(*) AS total,
+      COALESCE(SUM(v.${config.amountColumn}), 0) AS grandTotal
+    FROM ${config.table} v
+    ${where}
     `,
     params,
   );
-  const grandTotal = Number(totalAmountRows[0]?.grandTotal || 0);
-  const totalRecords = countRows[0].total;
+
+  const totalRecords = Number(summaryRows[0]?.total || 0);
+  const grandTotal = Number(summaryRows[0]?.grandTotal || 0);
+
+  // Bill reference columns (Sales and Purchase only).
+  // Subqueries are used so that one voucher always stays one row.
+  const billColumn = (expression) =>
+    config.billTable
+      ? `(SELECT ${expression} FROM ${config.billTable} b WHERE b.${config.billKey} = v.id)`
+      : "NULL";
+
+  const billUsed = config.billTable
+    ? `CASE WHEN COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) = 0 THEN 'Yes' ELSE 'No' END`
+    : "'-'";
 
   const [rows] = await db.query(
-    ` SELECT
-                lt.id, lt.reference_id,
-                lt.transaction_date AS bill_date,
-                l.ledger_name,
-                u.name AS employee_name,
-                lt.transaction_type,
-                lt.voucher_no,
-                lt.amount AS bill_amount,
-                lt.entry_type,
-
-GROUP_CONCAT(
-    DISTINCT COALESCE(
-        pbr.reference_type,
-        sbr.reference_type
-    )
-) AS reference_type,
-
-SUM(
-    COALESCE(
-        pbr.pending_amount,
-        sbr.pending_amount,
-        0
-    )
-) AS bill_due_amount,
-
-GROUP_CONCAT(
-    DISTINCT COALESCE(
-        pbr.reference_no,
-        sbr.reference_no
-    )
-) AS reference_no,
-
-CASE
-    WHEN SUM(
-        COALESCE(
-            pbr.pending_amount,
-            sbr.pending_amount,
-            0
-        )
-    ) = 0
-    THEN 'Yes'
-    ELSE 'No'
-END AS bill_used,
-
-    CASE
-
-    WHEN lt.transaction_type = 'PURCHASE'
-    THEN purchaseLedger.ledger_name
-
-    WHEN lt.transaction_type = 'SALES'
-    THEN salesLedger.ledger_name
-
-    WHEN lt.transaction_type = 'CREDIT_NOTE'
-    THEN creditReturnLedger.ledger_name
-
-    WHEN lt.transaction_type = 'DEBIT_NOTE'
-    THEN debitReturnLedger.ledger_name
-
-    ELSE NULL
-
-END AS sub_ledger,
-                (
-                    SELECT GROUP_CONCAT(reference_no)
-                    FROM purchase_bill_references
-                    WHERE purchase_id = p.id
-                )
-                    AS purchase_bill,
-
-                (
-                    SELECT GROUP_CONCAT(reference_no)
-                    FROM sales_bill_references
-                    WHERE sale_id = s.id
-                )
-                    AS sales_bill
-
-            FROM ledger_transactions lt
-
-            LEFT JOIN ledgers l
-                ON l.id =
-                lt.ledger_id
-
-                    
-
-
-            LEFT JOIN users u
-                ON u.id =
-                l.employee_under
-
-            LEFT JOIN purchases p
-                ON p.id =
-                lt.reference_id
-                AND lt.transaction_type='PURCHASE'
-
-            LEFT JOIN sales s
-                ON s.id =
-                lt.reference_id
-                AND lt.transaction_type='SALES'
-
-            LEFT JOIN purchase_bill_references pbr
-                ON pbr.purchase_id = p.id
-
-
-            LEFT JOIN sales_bill_references sbr
-                ON sbr.sale_id = s.id
-
-            LEFT JOIN debit_notes dn
-                ON dn.id =
-                lt.reference_id
-                AND lt.transaction_type='DEBIT_NOTE'
-
-            LEFT JOIN credit_notes cn
-                ON cn.id =
-                lt.reference_id
-                AND lt.transaction_type='CREDIT_NOTE'
-
-            LEFT JOIN payments pay
-                ON pay.id =
-                lt.reference_id
-                AND lt.transaction_type='PAYMENT'
-
-            LEFT JOIN receipts rec
-                ON rec.id =
-                lt.reference_id
-                AND lt.transaction_type='RECEIPT'
-
-            LEFT JOIN journal_master jm
-                ON jm.id =
-                lt.reference_id
-                AND lt.transaction_type='JOURNAL'
-
-            LEFT JOIN contra_master cm
-                ON cm.id =
-                lt.reference_id
-                AND lt.transaction_type='CONTRA'
-    
-                LEFT JOIN ledgers purchaseLedger
-    ON purchaseLedger.id = p.purchase_ledger_id
-
-LEFT JOIN ledgers salesLedger
-    ON salesLedger.id = s.sales_ledger_id
-
-LEFT JOIN ledgers creditReturnLedger
-    ON creditReturnLedger.id = cn.sales_return_ledger_id
-
-LEFT JOIN ledgers debitReturnLedger
-    ON debitReturnLedger.id = dn.purchase_return_ledger_id
-
-
-
-            ${where}
-
-            GROUP BY lt.id
-
-            ORDER BY
-                lt.transaction_date DESC,
-                lt.id DESC
-
-            LIMIT ?
-            OFFSET ?
-            `,
-    [...params, Number(limit), Number(offset)],
+    `
+    SELECT
+      v.id,
+      v.id AS reference_id,
+      DATE_FORMAT(v.${config.dateColumn}, '%Y-%m-%d') AS bill_date,
+      ${config.partyName} AS ledger_name,
+      u.name AS employee_name,
+      ? AS transaction_type,
+      v.voucher_no,
+      v.${config.amountColumn} AS bill_amount,
+      ${config.entryType} AS entry_type,
+      ${billColumn("GROUP_CONCAT(DISTINCT b.reference_type)")} AS reference_type,
+      COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) AS bill_due_amount,
+      ${billColumn("GROUP_CONCAT(DISTINCT b.reference_no)")} AS reference_no,
+      ${billUsed} AS bill_used,
+      ${config.subLedger} AS sub_ledger
+    FROM ${config.table} v
+    LEFT JOIN users u
+      ON u.id = v.employee_under_id
+    ${where}
+    ORDER BY
+      v.${config.dateColumn} DESC,
+      v.id DESC
+    LIMIT ?
+    OFFSET ?
+    `,
+    [transaction_type, ...params, Number(limit), Number(offset)],
   );
 
   return {

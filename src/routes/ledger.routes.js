@@ -1,7 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const { checkAnyPermission, checkPermission } = require("../middleware/permission.middleware");
-const { createLedgerController , getLedgers, getLedgerByIdController, updateLedgerController, deleteLedgerController, getLedgerDropdown, reassignLedgerEmployee, getMyAssignedLedgers, sendLedgerCreatedWhatsapp} = require("../controllers/ledger.controller");
+const { createLedgerController , getLedgers, getLedgerByIdController, updateLedgerController, deleteLedgerController, getLedgerDropdown, reassignLedgerEmployee, getMyAssignedLedgers, sendLedgerCreatedWhatsapp, lookupIfsc} = require("../controllers/ledger.controller");
 const auth = require("../middleware/auth.middleware");
 // NEW — several employees per ledger
 const { getLedgerEmployees, addLedgerEmployees, removeLedgerEmployee, setPrimaryLedgerEmployee } = require("../controllers/ledgerEmployee.controller");
@@ -22,5 +22,6 @@ router.post("/ledger-employees/:ledgerId", auth, checkAnyPermission(LEDGER_EMPLO
 router.put("/ledger-employees/:ledgerId/primary", auth, checkAnyPermission(LEDGER_EMPLOYEE_EDIT), setPrimaryLedgerEmployee);
 router.delete("/ledger-employees/:ledgerId/:userId", auth, checkAnyPermission(LEDGER_EMPLOYEE_EDIT), removeLedgerEmployee);
 router.post( "/:ledgerId/send-whatsapp", auth, checkAnyPermission(["CREATE_LEDGER", "UPDATE_LEDGER"]), sendLedgerCreatedWhatsapp);
+router.get("/ifsc/:ifsc", auth, lookupIfsc);
 
 module.exports = router;

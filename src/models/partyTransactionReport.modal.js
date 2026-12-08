@@ -135,6 +135,10 @@ exports.getPartyTransactionReport = async ({
 
   if (from_date && to_date) { where += `  AND lt.transaction_date  BETWEEN ? AND ? `;
     params.push(from_date, to_date);
+  } else if (from_date) { where += `  AND lt.transaction_date >= ? `;
+    params.push(from_date);
+  } else if (to_date) { where += `  AND lt.transaction_date <= ? `;
+    params.push(to_date);
   }
 
   if (employee_id) {

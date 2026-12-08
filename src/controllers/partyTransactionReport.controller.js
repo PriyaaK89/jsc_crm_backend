@@ -57,10 +57,10 @@ async (req, res) => {
             limit
         } = req.query;
 
-        if (!ledger_id) {
+        if (!transaction_type) {
             return res.status(400).json({
                 success: false,
-                message: "ledger_id is required"
+                message: "transaction_type is required"
             });
         }
 

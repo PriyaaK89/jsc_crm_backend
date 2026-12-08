@@ -14,5 +14,4 @@ router.put( "/update-stock-item/:id", auth, checkPermission("UPDATE_STOCK_ITEM")
 router.delete( "/delete-stock-item/:id", auth, checkPermission("DELETE_STOCK_ITEM"), stockItemController.deleteStockItem);
 router.get("/get-price-list", auth, PM.requireFeature(APK.PRICE_LIST, ["CREATE_STOCK_ITEM", "UPDATE_STOCK_ITEM"]), stockItemController.getPriceList);
 
-
 module.exports = router;

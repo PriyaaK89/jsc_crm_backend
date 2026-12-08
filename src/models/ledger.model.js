@@ -1,5 +1,32 @@
 const db = require("../config/db");
 
+// ===============================
+// UNIQUENESS CHECKS
+// ===============================
+
+// excludeLedgerId is used on update so a ledger doesn't clash with itself
+const findLedgerByGstNo = async (conn, gst_no, excludeLedgerId = null) => {
+  const [rows] = await conn.query(
+    `SELECT id, ledger_name FROM ledgers
+     WHERE gst_no = ? AND (? IS NULL OR id <> ?)
+     LIMIT 1`,
+    [gst_no, excludeLedgerId, excludeLedgerId]
+  );
+  return rows[0] || null;
+};
+
+const findLedgerByContact = async (conn, contact, excludeLedgerId = null) => {
+  const [rows] = await conn.query(
+    `SELECT l.id, l.ledger_name
+     FROM ledger_other_details lod
+     INNER JOIN ledgers l ON l.id = lod.ledger_id
+     WHERE lod.contact = ? AND (? IS NULL OR lod.ledger_id <> ?)
+     LIMIT 1`,
+    [contact, excludeLedgerId, excludeLedgerId]
+  );
+  return rows[0] || null;
+};
+
 const createLedger = async (ledgerData) => {
   const {
     ledger_name, group_id, employee_under,
@@ -897,119 +924,103 @@ const replaceLedgerInterestConfigsModel = async ( connection, ledger_id, interes
   }
 };
 
-const updateLedgerOtherDetailsModel = async (connection, ledger_id, crmData ) => {
-
+const updateLedgerOtherDetailsModel = async (connection, ledger_id, crmData) => {
   const {
-    customer_name,
-    customer_dob,
-    firm_name,
-    firm_type,
-    firm_email,
-    firm_since,
-    firm_pan,
-    firm_aadhar,
-    firm_gstn_type,
-    firm_annual_turnover,
-    expected_sale_per_year,
-    other_company_detail,
-    address,
-    state,
-    district,
-    tehsil,
-    pincode,
-    landmark,
-    branch,
+    customer_name, customer_dob,
+    firm_name, firm_type, firm_email, firm_since,
+    firm_pan, firm_aadhar, firm_gstn_type,
+    firm_annual_turnover, expected_sale_per_year, other_company_detail,
+    address, state, district, tehsil, pincode, landmark, branch,
     contact,
-    responsible_person_name,
-    responsible_person_address,
-    responsible_person_contact,
-    seed_licence_no,
-    fert_licence_no,
-    pest_licence_no,
+    responsible_person_name, responsible_person_address, responsible_person_contact,
+    seed_licence_no, fert_licence_no, pest_licence_no,
     transport_name,
-    bank_name,
-    bank_acc_number,
-    bank_ifsc,
-    bank_branch,
-    security_cheque_no1,
-    security_cheque_no2,
+    bank_name, bank_acc_number, bank_ifsc, bank_branch,
+    security_cheque_no1, security_cheque_no2,
   } = crmData;
 
-  await connection.query(
-    ` UPDATE ledger_other_details SET
+  const values = [
+    customer_name || null,
+    customer_dob || null,
+    firm_name || null,
+    firm_type || null,
+    firm_email || null,
+    firm_since || null,
+    firm_pan || null,
+    firm_aadhar || null,
+    firm_gstn_type || null,
+    firm_annual_turnover || null,
+    expected_sale_per_year || null,
+    other_company_detail || null,
+    address || null,
+    state || null,
+    district || null,
+    tehsil || null,
+    pincode || null,
+    landmark || null,
+    branch || null,
+    contact || null,
+    responsible_person_name || null,
+    responsible_person_address || null,
+    responsible_person_contact || null,
+    seed_licence_no || null,
+    fert_licence_no || null,
+    pest_licence_no || null,
+    transport_name || null,
+    bank_name || null,
+    bank_acc_number || null,
+    bank_ifsc || null,
+    bank_branch || null,
+    security_cheque_no1 || null,
+    security_cheque_no2 || null,
+  ];
 
-      customer_name = ?,
-      customer_dob = ?,
-      firm_name = ?,
-      firm_type = ?,
-      firm_email = ?,
-      firm_since = ?,
-      firm_pan = ?,
-      firm_aadhar = ?,
-      firm_gstn_type = ?,
-      firm_annual_turnover = ?,
-      expected_sale_per_year = ?,
-      other_company_detail = ?,
-      address = ?,
-      state = ?,
-      district = ?,
-      tehsil = ?,
-      pincode = ?,
-      landmark = ?,
-      branch = ?,
-      contact = ?,
-      responsible_person_name = ?,
-      responsible_person_address = ?,
-      responsible_person_contact = ?,
-      seed_licence_no = ?,
-      fert_licence_no = ?,
-      pest_licence_no = ?,
-      transport_name = ?,
-      bank_name = ?,
-      bank_acc_number = ?,
-      bank_ifsc = ?,
-      bank_branch = ?,
-      security_cheque_no1 = ?,
-      security_cheque_no2 = ?
-
-    WHERE ledger_id = ? `,
-    [
-      customer_name || null,
-      customer_dob || null,
-      firm_name || null,
-      firm_type || null,
-      firm_email || null,
-      firm_since || null,
-      firm_pan || null,
-      firm_aadhar || null,
-      firm_gstn_type || null,
-      firm_annual_turnover || null,
-      expected_sale_per_year || null,
-      other_company_detail || null,
-      address || null,
-      state || null,
-      district || null,
-      tehsil || null,
-      pincode || null,
-      landmark || null,
-      branch || null,
-      contact || null,
-      responsible_person_name || null,
-      responsible_person_address || null,
-      responsible_person_contact || null,
-      seed_licence_no || null,
-      fert_licence_no || null,
-      pest_licence_no || null,
-      transport_name || null,
-      bank_name || null,
-      bank_acc_number || null,
-      bank_ifsc || null,
-      bank_branch || null,
-      security_cheque_no1 || null,
-      security_cheque_no2 || null,
-      ledger_id,
-    ]
+  // Does a row already exist for this ledger?
+  const [existing] = await connection.query(
+    `SELECT id FROM ledger_other_details WHERE ledger_id = ? LIMIT 1`,
+    [ledger_id]
   );
+
+  if (existing.length > 0) {
+    // ---- UPDATE ----
+    await connection.query(
+      `UPDATE ledger_other_details SET
+        customer_name = ?, customer_dob = ?,
+        firm_name = ?, firm_type = ?, firm_email = ?, firm_since = ?,
+        firm_pan = ?, firm_aadhar = ?, firm_gstn_type = ?,
+        firm_annual_turnover = ?, expected_sale_per_year = ?, other_company_detail = ?,
+        address = ?, state = ?, district = ?, tehsil = ?, pincode = ?, landmark = ?, branch = ?,
+        contact = ?,
+        responsible_person_name = ?, responsible_person_address = ?, responsible_person_contact = ?,
+        seed_licence_no = ?, fert_licence_no = ?, pest_licence_no = ?,
+        transport_name = ?,
+        bank_name = ?, bank_acc_number = ?, bank_ifsc = ?, bank_branch = ?,
+        security_cheque_no1 = ?, security_cheque_no2 = ?
+      WHERE ledger_id = ?`,
+      [...values, ledger_id]
+    );
+  } else {
+    // ---- INSERT (row was never created for this ledger) ----
+    await connection.query(
+      `INSERT INTO ledger_other_details (
+        customer_name, customer_dob,
+        firm_name, firm_type, firm_email, firm_since,
+        firm_pan, firm_aadhar, firm_gstn_type,
+        firm_annual_turnover, expected_sale_per_year, other_company_detail,
+        address, state, district, tehsil, pincode, landmark, branch,
+        contact,
+        responsible_person_name, responsible_person_address, responsible_person_contact,
+        seed_licence_no, fert_licence_no, pest_licence_no,
+        transport_name,
+        bank_name, bank_acc_number, bank_ifsc, bank_branch,
+        security_cheque_no1, security_cheque_no2,
+        ledger_id
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      )`,
+      [...values, ledger_id]
+    );
+  }
 };
 
 
@@ -1395,4 +1406,4 @@ module.exports = { createLedger, createLedgerBankDetails, createLedgerInterestCo
   findLedgerByName, getLedgersModel, getLedgerCountModel, getLedgerByIdModel, updateLedgerModel,
   updateLedgerBankDetailsModel, replaceLedgerInterestConfigsModel, updateLedgerOtherDetailsModel,
   deleteLedgerModel, getLedgerDropdownModel, reassignLedgerEmployeeModel, getCurrentLedgerBalance, getMyAssignedLedgersModel, getLedgerWhatsappData ,getLedgerContactById,
-  getCurrentLedgerBalanceforMessage, resolveLedgerGeo, updateLedgerGeoModel };
+  getCurrentLedgerBalanceforMessage, resolveLedgerGeo, updateLedgerGeoModel, findLedgerByGstNo ,findLedgerByContact  };

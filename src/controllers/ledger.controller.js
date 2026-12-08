@@ -2,7 +2,7 @@ const {
   createLedger, createLedgerBankDetails, createLedgerOtherDetails, resolveLedgerGeo, updateLedgerGeoModel,
   createLedgerInterestConfigs, findLedgerByName, getLedgersModel, getLedgerCountModel, getLedgerByIdModel,
   updateLedgerModel, updateLedgerBankDetailsModel, replaceLedgerInterestConfigsModel, updateLedgerOtherDetailsModel,
-  deleteLedgerModel, getLedgerDropdownModel, reassignLedgerEmployeeModel, getCurrentLedgerBalance, getMyAssignedLedgersModel, getLedgerWhatsappData
+  deleteLedgerModel, getLedgerDropdownModel, reassignLedgerEmployeeModel, getCurrentLedgerBalance, getMyAssignedLedgersModel, getLedgerWhatsappData,  findLedgerByGstNo, findLedgerByContact
 } = require("../models/ledger.model");
 const { getGroupById } = require("../models/accountGroup.model");
 const SubGroup = require("../models/accountSubGroup.model");
@@ -10,12 +10,39 @@ const db = require("../config/db");
 const whatsappService = require("../services/whatsapp.service");
 const companyConfig = require("../config/company");
 const { formatMobileForWhatsapp } = require("../utils/helper"); 
+const axios = require("axios");
 
 // console.log(companyConfig, "company bank details")
 
 const isValidBoolean = (value) => { return value === 0 || value === 1; };
 
 const INTEREST_SLAB_TYPES = ["debit", "credit", "security"];
+const FIRM_TYPES = ["proprietor", "partner", "private_limited", "limited"];
+
+// GST: trim + uppercase, empty -> null
+const normalizeGst = (v) => {
+  const s = (v ?? "").toString().trim().toUpperCase();
+  return s === "" ? null : s;
+};
+
+// Mobile: keep digits only, empty -> null
+const normalizeContact = (v) => {
+  const s = (v ?? "").toString().replace(/\D/g, "");
+  return s === "" ? null : s;
+};
+
+// Returns an error message string, or null if both values are unique
+const checkLedgerUniqueness = async (conn, { gst_no, contact }, excludeLedgerId = null) => {
+  if (gst_no) {
+    const dup = await findLedgerByGstNo(conn, gst_no, excludeLedgerId);
+    if (dup) return `GST number already exists in ledger "${dup.ledger_name}"`;
+  }
+  if (contact) {
+    const dup = await findLedgerByContact(conn, contact, excludeLedgerId);
+    if (dup) return `Mobile number already exists in ledger "${dup.ledger_name}"`;
+  }
+  return null;
+};
 
 // const normalizeInterestConfigs = (interest_configs = []) => {
 //   return interest_configs.map((config, index) => ({
@@ -108,6 +135,18 @@ const createLedgerController = async (req, res) => {
       });
     }
 
+    // NEW: GST number and mobile number must be unique across ledgers
+    const normalizedGst = normalizeGst(gst_no);
+    const normalizedContact = normalizeContact(crm_details?.contact);
+
+    const uniqueError = await checkLedgerUniqueness(db, {
+      gst_no: normalizedGst,
+      contact: normalizedContact,
+    });
+    if (uniqueError) {
+      return res.status(400).json({ success: false, message: uniqueError });
+    }
+
     // NEW: optional sub-group; it must belong to the selected account group
     const { subGroupId, error: subGroupError } = await SubGroup.resolveForLedger(group_id, req.body.sub_group_id);
     if (subGroupError) {
@@ -149,13 +188,10 @@ const createLedgerController = async (req, res) => {
 
     // CRM validation
     if (crm_details) {
-      if (
-        crm_details.firm_type &&
-        !["proprietor", "partner"].includes(crm_details.firm_type)
-      ) {
+      if (crm_details.firm_type && !FIRM_TYPES.includes(crm_details.firm_type)) {
         return res.status(400).json({
           success: false,
-          message: "firm_type must be either proprietor or partner",
+          message: `firm_type must be one of: ${FIRM_TYPES.join(", ")}`,
         });
       }
 
@@ -172,11 +208,12 @@ const createLedgerController = async (req, res) => {
       }
     }
 
-        // --- Geography (validated before anything is created) ---
+    // --- Geography (validated before anything is created) ---
     const { geo: geoIds, error: geoError } = await resolveLedgerGeo(db, geo);
     if (geoError) {
       return res.status(400).json({ success: false, message: geoError });
     }
+
     // --- Create Ledger ---
     // FIX: ledgerId is now created FIRST before any sub-table inserts
 
@@ -194,7 +231,7 @@ const createLedgerController = async (req, res) => {
       pincode: pincode || null,
       ...geoIds,
       pan_no: pan_no || null,
-      gst_no: gst_no || null,
+      gst_no: normalizedGst, // CHANGED: normalized (trimmed, uppercase, empty -> null)
       maintain_bill_by_bill: maintain_bill_by_bill ?? 0,
       default_credit_period: default_credit_period || 0,
       check_credit_days: check_credit_days ?? 0,
@@ -258,7 +295,7 @@ const createLedgerController = async (req, res) => {
         pincode: crm_details.pincode || null,
         landmark: crm_details.landmark || null,
         branch: crm_details.branch || null,
-        contact: crm_details.contact || null,
+        contact: normalizedContact, // CHANGED: normalized (digits only, empty -> null)
         responsible_person_name: crm_details.responsible_person_name || null,
         responsible_person_address: crm_details.responsible_person_address || null,
         responsible_person_contact: crm_details.responsible_person_contact || null,
@@ -282,6 +319,14 @@ const createLedgerController = async (req, res) => {
     });
 
   } catch (error) {
+    // NEW: DB unique index hit (e.g. two requests at the same instant)
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(400).json({
+        success: false,
+        message: "GST number or mobile number already exists",
+      });
+    }
+
     console.log("CREATE LEDGER ERROR:", error);
     return res.status(500).json({
       success: false,
@@ -518,7 +563,7 @@ const updateLedgerController = async (req, res) => {
 
     const { id } = req.params;
     // const { ledger, bank_details, interest_configs, other_details } = req.body;
-        const { ledger, bank_details, interest_configs, other_details, geo } = req.body;
+    const { ledger, bank_details, interest_configs, other_details, geo } = req.body;
 
     const existingLedger = await getLedgerByIdModel(connection, id);
 
@@ -528,6 +573,37 @@ const updateLedgerController = async (req, res) => {
         success: false,
         message: "Ledger not found",
       });
+    }
+
+    if (other_details?.firm_type && !FIRM_TYPES.includes(other_details.firm_type)) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message: `firm_type must be one of: ${FIRM_TYPES.join(", ")}`,
+      });
+    }
+
+    // NEW: GST number and mobile number must be unique across ledgers.
+    // The ledger being edited is excluded, so saving without changing them still works.
+    const newGst = ledger && ledger.gst_no !== undefined ? normalizeGst(ledger.gst_no) : null;
+    const newContact = other_details && other_details.contact !== undefined ? normalizeContact(other_details.contact) : null;
+
+    const uniqueError = await checkLedgerUniqueness(
+      connection,
+      { gst_no: newGst, contact: newContact },
+      Number(id)
+    );
+    if (uniqueError) {
+      await connection.rollback();
+      return res.status(400).json({ success: false, message: uniqueError });
+    }
+
+    // NEW: store the normalized values
+    if (ledger && ledger.gst_no !== undefined) {
+      ledger.gst_no = normalizeGst(ledger.gst_no);
+    }
+    if (other_details && other_details.contact !== undefined) {
+      other_details.contact = normalizeContact(other_details.contact);
     }
 
     // NEW: sub-group. The effective account group is the one being saved (or the current one).
@@ -589,6 +665,15 @@ const updateLedgerController = async (req, res) => {
 
   } catch (error) {
     await connection.rollback();
+
+    // NEW: DB unique index hit (e.g. two requests at the same instant)
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(400).json({
+        success: false,
+        message: "GST number or mobile number already exists",
+      });
+    }
+
     return res.status(500).json({
       success: false,
       message: "Failed to update ledger",
@@ -823,7 +908,41 @@ const sendLedgerCreatedWhatsapp = async (req, res) => {
   }
 };
 
+const IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+
+const lookupIfsc = async (req, res) => {
+  try {
+    const ifsc = String(req.params.ifsc || "").trim().toUpperCase();
+
+    if (!IFSC_REGEX.test(ifsc)) {
+      return res.status(400).json({ success: false, message: "Invalid IFSC code" });
+    }
+
+    const { data } = await axios.get(`https://ifsc.razorpay.com/${ifsc}`, { timeout: 8000 });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        ifsc: data.IFSC,
+        bank_name: data.BANK || null,
+        branch_name: data.BRANCH || null,
+        address: data.ADDRESS || null,
+        city: data.CITY || null,
+        district: data.DISTRICT || null,
+        state: data.STATE || null,
+      },
+    });
+  } catch (error) {
+    if (error.response?.status === 404) {
+      return res.status(404).json({ success: false, message: "IFSC not found" });
+    }
+    console.error("IFSC LOOKUP ERROR:", error.message);
+    return res.status(502).json({ success: false, message: "Could not fetch bank details right now" });
+  }
+};
+
 module.exports = {
   createLedgerController, getLedgers, getLedgerByIdController, updateLedgerController,
-  deleteLedgerController, getLedgerDropdown, reassignLedgerEmployee, getMyAssignedLedgers, sendLedgerCreatedWhatsapp
+  deleteLedgerController, getLedgerDropdown, reassignLedgerEmployee, getMyAssignedLedgers, sendLedgerCreatedWhatsapp,
+  lookupIfsc
 };

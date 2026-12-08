@@ -557,8 +557,5 @@ const getPriceListGroups = async (hiddenGroupIds = []) => {
   return rows;
 };
 
-module.exports = {
-    createStockItem, createGSTDetails, createOpeningStock, getStockItems,
-    getStockItemById, getGSTDetails, getOpeningStock, deleteStockItem,
-    getPriceList, getPriceListGroups,
-};
+module.exports = { createStockItem, createGSTDetails, createOpeningStock, getStockItems,
+getStockItemById, getGSTDetails, getOpeningStock, deleteStockItem, getPriceList, getPriceListGroups,};

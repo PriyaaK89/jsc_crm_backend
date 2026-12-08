@@ -3,6 +3,7 @@
 // stream endpoint uses; list and detail queries never return it.
 const db = require("../../config/db");
 const F = require("../../services/careers/careerFormFields");
+const { toIST, fromIST } = require("../../services/common/istTime");
 
 const likeOf = (s) => `%${String(s).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
@@ -51,9 +52,13 @@ const addHistory = async (conn, { applicationId, fromStatus, toStatus, remarks, 
 
 // ------------------------------------------------------------------ CRM
 const LIST_COLS = `a.id, a.job_opening_id, a.full_name, a.phone, a.email, a.resume_name, a.resume_mime,
-  a.resume_size, a.status, a.remarks, a.status_updated_at, a.source, a.created_at, a.updated_at,
+  a.resume_size, a.status, a.remarks, a.source,
+  ${toIST("a.status_updated_at")} AS status_updated_at,
+  ${toIST("a.created_at")} AS created_at,
+  ${toIST("a.updated_at")} AS updated_at,
   j.title AS job_title, j.is_deleted AS job_is_deleted, su.name AS status_updated_by_name,
   ${F.COLUMNS.map((c) => `a.${c}`).join(", ")}`;
+
 
 const LIST_FROM = `FROM job_applications a
   LEFT JOIN job_openings j ON j.id = a.job_opening_id
@@ -78,12 +83,13 @@ const list = async ({ jobId, general, status, search, from, to, page = 1, limit 
     where.push("(a.full_name LIKE ? OR a.email LIKE ? OR a.phone LIKE ?)");
     params.push(likeOf(search), likeOf(search), likeOf(search));
   }
+
   if (from) {
-    where.push("a.created_at >= ?");
+    where.push(`a.created_at >= ${fromIST()}`);
     params.push(`${from} 00:00:00`);
   }
   if (to) {
-    where.push("a.created_at < ?");
+    where.push(`a.created_at < ${fromIST()}`);
     params.push(nextDay(to));
   }
   const base = where.join(" AND ");
@@ -115,7 +121,8 @@ const get = async (id) => {
 
 const history = async (id) => {
   const [rows] = await db.query(
-    `SELECT h.id, h.from_status, h.to_status, h.remarks, h.changed_by, h.created_at, u.name AS changed_by_name
+    `SELECT h.id, h.from_status, h.to_status, h.remarks, h.changed_by,
+            ${toIST("h.created_at")} AS created_at, u.name AS changed_by_name
      FROM job_application_history h
      LEFT JOIN users u ON u.id = h.changed_by
      WHERE h.application_id = ?

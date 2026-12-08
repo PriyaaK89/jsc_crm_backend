@@ -7,6 +7,8 @@ const validateVoucherDate = require("../utils/validateVoucherDate");
 const adrSales = require("../services/additional-discount/adrSalesIntegration");
 const { parseDateRange, DateRangeError } = require("../utils/dateRange"); // NEW
 
+const ALLOW_NEGATIVE_STOCK = process.env.ALLOW_NEGATIVE_STOCK === "true";
+
 exports.createSales = async (req, res) => {
   const connection = await db.getConnection();
   try {
@@ -38,20 +40,75 @@ exports.createSales = async (req, res) => {
 
     /* STOCK VALIDATION */
 
+    /* STOCK VALIDATION */
+
+    // Add up lines with the same item + godown + batch, so they are checked together
+    const requiredStock = new Map();
+
     for (const item of data.items) {
-      const availableStock = await salesModel.getAvailableStock(
-        connection,
-        item.stock_item_id,
-        item.godown_id,
+      const qty = Number(item.billed_qty);
+
+      if (!(qty > 0)) {
+        throw new Error(`Invalid quantity for Item ID ${item.stock_item_id}`);
+      }
+
+      const key = JSON.stringify([
+        String(item.stock_item_id),
+        String(item.godown_id),
         item.batch_no || null,
+      ]);
+
+      requiredStock.set(key, (requiredStock.get(key) || 0) + qty);
+    }
+
+    const stockWarnings = [];
+
+    for (const [key, required] of requiredStock) {
+      const [stock_item_id, godown_id, batch_no] = JSON.parse(key);
+
+      const available = Number(
+        await salesModel.getAvailableStock(connection, stock_item_id, godown_id, batch_no),
       );
 
-      if (Number(availableStock) < Number(item.billed_qty)) {
+      if (available >= required) continue;
+
+      if (!ALLOW_NEGATIVE_STOCK) {
         throw new Error(
-          `Insufficient stock for Item ID ${item.stock_item_id}. Available: ${availableStock}, Required: ${item.billed_qty}`,
+          `Insufficient stock for Item ID ${stock_item_id}. Available: ${available}, Required: ${required}`,
         );
       }
+
+      stockWarnings.push({
+        stock_item_id,
+        godown_id,
+        batch_no,
+        available_qty: available,
+        required_qty: required,
+        closing_qty: Number((available - required).toFixed(4)),
+      });
     }
+
+    if (stockWarnings.length && String(data.confirm_negative_stock) !== "1") {
+      const err = new Error("Stock will go negative. Please confirm.");
+      err.code = "NEGATIVE_STOCK_CONFIRM";
+      err.stockWarnings = stockWarnings;
+      throw err;
+    }
+
+    // for (const item of data.items) {
+    //   const availableStock = await salesModel.getAvailableStock(
+    //     connection,
+    //     item.stock_item_id,
+    //     item.godown_id,
+    //     item.batch_no || null,
+    //   );
+
+    //   if (Number(availableStock) < Number(item.billed_qty)) {
+    //     throw new Error(
+    //       `Insufficient stock for Item ID ${item.stock_item_id}. Available: ${availableStock}, Required: ${item.billed_qty}`,
+    //     );
+    //   }
+    // }
 
     let dispatchDocImage = null;
     let billTImage = null;
@@ -269,6 +326,7 @@ exports.createSales = async (req, res) => {
       ...(error.code ? { error_type: error.code } : {}),
       ...(error.overdueBills ? { overdue_bills: error.overdueBills } : {}),
       ...(error.creditLimitInfo ? { credit_limit_info: error.creditLimitInfo } : {}),
+      ...(error.stockWarnings ? { stock_warnings: error.stockWarnings } : {}),
     });
   } finally {
     connection.release();

@@ -353,31 +353,38 @@ exports.resume = wrap(async (req, res) => {
   stream.pipe(res);
 });
 
+// ------------------------------------------------------------------ candidate mail on status change
 const MAIL_TIMEOUT_MS = 15000;
 
 const mailFailureText = (e) => {
   const code = e && e.code;
-  if (code === "EAUTH") return "mail server login failed (check SMTP settings)";
-  if (code === "ETIMEDOUT" || code === "ESOCKET" || code === "ECONNECTION" || code === "ECONNREFUSED" || (e && e.message === "MAIL_TIMEOUT"))
+  if (code === "EAUTH") return "mail server login failed (check the SMTP settings)";
+  if (["ETIMEDOUT", "ESOCKET", "ECONNECTION", "ECONNREFUSED", "EDNS"].includes(code) || (e && e.message === "MAIL_TIMEOUT"))
     return "could not connect to the mail server";
   if (code === "EENVELOPE") return "the candidate's email address is not valid";
   return (e && e.message) || "unknown error";
 };
 
-// Never throws. Returns { sent, skipped, error }
+// Never throws. Returns { sent, skipped, error }.
 const mailCandidate = async (payload) => {
+  let timer;
   try {
     const r = await Promise.race([
       sendApplicationStatusMail(payload),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("MAIL_TIMEOUT")), MAIL_TIMEOUT_MS)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("MAIL_TIMEOUT")), MAIL_TIMEOUT_MS);
+      }),
     ]);
     return { sent: !!r.sent, skipped: !!r.skipped, error: null };
   } catch (e) {
-    console.error("[careers] status mail failed:", e && (e.code || e.message), e && e.message);
+    console.error("[careers] status mail failed:", e && (e.code || ""), e && e.message);
     return { sent: false, skipped: false, error: mailFailureText(e) };
+  } finally {
+    clearTimeout(timer);
   }
 };
 
+// PATCH /careers/applications/:id/status  body: { status, remarks }
 exports.setStatus = wrap(async (req, res) => {
   const id = R.idOf(req.params.id, "application");
   const body = req.body || {};
@@ -388,26 +395,30 @@ exports.setStatus = wrap(async (req, res) => {
   if (status === APP_STATUS.REJECTED && !remarks) fieldErrors({ remarks: "Please enter a reason for rejecting" });
 
   const conn = await db.getConnection();
-  let previousStatus = null;            // NEW
+  let previousStatus = null;
   try {
     await conn.beginTransaction();
     const cur = await A.getForUpdate(conn, id);
     if (!cur) throw new CareerError(404, "Application not found");
     if (cur.status === status && !remarks) throw new CareerError(400, `The application is already ${APP_STATUS_LABEL[status]}`);
-    previousStatus = cur.status;        // NEW
+    previousStatus = cur.status;
     await A.updateStatus(conn, id, { status, remarks, userId: req.user.id });
     await A.addHistory(conn, { applicationId: id, fromStatus: cur.status, toStatus: status, remarks, changedBy: req.user.id });
     await conn.commit();
   } catch (e) {
-    try { await conn.rollback(); } catch (_) { /* ignore */ }
+    try {
+      await conn.rollback();
+    } catch (_) {
+      /* ignore */
+    }
     throw e;
   } finally {
     conn.release();
   }
 
-   const row = await A.get(id);
+  const row = await A.get(id);
 
-  // mail the candidate only when the status really changed
+  // mail the candidate only when the status really changed (after the commit)
   let mail = { sent: false, skipped: true, error: null };
   if (previousStatus !== status) {
     mail = await mailCandidate({
@@ -422,5 +433,4 @@ exports.setStatus = wrap(async (req, res) => {
 
   return ok(res, { ...toRow(row), mail }, `Status changed to ${APP_STATUS_LABEL[status]}`);
 });
-
 exports._test = { referenceOf, toRow, lockName };

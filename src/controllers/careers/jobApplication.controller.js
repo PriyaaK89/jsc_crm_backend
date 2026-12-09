@@ -23,6 +23,7 @@ const F = require("../../services/careers/careerFormFields");
 const storage = require("../../services/careers/resumeStorage");
 const { notifyNewApplication } = require("../../services/careers/careerNotify");
 const { sendApplicationStatusMail } = require("../../utils/mail.util");
+const D = require("../../services/careers/interviewDocuments");
 
 const { CareerError, APP_STATUS, APP_STATUS_LABEL, GENERAL_LABEL, DUPLICATE_DAYS, ok, wrap, fieldErrors } = R;
 
@@ -283,7 +284,10 @@ exports.setStatus = wrap(async (req, res) => {
   const id = R.idOf(req.params.id, "application");
   const body = req.body || {};
   const status = R.clean(body.status).toUpperCase();
-  const remarks = R.cleanOrNull(body.remarks);
+  
+    const remarks = R.cleanOrNull(body.remarks);
+  // documents to bring: only meaningful for Interview Scheduled; invalid keys are dropped
+  const documents = status === APP_STATUS.INTERVIEW_SCHEDULED ? D.cleanKeys(body.documents) : [];
   if (!APP_STATUS[status]) fieldErrors({ status: "Select a valid status" });
   if (remarks && remarks.length > 1000) fieldErrors({ remarks: "Remarks can be at most 1000 characters" });
   if (status === APP_STATUS.REJECTED && !remarks) fieldErrors({ remarks: "Please enter a reason for rejecting" });
@@ -385,11 +389,15 @@ const mailCandidate = async (payload) => {
 };
 
 // PATCH /careers/applications/:id/status  body: { status, remarks }
+// PATCH /careers/applications/:id/status  body: { status, remarks, documents }
 exports.setStatus = wrap(async (req, res) => {
   const id = R.idOf(req.params.id, "application");
   const body = req.body || {};
   const status = R.clean(body.status).toUpperCase();
   const remarks = R.cleanOrNull(body.remarks);
+  // documents to bring: only used for Interview Scheduled; optional, invalid keys are dropped
+  const documents = status === APP_STATUS.INTERVIEW_SCHEDULED ? D.cleanKeys(body.documents) : [];
+
   if (!APP_STATUS[status]) fieldErrors({ status: "Select a valid status" });
   if (remarks && remarks.length > 1000) fieldErrors({ remarks: "Remarks can be at most 1000 characters" });
   if (status === APP_STATUS.REJECTED && !remarks) fieldErrors({ remarks: "Please enter a reason for rejecting" });
@@ -428,9 +436,59 @@ exports.setStatus = wrap(async (req, res) => {
       jobTitle: row.job_opening_id ? row.job_title || "the position" : GENERAL_LABEL,
       reference: referenceOf(row.id),
       remarks,
+      documents,
     });
   }
 
   return ok(res, { ...toRow(row), mail }, `Status changed to ${APP_STATUS_LABEL[status]}`);
 });
+// exports.setStatus = wrap(async (req, res) => {
+//   const id = R.idOf(req.params.id, "application");
+//   const body = req.body || {};
+//   const status = R.clean(body.status).toUpperCase();
+//   const remarks = R.cleanOrNull(body.remarks);
+//   if (!APP_STATUS[status]) fieldErrors({ status: "Select a valid status" });
+//   if (remarks && remarks.length > 1000) fieldErrors({ remarks: "Remarks can be at most 1000 characters" });
+//   if (status === APP_STATUS.REJECTED && !remarks) fieldErrors({ remarks: "Please enter a reason for rejecting" });
+
+//   const conn = await db.getConnection();
+//   let previousStatus = null;
+//   try {
+//     await conn.beginTransaction();
+//     const cur = await A.getForUpdate(conn, id);
+//     if (!cur) throw new CareerError(404, "Application not found");
+//     if (cur.status === status && !remarks) throw new CareerError(400, `The application is already ${APP_STATUS_LABEL[status]}`);
+//     previousStatus = cur.status;
+//     await A.updateStatus(conn, id, { status, remarks, userId: req.user.id });
+//     await A.addHistory(conn, { applicationId: id, fromStatus: cur.status, toStatus: status, remarks, changedBy: req.user.id });
+//     await conn.commit();
+//   } catch (e) {
+//     try {
+//       await conn.rollback();
+//     } catch (_) {
+//       /* ignore */
+//     }
+//     throw e;
+//   } finally {
+//     conn.release();
+//   }
+
+//   const row = await A.get(id);
+
+//   // mail the candidate only when the status really changed (after the commit)
+//   let mail = { sent: false, skipped: true, error: null };
+//   if (previousStatus !== status) {
+//        mail = await mailCandidate({
+//       email: row.email,
+//       name: row.full_name,
+//       status,
+//       jobTitle: row.job_opening_id ? row.job_title || "the position" : GENERAL_LABEL,
+//       reference: referenceOf(row.id),
+//       remarks,
+//       documents,
+//     });
+//   }
+
+//   return ok(res, { ...toRow(row), mail }, `Status changed to ${APP_STATUS_LABEL[status]}`);
+// });
 exports._test = { referenceOf, toRow, lockName };

@@ -1,4 +1,5 @@
 const nodemailer = require("nodemailer");
+const { labelsOf } = require("../services/careers/interviewDocuments");
 
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST,
@@ -68,6 +69,8 @@ const BRAND_LIGHT = "#F3F8F5";
 
 // Content for each status. `showRemarks`: HR remarks are shown to the candidate only where it is useful.
 // Interview remarks carry the date / time / venue. Rejection remarks are internal and are never sent.
+// Content for each status. HR remarks are shown in the mail for every status.
+// Interview Scheduled additionally lists the documents HR selected.
 const APPLICATION_STATUS_MAIL = {
   UNDER_REVIEW: {
     label: "Under Review",
@@ -79,7 +82,7 @@ const APPLICATION_STATUS_MAIL = {
       "Thank you for applying at Jamidara Seeds Corporation. We would like to let you know that our HR team has started reviewing your application.",
       "If your profile matches our requirements, we will contact you with the next steps. Please keep your phone and email accessible.",
     ],
-    showRemarks: false,
+    remarksTitle: "Note from HR",
   },
   SHORTLISTED: {
     label: "Shortlisted",
@@ -91,21 +94,20 @@ const APPLICATION_STATUS_MAIL = {
       "We are pleased to inform you that, after reviewing your application, your profile has been shortlisted for the next stage of our selection process.",
       "Our HR team will contact you shortly with further details. Please keep your phone and email accessible.",
     ],
-    showRemarks: false,
+    remarksTitle: "Note from HR",
   },
-  INTERVIEW_SCHEDULED: {
+    INTERVIEW_SCHEDULED: {
     label: "Interview Scheduled",
     color: "#B7791F",
     subject: "Interview invitation",
     preheader: "You are invited for an interview.",
     heading: "You are invited for an interview",
-    paragraphs: [
-      "We are pleased to invite you for an interview as part of our selection process.",
-    ],
+    paragraphs: ["We are pleased to invite you for an interview as part of our selection process."],
     remarksTitle: "Interview details",
     remarksFallback: "Our HR team will share the date, time and venue with you shortly.",
-    closing: "Please carry a copy of your resume and a valid photo ID. If you are unable to attend at the scheduled time, kindly inform our HR team in advance.",
-    showRemarks: true,
+    showDocuments: true,
+    carryText: "Please carry a copy of your resume and a valid photo ID",
+    closing: "If you are unable to attend at the scheduled time, kindly inform our HR team in advance.",
   },
   SELECTED: {
     label: "Selected",
@@ -117,7 +119,7 @@ const APPLICATION_STATUS_MAIL = {
       "We are delighted to inform you that you have been selected for the position you applied for at Jamidara Seeds Corporation.",
       "Our HR team will contact you shortly regarding the joining formalities and required documents.",
     ],
-    showRemarks: false,
+    remarksTitle: "Note from HR",
   },
   REJECTED: {
     label: "Not Shortlisted",
@@ -130,20 +132,27 @@ const APPLICATION_STATUS_MAIL = {
       "After careful consideration, we regret to inform you that we will not be moving forward with your application at this time.",
       "We appreciate your interest in joining us, wish you every success in your career, and encourage you to apply for future openings that match your profile.",
     ],
-    showRemarks: false,
+    remarksTitle: "Note from HR",
   },
 };
 
-const buildApplicationMail = (cfg, { name, jobTitle, reference, remarks }) => {
-  const remarkText = cfg.showRemarks && remarks ? String(remarks).trim() : "";
+const buildApplicationMail = (cfg, { name, jobTitle, reference, remarks, documents }) => {
+  const remarkText = remarks ? String(remarks).trim() : "";
   const remarkBody = remarkText || cfg.remarksFallback || "";
+  const docLabels = cfg.showDocuments ? labelsOf(documents) : [];
+
+  // "Please carry a copy of your resume and a valid photo ID, Aadhaar Card, PAN Card."
+  const carryLine = cfg.showDocuments
+    ? `${cfg.carryText}${docLabels.length ? `, ${docLabels.join(", ")}` : ""}.`
+    : "";
 
   // ---------- plain-text version
   const text = [
     `Dear ${oneLine(name)},`,
     "",
     ...cfg.paragraphs.flatMap((p) => [p, ""]),
-    ...(cfg.showRemarks && remarkBody ? [`${cfg.remarksTitle}:`, remarkBody, ""] : []),
+    ...(remarkBody ? [`${cfg.remarksTitle}:`, remarkBody, ""] : []),
+    ...(carryLine ? [carryLine, ""] : []),
     ...(cfg.closing ? [cfg.closing, ""] : []),
     `Position: ${oneLine(jobTitle)}`,
     `Reference: ${oneLine(reference)}`,
@@ -153,7 +162,7 @@ const buildApplicationMail = (cfg, { name, jobTitle, reference, remarks }) => {
     "HR & Administration Team",
     COMPANY,
     "",
-    "This is an automated message. Please do not share your reference number with anyone other than our HR team.",
+    "This is an automated message. Please quote your reference number when contacting our HR team.",
   ].join("\n");
 
   // ---------- HTML version (table layout + inline styles for email clients)
@@ -161,9 +170,8 @@ const buildApplicationMail = (cfg, { name, jobTitle, reference, remarks }) => {
     .map((p) => `<p style="margin:0 0 14px 0;font-size:15px;line-height:1.7;color:#2D3748;">${p}</p>`)
     .join("");
 
-  const remarksHtml =
-    cfg.showRemarks && remarkBody
-      ? `
+  const remarksHtml = remarkBody
+    ? `
         <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0 18px 0;">
           <tr>
             <td style="background:${BRAND_LIGHT};border-left:4px solid ${BRAND_COLOR};padding:14px 16px;">
@@ -172,7 +180,11 @@ const buildApplicationMail = (cfg, { name, jobTitle, reference, remarks }) => {
             </td>
           </tr>
         </table>`
-      : "";
+    : "";
+
+  const carryHtml = carryLine
+    ? `<p style="margin:0 0 14px 0;font-size:15px;line-height:1.7;color:#2D3748;">${escapeHtml(carryLine)}</p>`
+    : "";
 
   const closingHtml = cfg.closing
     ? `<p style="margin:0 0 14px 0;font-size:15px;line-height:1.7;color:#2D3748;">${cfg.closing}</p>`
@@ -212,6 +224,7 @@ const buildApplicationMail = (cfg, { name, jobTitle, reference, remarks }) => {
               <p style="margin:0 0 14px 0;font-size:15px;line-height:1.7;color:#2D3748;">Dear <strong>${escapeHtml(name)}</strong>,</p>
               ${paragraphsHtml}
               ${remarksHtml}
+              ${carryHtml}
               ${closingHtml}
             </td>
           </tr>
@@ -253,12 +266,12 @@ const buildApplicationMail = (cfg, { name, jobTitle, reference, remarks }) => {
 };
 
 // Returns { sent: true } | { sent: false, skipped: true }. Throws on SMTP failure.
-exports.sendApplicationStatusMail = async ({ email, name, status, jobTitle, reference, remarks }) => {
+exports.sendApplicationStatusMail = async ({ email, name, status, jobTitle, reference, remarks, documents }) => {
   const cfg = APPLICATION_STATUS_MAIL[status];
   if (!cfg) return { sent: false, skipped: true }; // e.g. NEW: no template, nothing is sent
   if (!email) throw new Error("Candidate email is missing");
 
-  const { html, text } = buildApplicationMail(cfg, { name, jobTitle, reference, remarks });
+  const { html, text } = buildApplicationMail(cfg, { name, jobTitle, reference, remarks, documents });
 
   const info = await transporter.sendMail({
     from: FROM,

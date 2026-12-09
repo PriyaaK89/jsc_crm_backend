@@ -1,6 +1,9 @@
 const db = require("../config/db");
 const stockItemModel = require("../models/stockItem.model");
 const { getHiddenGroupIdsForRequest } = require("../utils/stockVisibility");
+// NEW (stock-ledger) — current stock and opening stock kept in step with the movements
+const stockQuery = require("../services/stock/stockQuery");
+const openingStock = require("../services/stock/openingStock");
 
 async function resolveCropId(connection, crop_id) {
   if (crop_id === undefined || crop_id === null || crop_id === "") {
@@ -296,7 +299,7 @@ exports.createStockItem = async (req, res) => {
       // ==========================================
 
 
-      await connection.query(
+      const [openingMoveResult] = await connection.query(
         ` INSERT INTO stock_transactions (
     transaction_type, reference_type, reference_id,
     stock_item_id, godown_id, batch_no, unit_id,
@@ -344,6 +347,21 @@ exports.createStockItem = async (req, res) => {
           ],
         );
       }
+
+      // NEW (stock-ledger) — audit trail of the opening stock
+      await openingStock.writeHistory(connection, {
+        stock_item_id,
+        opening_id: openingStockId,
+        action: "CREATE",
+        new_godown_id: opening_stock.godown_id,
+        new_batch_no: opening_stock.batch_no || null,
+        new_quantity: Number(opening_stock.quantity || 0),
+        new_rate: Number(opening_stock.rate || 0),
+        qty_difference: Number(opening_stock.quantity || 0),
+        stock_transaction_ids: [openingMoveResult.insertId],
+        remarks: "Opening stock on item creation",
+        created_by: req.user ? req.user.id : null,
+      });
     }
     await connection.commit();
     return res.status(201).json({
@@ -412,13 +430,17 @@ exports.getStockItemById = async (req, res) => {
       });
     }
     const gstDetails = await stockItemModel.getGSTDetails(id);
-    const openingStock = await stockItemModel.getOpeningStock(id);
+    const openingStockRow = await stockItemModel.getOpeningStock(id);
+    // NEW (stock-ledger) — current stock from the movements (opening_stock is unchanged,
+    // so older APKs and other screens keep working)
+    const currentStock = await stockQuery.currentStockSummary(db, stockItem);
     return res.status(200).json({
       success: true,
       data: {
         ...stockItem,
         gst_details: gstDetails || null,
-        opening_stock: openingStock || null,
+        opening_stock: openingStockRow || null,
+        current_stock: currentStock,
       },
     });
   } catch (error) {
@@ -646,63 +668,41 @@ exports.updateStockItem = async (req, res) => {
       );
     }
 
-    // DELETE OLD OPENING STOCK
-
-    await connection.query(
-      `
-            DELETE FROM stock_item_opening_stock
-            WHERE stock_item_id = ?
-        `,
-      [id],
+    // CHANGED (stock-ledger) — the opening stock record is no longer deleted and re-inserted
+    // (that left its stock movement behind, so a changed quantity or batch never reached
+    // stock). It is updated in place; a quantity change adds an adjustment movement for the
+    // difference; a godown / batch change is allowed only while no other transaction uses
+    // the old one. Every change is kept in stock_opening_history.
+    const opening = await openingStock.applyOpeningOnUpdate(
+      connection,
+      {
+        id: Number(id),
+        unit_id,
+        maintain_in_batches,
+        track_mfg_date,
+        use_expiry_dates,
+      },
+      opening_stock || null,
+      req.user ? req.user.id : null,
     );
-
-    // INSERT NEW OPENING STOCK
-
-    if (opening_stock) {
-      const calculatedAmount =
-        Number(opening_stock.quantity || 0) * Number(opening_stock.rate || 0);
-
-      await connection.query(
-        `
-                INSERT INTO stock_item_opening_stock (
-
-                    stock_item_id,
-                    godown_id,
-                    batch_no,
-                    mfg_date,
-                    expiry_date,
-                    quantity,
-                    rate, supercash_price,
-                    per_unit_id,
-                    amount
-
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                `,
-        [
-          id,
-
-          opening_stock.godown_id,
-          opening_stock.batch_no || null,
-          maintain_in_batches == 1 && track_mfg_date == 1 ? opening_stock.mfg_date || null : null,
-          maintain_in_batches == 1 && use_expiry_dates == 1 ? opening_stock.expiry_date || null : null,
-          opening_stock.quantity || 0,
-          opening_stock.rate || 0,
-          opening_stock.supercash_price || 0,
-          opening_stock.per_unit_id || null,
-          calculatedAmount,
-        ],
-      );
-    }
 
     await connection.commit();
 
     return res.status(200).json({
       success: true,
       message: "Stock item updated successfully",
+      opening_stock_result: opening,
     });
   } catch (error) {
     await connection.rollback();
+    if (error instanceof openingStock.OpeningStockError) {
+      return res.status(error.status).json({
+        success: false,
+        message: error.message,
+        code: error.code,
+        ...(error.movements ? { movements: error.movements } : {}),
+      });
+    }
     console.log("UPDATE STOCK ITEM ERROR:", error);
 
     if (error.code === "ER_DUP_ENTRY") {

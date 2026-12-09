@@ -81,12 +81,18 @@ const joinAddress = (...parts) => {
   return out.join(", ");
 };
 
+// NEW (stock-ledger)
+const STATUS_LABELS = { ACTIVE: "Active", DEACTIVATED: "Deactivated", DEFAULTER: "Deactivated (Defaulter)" };
+
 const shapeDealer = (r) => {
   const balance = round2(r.balance);
   return {
     id: r.id,
     ledger_id: r.id,
     ledger_name: r.ledger_name,
+    // NEW (stock-ledger): ledger status shown next to the name in the APK
+    ledger_status: r.ledger_status || "ACTIVE",
+    ledger_status_label: STATUS_LABELS[r.ledger_status || "ACTIVE"] || "Active",
     location: r.location || "",
     contact_person: r.contact_person || "",
     phones: splitPhones(r.contact, r.customer_contact),
@@ -134,7 +140,7 @@ const listDealers = async ({ userIds, search = "", page = 1, limit = 20 }) => {
   if (!w) return empty;
 
   const [rows] = await db.query(
-    `SELECT l.id, l.ledger_name, l.location, l.state, l.pincode, l.gst_no, l.credit_limit, l.employee_under,
+    `SELECT l.id, l.ledger_name, l.ledger_status, l.location, l.state, l.pincode, l.gst_no, l.credit_limit, l.employee_under,
             u.name AS officer_name,
             (SELECT GROUP_CONCAT(lea2.user_id) FROM ${ASSIGN_TABLE} lea2
               WHERE lea2.ledger_id = l.id AND lea2.is_active = 1) AS additional_employee_ids,

@@ -271,6 +271,17 @@ exports.getNotificationCounts = async (userId) => {
   return rows;
 };
 
+// NEW (stock-ledger): lock the approval row inside the caller's transaction, so two
+// simultaneous approvals (double click / retry) cannot both post the sale and its stock
+exports.lockApprovalForUpdate = async (connection, approvalId) => {
+  const [rows] = await connection.query(
+    `SELECT id, status, approval_level, current_approver_id, transaction_type
+     FROM transaction_approvals WHERE id = ? FOR UPDATE`,
+    [approvalId],
+  );
+  return rows[0] || null;
+};
+
 exports.getApprovalById = async (approvalId) => {
   const [rows] = await db.query(
     `

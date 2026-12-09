@@ -25,6 +25,9 @@ const createManufacturingSchema = Joi.object({
 
   remarks: Joi.string().allow("", null),
 
+  // NEW (stock-ledger): random key per form, so a repeated request is saved once
+  request_key: Joi.string().allow("", null).optional(),
+
   components: Joi.array()
     .items(
       Joi.object({
@@ -61,6 +64,12 @@ const createManufacturingSchema = Joi.object({
         rate: Joi.number().required(),
 
         amount: Joi.number().required(),
+
+        // NEW (stock-ledger): co-product's own batch (required by the backend only when
+        // the co-product item maintains batches)
+        batch_no: Joi.string().allow("", null).optional(),
+        mfg_date: Joi.date().allow(null, "").optional(),
+        expiry_date: Joi.date().allow(null, "").optional(),
       }),
     )
     .optional(),

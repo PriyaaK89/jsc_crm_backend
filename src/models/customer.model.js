@@ -1,6 +1,10 @@
 const db = require("../config/db");
 const { assignedToUserSql } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
 
+const assignedRetailerSql = (customerIdCol) =>
+  `EXISTS (SELECT 1 FROM retailer_assignments ra
+            WHERE ra.retailer_id = ${customerIdCol} AND ra.employee_id = ?)`;
+
 exports.createCustomer = async (data) => {
   const query = `INSERT INTO customers
     (type, name, firm_name, firm_address, contact_number, alt_contact_number,
@@ -79,8 +83,13 @@ exports.getCustomersByType = async (type, employeeId, isAdmin) => {
   const params = [type];
 
   if (!isAdmin) {
-    query += " AND created_by = ?";
-    params.push(employeeId);
+    if (type === "retailer") {
+      query += ` AND (created_by = ? OR ${assignedRetailerSql("customers.id")})`;
+      params.push(employeeId, employeeId);
+    } else {
+      query += " AND created_by = ?";
+      params.push(employeeId);
+    }
   }
   query += " ORDER BY name ASC";
 
@@ -140,13 +149,14 @@ exports.getRetailersByDistributor = async (
 
   if (!includeAll) {
     query += ` AND rd.id IS NOT NULL`;
-  } else if (!isAdmin) {
+  }    else if (!isAdmin) {
     query += ` AND (
       rd.id IS NOT NULL
       OR c.created_by = ?
       OR EXISTS (SELECT 1 FROM visits v WHERE v.customer_id = c.id AND v.user_id = ?)
+      OR ${assignedRetailerSql("c.id")}
     )`;
-    params.push(employeeId, employeeId);
+    params.push(employeeId, employeeId, employeeId);
   }
 
   query += ` ORDER BY is_assigned DESC, c.name ASC`;
@@ -243,14 +253,24 @@ exports.updateCustomerMapping = async ({ customerId, retailerId, distributorLedg
 // Admin: any customer. Employee: only customers they created or have visited.
 exports.canManageCustomer = async (customerId, employeeId, isAdmin) => {
   if (isAdmin) return true;
-  const [rows] = await db.query(
+  // const [rows] = await db.query(
+  //   `SELECT 1
+  //      FROM customers c
+  //     WHERE c.id = ?
+  //       AND (c.created_by = ?
+  //            OR EXISTS (SELECT 1 FROM visits v WHERE v.customer_id = c.id AND v.user_id = ?))
+  //     LIMIT 1`,
+  //   [customerId, employeeId, employeeId]
+  // );
+    const [rows] = await db.query(
     `SELECT 1
        FROM customers c
       WHERE c.id = ?
         AND (c.created_by = ?
-             OR EXISTS (SELECT 1 FROM visits v WHERE v.customer_id = c.id AND v.user_id = ?))
+             OR EXISTS (SELECT 1 FROM visits v WHERE v.customer_id = c.id AND v.user_id = ?)
+             OR ${assignedRetailerSql("c.id")})
       LIMIT 1`,
-    [customerId, employeeId, employeeId]
+    [customerId, employeeId, employeeId, employeeId]
   );
   return rows.length > 0;
 };
@@ -441,13 +461,25 @@ exports.getDistributorCandidates = async (ledgerId, type, employeeId, isAdmin) =
   `;
   const params = [ledgerId, type];
 
-  if (!isAdmin) {
+  // if (!isAdmin) {
+  //   query += ` AND (
+  //     l.id IS NOT NULL
+  //     OR c.created_by = ?
+  //     OR EXISTS (SELECT 1 FROM visits v WHERE v.customer_id = c.id AND v.user_id = ?)
+  //   )`;
+  //   params.push(employeeId, employeeId);
+  // }
+
+    if (!isAdmin) {
+    const assignedClause = type === "retailer" ? `OR ${assignedRetailerSql("c.id")}` : "";
     query += ` AND (
       l.id IS NOT NULL
       OR c.created_by = ?
       OR EXISTS (SELECT 1 FROM visits v WHERE v.customer_id = c.id AND v.user_id = ?)
+      ${assignedClause}
     )`;
     params.push(employeeId, employeeId);
+    if (type === "retailer") params.push(employeeId);
   }
 
   query += ` ORDER BY c.name ASC LIMIT 500`;

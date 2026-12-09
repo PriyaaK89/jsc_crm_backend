@@ -84,6 +84,7 @@ const visitTargetTemplate = require("../src/routes/visitTargetTemplate.routes");
 const receiptApproval = require("../src/routes/transaction-flow/receiptApproval.routes");
 const empPaymentHold = require("../src/routes/empPaymentHold.routes");
 const transactionDocumentRoute = require("../src/routes/reports/transactionDocuments.routes");
+const itemStockReportRoute = require("../src/routes/reports/itemStockReport.routes"); // NEW (stock-ledger)
 const testRoute = require("../src/routes/test.route");
 const generateOfferLetterRoute = require("../src/routes/documents/offerLetter.routes")
 const penaltyRoute = require("../src/routes/penalty.routes")
@@ -180,6 +181,7 @@ app.use(visitTargetTemplate);
 app.use(receiptApproval);
 app.use(empPaymentHold);
 app.use(transactionDocumentRoute);
+app.use(itemStockReportRoute); // NEW (stock-ledger) — GET /reports/item-stock
 app.use(testRoute);
 app.use(generateOfferLetterRoute)
 // app.use(reminderRoute);

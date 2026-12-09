@@ -28,6 +28,7 @@ const D = require("../../models/abs/absDispatch.model");
 const AP = require("../../models/business-plan/bpApproval.model");
 const WF = require("../business-plan/bpWorkflow");
 const pricing = require("../../services/abs/absPricing");
+const ledgerStatus = require("../../services/ledger/ledgerStatus"); // NEW (stock-ledger)
 const A = require("./absHelpers");
 const { getAssignedEmployeeIds } = require("../../utils/ledgerAssignment"); // NEW — several employees per ledger
 
@@ -127,7 +128,9 @@ const respond = async (req, res, id, message, status = 200) => {
     P.listRefunds({ bookingId: b.id }),
     B.listEvents(b.id),
   ]);
-  return ok(res, { ...b, payments, allocations, dispatches, refunds, events, actions: await actionsFor(req, b, auth), approval: WF.approvalBlock(state, auth) }, message, status);
+  // NEW (stock-ledger): advance bookings are not blocked for a deactivated party; warning only
+  const ledgerStatusWarning = await ledgerStatus.warningFor(db, b.party_ledger_id);
+  return ok(res, { ...b, payments, allocations, dispatches, refunds, events, actions: await actionsFor(req, b, auth), approval: WF.approvalBlock(state, auth), ledger_status_warning: ledgerStatusWarning }, message, status);
 };
 
 // minimum advance of booking lines (season % / default %, and the season's minimum amount)

@@ -385,11 +385,14 @@ function calcSingleItem(product) {
 async function insertDemo(conn, b, userId) {
   const { clean, total } = calcSingleItem(b.product);
 
+  // CHANGED (stock-ledger): the demo quantity is always in the item's base unit
   const [[stock]] = await conn.query(
-    'SELECT crop_id FROM stock_items WHERE id = ?',
+    `SELECT si.crop_id, u.symbol AS base_unit
+     FROM stock_items si LEFT JOIN units u ON u.id = si.unit_id WHERE si.id = ?`,
     [clean.stock_item_id]
   );
   if (!stock) throw new HttpError(404, 'Selected stock item was not found');
+  if (stock.base_unit) clean.unit = stock.base_unit;
 
   const [r] = await conn.query(
     `INSERT INTO demo_requests
@@ -422,10 +425,14 @@ async function insertDemo(conn, b, userId) {
 async function replaceSingleItem(conn, demoId, product) {
   const { clean, total } = calcSingleItem(product);
 
+  // CHANGED (stock-ledger): the demo quantity is always in the item's base unit
   const [[stock]] = await conn.query(
-    'SELECT crop_id FROM stock_items WHERE id = ?', [clean.stock_item_id]
+    `SELECT si.crop_id, u.symbol AS base_unit
+     FROM stock_items si LEFT JOIN units u ON u.id = si.unit_id WHERE si.id = ?`,
+    [clean.stock_item_id]
   );
   if (!stock) throw new HttpError(404, 'Selected stock item was not found');
+  if (stock.base_unit) clean.unit = stock.base_unit;
 
   const [[demo]] = await conn.query('SELECT crop_id FROM demo_requests WHERE id = ?', [demoId]);
   const [[{ cnt }]] = await conn.query(

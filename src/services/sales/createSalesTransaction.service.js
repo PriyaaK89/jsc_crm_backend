@@ -3,7 +3,13 @@ const purchaseModal = require("../../models/purchaseTxnMaster.model");
 const generateVoucherNo = require("../../utils/generateVoucherNo");
 const validateVoucherDate = require("../../utils/validateVoucherDate");
 
-exports.executeApprovedSales = async (connection, payload, createdBy) => {
+const stockQuery = require("../stock/stockQuery"); // NEW (stock-ledger)
+
+// options (NEW, stock-ledger):
+//   allowNegative   true  = short stock is allowed once confirmed (Senior sale approval)
+//                   false = short stock is refused (default; advance booking dispatch keeps this)
+//   confirmNegative true  = the approver has seen and accepted the negative-stock warning
+exports.executeApprovedSales = async (connection, payload, createdBy, options = {}) => {
 
   const data = typeof payload === "string" ? JSON.parse(payload) : payload;
   data.items = typeof data.items === "string" ? JSON.parse(data.items) : data.items || [];
@@ -35,25 +41,34 @@ exports.executeApprovedSales = async (connection, payload, createdBy) => {
 
   /* STOCK VALIDATION */
 
-  for (const item of data.items) {
-     console.log("APPROVAL ITEM =>", {
-    stock_item_id: item.stock_item_id,
-    godown_id: item.godown_id,
-    batch_no: item.batch_no,
-    billed_qty: item.billed_qty,
-  });
-
-    const availableStock = await salesModel.getAvailableStock(
+  if (options.allowNegative) {
+    // CHANGED (stock-ledger): Senior approval — lines for the same item / godown / batch are
+    // added up; short stock needs the approver's confirmation, never a refusal
+    const warnings = await stockQuery.negativeStockWarnings(
       connection,
-      item.stock_item_id,
-      item.godown_id,
-      item.batch_no || null,
+      data.items.map((item) => ({
+        stock_item_id: item.stock_item_id,
+        godown_id: item.godown_id,
+        batch_no: item.batch_no || null,
+        qty: item.billed_qty,
+      })),
     );
+    if (warnings.length && !options.confirmNegative) {
+      throw stockQuery.negativeStockError(warnings, "Approving this order will make stock negative. Please confirm.");
+    }
+  } else {
+    // unchanged behaviour (advance booking dispatch): short stock is refused
+    for (const item of data.items) {
+      const availableStock = await salesModel.getAvailableStock(
+        connection,
+        item.stock_item_id,
+        item.godown_id,
+        item.batch_no || null,
+      );
 
-      console.log("AVAILABLE STOCK =>", availableStock);
-
-    if (Number(availableStock) < Number(item.billed_qty)) {
-      throw new Error( `Insufficient stock for Item ID ${item.stock_item_id}. Available: ${availableStock} Required: ${item.billed_qty}`, );
+      if (Number(availableStock) < Number(item.billed_qty)) {
+        throw new Error( `Insufficient stock for Item ID ${item.stock_item_id}. Available: ${availableStock} Required: ${item.billed_qty}`, );
+      }
     }
   }
 

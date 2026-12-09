@@ -8,6 +8,7 @@ const purchaseModal = require("../../models/purchaseTxnMaster.model");
 const adrSales = require("../../services/additional-discount/adrSalesIntegration");
 // NEW — record every sales order / collection under the employee who actually did it
 const { applySalesPerformer, applyReceiptPerformer } = require("../../utils/activityOwner");
+const ledgerStatus = require("../../services/ledger/ledgerStatus"); // NEW (stock-ledger)
 
 const addPresignedUrls = async (payload) => {
   if (!payload) { return payload; }
@@ -77,6 +78,9 @@ const customerLedger = await purchaseModal.getLedgerById(
 if (!customerLedger) {
   throw new Error("Customer ledger not found");
 }
+
+// NEW (stock-ledger): new Sale Orders only for Active ledgers (Deactivated / Defaulter refused)
+await ledgerStatus.assertActiveForSaleOrder(connection, data.customer_ledger_id);
 
 // NEW: the order is recorded under the employee who raised it (never automatically the ledger's
 // primary employee); an office entry keeps the employee chosen in the form
@@ -167,6 +171,15 @@ let orderBillImage = null;
     });
   }  catch (error) {
   await connection.rollback();
+  // NEW (stock-ledger): ledger not Active -> 422, error_type LEDGER_NOT_ACTIVE
+  if (error instanceof ledgerStatus.LedgerStatusError) {
+    return res.status(error.status).json({
+      success: false,
+      message: error.message,
+      error_type: error.code,
+      ...(error.ledgerStatus ? { ledger_status: error.ledgerStatus.ledger_status } : {}),
+    });
+  }
   return res.status(error.code ? 400 : 500).json({
     success: false,
     message: error.message,
@@ -279,6 +292,13 @@ exports.getApprovalById = async (req, res) => {
     }
 
     approval.payload_json = await addPresignedUrls(approval.payload_json);
+
+    // NEW (stock-ledger): pending orders keep going for a deactivated ledger; the approval
+    // screen shows this warning
+    const payloadLedgerId = approval.payload_json && approval.payload_json.customer_ledger_id;
+    if (payloadLedgerId) {
+      approval.ledger_status_warning = await ledgerStatus.warningFor(db, payloadLedgerId);
+    }
 
     return res.status(200).json({
       success: true,

@@ -2,6 +2,8 @@
 // STEP 3: business logic for the Product Demo module
 
 const m = require('../../models/product-demo/productDemo.model');
+const demoStock = require('../../services/product-demo/demoStock'); // NEW (stock-ledger)
+const stockQuery = require('../../services/stock/stockQuery'); // NEW (stock-ledger)
 
 const { db, HttpError, MAX_RESULTS, MAX_RESULT_PHOTOS, RESULT_ELIGIBLE_STATUSES, PARTY_TABLE, PARTY_NAME_COL } = m;
 
@@ -68,6 +70,12 @@ async function run(res, conn, fn) {
   } catch (err) {
     if (conn) { try { await conn.rollback(); } catch (_) { /* ignore */ } }
     if (err instanceof HttpError) return res.status(err.status).json({ success: false, message: err.message });
+    // NEW (stock-ledger): demo stock would go negative -> the approver confirms (nothing saved)
+    if (err && err.code === 'NEGATIVE_STOCK_CONFIRM') {
+      return res.status(409).json({
+        success: false, message: err.message, error_type: 'NEGATIVE_STOCK_CONFIRM', stock_warnings: err.stockWarnings || [],
+      });
+    }
     console.error('[demo]', err);
     return res.status(500).json({ success: false, message: 'Something went wrong' });
   } finally {
@@ -254,6 +262,9 @@ exports.getDemo = async (req, res) => {
       RESULT_ELIGIBLE_STATUSES.includes(demo.status) &&
       pendingCustomers > 0;
 
+    // NEW (stock-ledger): stock issued for the demo and its adjustment history
+    const stockIssue = await demoStock.summary(db, demo);
+
     res.json({
       success: true,
       data: {
@@ -262,6 +273,7 @@ exports.getDemo = async (req, res) => {
         pending_customer_count: pendingCustomers,
         next_result_no: demo.results_count + 1,
         max_result_photos: MAX_RESULT_PHOTOS,
+        stock_issue: stockIssue,
       },
       can_approve: approver,
     });
@@ -305,6 +317,21 @@ exports.updateDemo = async (req, res) => {
 
     const changes = [];
 
+    // NEW (stock-ledger): once stock is issued, the product cannot change and every change
+    // of the allocated total posts only the difference (see services/product-demo/demoStock.js)
+    const stockIssued = !!demo.stock_issued_at;
+    const productBefore = stockIssued ? await demoStock.productOf(conn, demo.id) : null;
+    const baseUnitDemo = stockIssued ? demoStock.isBaseUnit(productBefore) : true;
+    const totalBefore = stockIssued ? await demoStock.allocatedTotal(conn, demo.id) : 0;
+    if (stockIssued && b.product !== undefined && b.product) {
+      if (Number(b.product.stock_item_id) !== Number(productBefore.stock_item_id)) {
+        throw new HttpError(400, 'Stock was already issued for this demo, so the product cannot be changed');
+      }
+      if (!baseUnitDemo) {
+        throw new HttpError(400, `This demo's quantity was entered in ${productBefore.unit || 'another unit'}. Use "Adjust issued stock" to change the quantity issued in ${productBefore.base_unit || 'the base unit'}.`);
+      }
+    }
+
     // ---- product ----
     let productQty = await m.getSingleItemQty(demo.id);
     if (b.product !== undefined) {
@@ -344,6 +371,22 @@ exports.updateDemo = async (req, res) => {
       allocation = m.validateAllocationTotal(activeRows, productQty);
     }
 
+    // NEW (stock-ledger): allocated total changed after stock issue -> post the difference
+    let stockAdjustment = null;
+    if (stockIssued) {
+      const totalAfter = await demoStock.allocatedTotal(conn, demo.id);
+      if (baseUnitDemo) {
+        stockAdjustment = await demoStock.adjustIssued(conn, demo, totalAfter, {
+          reason: (b.edit_remarks && String(b.edit_remarks).trim()) || `Allocation changed from ${totalBefore} to ${totalAfter}`,
+          userId: req.user.id,
+          confirmNegative: stockQuery.isConfirmed(req.body.confirm_negative_stock),
+        });
+        if (stockAdjustment) changes.push(`stock issued ${stockAdjustment.before} -> ${stockAdjustment.after} ${stockAdjustment.unit || ''}`.trim());
+      } else if (totalAfter !== totalBefore) {
+        throw new HttpError(400, `This demo's quantity was entered in ${productBefore.unit || 'another unit'}. Change the allocation together with "Adjust issued stock" (quantity in ${productBefore.base_unit || 'the base unit'}).`);
+      }
+    }
+
     // ---- ordinary fields ----
     await m.updateFields(conn, demo.id, b);
 
@@ -366,7 +409,7 @@ exports.updateDemo = async (req, res) => {
       }).catch((e) => console.error('[demo notify]', e));
     }
 
-    res.json({ success: true, message: 'Demo request updated', allocation });
+    res.json({ success: true, message: 'Demo request updated', allocation, stock_adjustment: stockAdjustment });
   });
 };
 
@@ -384,7 +427,10 @@ async function decide(req, res, action) {
     if (!(await m.canApproveDemo(conn, req.user, demo))) throw new HttpError(403, 'You do not have approval access');
     if (demo.status !== 'PENDING_APPROVAL') throw new HttpError(400, `Demo is already ${demo.status}`);
 
+    let stockIssue = null;
     if (action === 'APPROVED') {
+      // NEW (stock-ledger): stock goes out only now, from the godown / batch the approver chose
+      stockIssue = await demoStock.issueOnApproval(conn, demo, req.body || {}, req.user.id);
       await conn.query(
         "UPDATE demo_requests SET status = 'APPROVED', approved_by = ?, approved_at = NOW(), rejection_reason = NULL WHERE id = ?",
         [req.user.id, demo.id]
@@ -395,7 +441,10 @@ async function decide(req, res, action) {
         [req.user.id, remarks, demo.id]
       );
     }
-    await m.log(conn, demo.id, req.user.id, action, remarks || null);
+    const stockNote = stockIssue
+      ? `Stock issued: ${stockIssue.issued_qty} ${stockIssue.unit || ''} from ${stockIssue.godown_name}${stockIssue.batch_no ? `, batch ${stockIssue.batch_no}` : ''}`
+      : null;
+    await m.log(conn, demo.id, req.user.id, action, [remarks, stockNote].filter(Boolean).join(' | ') || null);
     await conn.commit();
     m.clearSubmittedNotifications(demo.id).catch((e) => console.error('[demo notify clear]', e));
 
@@ -408,11 +457,48 @@ async function decide(req, res, action) {
         : `${demo.demo_no} was rejected: ${remarks}`,
     }).catch((e) => console.error('[demo notify]', e));
 
-    res.json({ success: true, message: `Demo ${action.toLowerCase()}` });
+    res.json({ success: true, message: `Demo ${action.toLowerCase()}`, ...(stockIssue ? { stock_issue: stockIssue } : {}) });
   });
 }
 exports.approveDemo = (req, res) => decide(req, res, 'APPROVED');
 exports.rejectDemo = (req, res) => decide(req, res, 'REJECTED');
+
+// NEW (stock-ledger) — controlled correction of the quantity issued for an OLDER demo whose
+// quantity was entered in a unit other than the base unit. Body:
+//   { issued_qty (base unit), reason, confirm_negative_stock }
+// Only the difference is posted; previous / revised quantity, user and date are recorded.
+exports.adjustDemoStock = async (req, res) => {
+  const conn = await db.getConnection();
+  await run(res, conn, async () => {
+    const reason = String((req.body && req.body.reason) || '').trim();
+    if (reason.length < 3) throw new HttpError(400, 'Please enter the reason for the adjustment');
+    const raw = req.body ? req.body.issued_qty : undefined;
+    const qty = Number(raw);
+    if (raw === undefined || raw === null || raw === '' || !Number.isFinite(qty) || qty < 0) {
+      throw new HttpError(400, 'Enter the corrected issued quantity (0 or more)');
+    }
+
+    await conn.beginTransaction();
+    const [[demo]] = await conn.query('SELECT * FROM demo_requests WHERE id = ? FOR UPDATE', [req.params.id]);
+    if (!demo) throw new HttpError(404, 'Demo request not found');
+    if (!(await m.canApproveDemo(conn, req.user, demo))) throw new HttpError(403, 'You do not have approval access');
+    if (!demo.stock_issued_at) throw new HttpError(400, 'No stock has been issued for this demo');
+    if (['REJECTED', 'COMPLETED'].includes(demo.status)) throw new HttpError(400, `Demo is ${demo.status}`);
+    const product = await demoStock.productOf(conn, demo.id);
+    if (demoStock.isBaseUnit(product)) {
+      throw new HttpError(400, 'This demo is in the base unit: change the customer allocations and the stock follows automatically');
+    }
+
+    const result = await demoStock.adjustIssued(conn, demo, qty, {
+      reason, userId: req.user.id, confirmNegative: stockQuery.isConfirmed(req.body.confirm_negative_stock),
+    });
+    if (!result) throw new HttpError(400, `The issued quantity is already ${Number(demo.stock_issued_qty)}`);
+    // logged as an approver edit (existing action value) with the details in the remarks
+    await m.log(conn, demo.id, req.user.id, 'EDITED_BY_ADMIN', `Stock adjusted: issued ${result.before} -> ${result.after} ${result.unit || ''}. ${reason}`);
+    await conn.commit();
+    res.json({ success: true, message: 'Issued stock adjusted', stock_adjustment: result });
+  });
+};
 
 // -------------------------------------------------------------- ADD RESULT
 // NOTE: this legacy demo-level result endpoint is superseded by the

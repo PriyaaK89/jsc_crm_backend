@@ -22,6 +22,7 @@ const R = require("../../services/careers/careerRules");
 const F = require("../../services/careers/careerFormFields");
 const storage = require("../../services/careers/resumeStorage");
 const { notifyNewApplication } = require("../../services/careers/careerNotify");
+const { sendApplicationStatusMail } = require("../../utils/mail.util");
 
 const { CareerError, APP_STATUS, APP_STATUS_LABEL, GENERAL_LABEL, DUPLICATE_DAYS, ok, wrap, fieldErrors } = R;
 
@@ -350,6 +351,76 @@ exports.resume = wrap(async (req, res) => {
     else res.destroy(e);
   });
   stream.pipe(res);
+});
+
+const MAIL_TIMEOUT_MS = 15000;
+
+const mailFailureText = (e) => {
+  const code = e && e.code;
+  if (code === "EAUTH") return "mail server login failed (check SMTP settings)";
+  if (code === "ETIMEDOUT" || code === "ESOCKET" || code === "ECONNECTION" || code === "ECONNREFUSED" || (e && e.message === "MAIL_TIMEOUT"))
+    return "could not connect to the mail server";
+  if (code === "EENVELOPE") return "the candidate's email address is not valid";
+  return (e && e.message) || "unknown error";
+};
+
+// Never throws. Returns { sent, skipped, error }
+const mailCandidate = async (payload) => {
+  try {
+    const r = await Promise.race([
+      sendApplicationStatusMail(payload),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("MAIL_TIMEOUT")), MAIL_TIMEOUT_MS)),
+    ]);
+    return { sent: !!r.sent, skipped: !!r.skipped, error: null };
+  } catch (e) {
+    console.error("[careers] status mail failed:", e && (e.code || e.message), e && e.message);
+    return { sent: false, skipped: false, error: mailFailureText(e) };
+  }
+};
+
+exports.setStatus = wrap(async (req, res) => {
+  const id = R.idOf(req.params.id, "application");
+  const body = req.body || {};
+  const status = R.clean(body.status).toUpperCase();
+  const remarks = R.cleanOrNull(body.remarks);
+  if (!APP_STATUS[status]) fieldErrors({ status: "Select a valid status" });
+  if (remarks && remarks.length > 1000) fieldErrors({ remarks: "Remarks can be at most 1000 characters" });
+  if (status === APP_STATUS.REJECTED && !remarks) fieldErrors({ remarks: "Please enter a reason for rejecting" });
+
+  const conn = await db.getConnection();
+  let previousStatus = null;            // NEW
+  try {
+    await conn.beginTransaction();
+    const cur = await A.getForUpdate(conn, id);
+    if (!cur) throw new CareerError(404, "Application not found");
+    if (cur.status === status && !remarks) throw new CareerError(400, `The application is already ${APP_STATUS_LABEL[status]}`);
+    previousStatus = cur.status;        // NEW
+    await A.updateStatus(conn, id, { status, remarks, userId: req.user.id });
+    await A.addHistory(conn, { applicationId: id, fromStatus: cur.status, toStatus: status, remarks, changedBy: req.user.id });
+    await conn.commit();
+  } catch (e) {
+    try { await conn.rollback(); } catch (_) { /* ignore */ }
+    throw e;
+  } finally {
+    conn.release();
+  }
+
+   const row = await A.get(id);
+
+  // mail the candidate only when the status really changed
+  let mail = { sent: false, skipped: true, error: null };
+  if (previousStatus !== status) {
+    mail = await mailCandidate({
+      email: row.email,
+      name: row.full_name,
+      status,
+      jobTitle: row.job_opening_id ? row.job_title || "the position" : GENERAL_LABEL,
+      reference: referenceOf(row.id),
+      remarks,
+    });
+  }
+
+  return ok(res, { ...toRow(row), mail }, `Status changed to ${APP_STATUS_LABEL[status]}`);
 });
 
 exports._test = { referenceOf, toRow, lockName };

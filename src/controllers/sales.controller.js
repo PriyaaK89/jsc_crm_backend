@@ -7,7 +7,11 @@ const validateVoucherDate = require("../utils/validateVoucherDate");
 const adrSales = require("../services/additional-discount/adrSalesIntegration");
 const { parseDateRange, DateRangeError } = require("../utils/dateRange"); // NEW
 
-const ALLOW_NEGATIVE_STOCK = process.env.ALLOW_NEGATIVE_STOCK === "true";
+// CHANGED (stock-ledger): negative stock is always allowed after the user confirms the
+// warning; the ALLOW_NEGATIVE_STOCK setting is no longer needed (kept readable for logs).
+const ALLOW_NEGATIVE_STOCK = true; // eslint-disable-line no-unused-vars
+const ledgerStatus = require("../services/ledger/ledgerStatus"); // NEW (stock-ledger)
+const idempotency = require("../utils/idempotency"); // NEW (stock-ledger)
 
 exports.createSales = async (req, res) => {
   const connection = await db.getConnection();
@@ -15,7 +19,21 @@ exports.createSales = async (req, res) => {
     await connection.beginTransaction();
     const data = req.body;
 
-    data.items = JSON.parse(data.items || "[]");
+    // NEW (stock-ledger): the same form saved twice (double click / retry) -> first result
+    const idem = await idempotency.claim(connection, "SALES", data.request_key, req.user.id);
+    if (idem.replay) {
+      await connection.commit();
+      const first = idem.replay.response_json || {};
+      return res.status(200).json({
+        success: true,
+        message: "This sale was already saved",
+        sales_id: first.sales_id || idem.replay.reference_id,
+        voucher_no: first.voucher_no || null,
+        duplicate_submit: true,
+      });
+    }
+
+    data.items = typeof data.items === "string" ? JSON.parse(data.items || "[]") : data.items || [];
 
     if (!data.sales_ledger_id) {
       throw new Error("Sales ledger is required");
@@ -72,12 +90,7 @@ exports.createSales = async (req, res) => {
 
       if (available >= required) continue;
 
-      if (!ALLOW_NEGATIVE_STOCK) {
-        throw new Error(
-          `Insufficient stock for Item ID ${stock_item_id}. Available: ${available}, Required: ${required}`,
-        );
-      }
-
+      // CHANGED (stock-ledger): never refused for short stock; the user confirms instead
       stockWarnings.push({
         stock_item_id,
         godown_id,
@@ -309,6 +322,10 @@ exports.createSales = async (req, res) => {
       [nextSequence, voucher_type_id],
     );
 
+    // NEW (stock-ledger): a non-Active ledger is allowed here, with a warning in the response
+    const ledgerWarning = await ledgerStatus.warningFor(connection, data.customer_ledger_id);
+    await idempotency.complete(connection, "SALES", idem.key, saleId, { sales_id: saleId, voucher_no });
+
     await connection.commit();
 
     return res.status(201).json({
@@ -316,6 +333,8 @@ exports.createSales = async (req, res) => {
       message: "Sales created successfully",
       sales_id: saleId,
       voucher_no,
+      ...(ledgerWarning ? { ledger_status_warning: ledgerWarning } : {}),
+      ...(stockWarnings.length ? { stock_warnings: stockWarnings } : {}),
     });
   } catch (error) {
     await connection.rollback();

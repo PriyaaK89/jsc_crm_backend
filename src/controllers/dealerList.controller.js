@@ -18,6 +18,8 @@ const db = require("../config/db"); // NEW — Party Details
 const ledgerModel = require("../models/ledger.model"); // NEW
 const ledgerSummary = require("../models/ledger-report/partyLedgerReportSummary"); // NEW
 const { isLedgerAssignedTo } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
+const ledgerStatus = require("../services/ledger/ledgerStatus"); // NEW (stock-ledger)
+const ledgerProfile = require("../services/ledger/ledgerProfile"); // NEW (stock-ledger)
 
 // { access, seesAll, userIds } for the logged-in user; null when the account is inactive
 const resolveScope = async (req) => {
@@ -133,6 +135,13 @@ exports.getPartyDetails = async (req, res) => {
     const figures = await ledgerSummary.getPartyBalanceFigures(ledgerId);
     const isMine = await isLedgerAssignedTo(db, ledgerId, req.user.id); // primary or additional
 
+    // NEW (stock-ledger): status, profile completion (same calculation as the CRM) and
+    // whether this user may change the status from the APK
+    const access = req.access || (await Permission.getUserAccess(req.user.id));
+    const canChangeStatus = !!access && (access.isAdmin || access.codes.has("MANAGE_LEDGER_STATUS"));
+    const status = l.ledger_status || "ACTIVE";
+    const profile = await ledgerProfile.getProfile(db, ledgerId);
+
     const phones = [];
     for (const v of [l.contact, l.responsible_person_contact]) {
       for (const part of clean(v).split(/[\/,;|]+/)) {
@@ -177,6 +186,16 @@ exports.getPartyDetails = async (req, res) => {
         seed_licence_no: clean(l.seed_licence_no),
         fertilizer_licence_no: clean(l.fert_licence_no),
         pesticide_licence_no: clean(l.pest_licence_no),
+        // NEW (stock-ledger)
+        transport_name: clean(l.transport_name),
+        transport_name_1: clean(l.transport_name),
+        transport_name_2: clean(l.transport_name_2),
+        ledger_status: status,
+        ledger_status_label: ledgerStatus.labelOf(status),
+        ledger_status_remarks: clean(l.ledger_status_remarks),
+        can_order: status === "ACTIVE",
+        can_change_status: canChangeStatus,
+        profile,
         // existing accounting figures (see getPartyBalanceFigures)
         ledger_balance: figures.ledger_balance,
         balance_type: figures.balance_type,

@@ -8,6 +8,8 @@ const salesOrderNotifications = require("../../services/sales/salesOrderNotifica
 const { applySalesPerformer } = require("../../utils/activityOwner"); // NEW — activity owner
 const ledgerModel = require("../../models/ledger.model");
 const {formatMobileForWhatsapp, formatOrderNoForWhatsapp} = require("../../utils/helper");
+const stockQuery = require("../../services/stock/stockQuery"); // NEW (stock-ledger)
+const ledgerStatus = require("../../services/ledger/ledgerStatus"); // NEW (stock-ledger)
 
 exports.approveSalesOrder = async (req, res) => {
   const connection = await db.getConnection();
@@ -19,6 +21,19 @@ exports.approveSalesOrder = async (req, res) => {
     const approvalId = req.params.approvalId;
     const remarks = req.body.remarks || "";
     const userId = req.user.id;
+
+    // NEW (stock-ledger): lock first, then re-read; a second request for the same approval
+    // waits here and then finds it no longer pending, so stock is posted only once
+    const locked = await transactionApprovalModel.lockApprovalForUpdate(connection, approvalId);
+    if (!locked) {
+      throw new Error("Approval request not found");
+    }
+    if (locked.status !== "PENDING") {
+      const err = new Error(`This order is already ${String(locked.status).toLowerCase()}`);
+      err.httpStatus = 409;
+      err.code = "APPROVAL_NOT_PENDING";
+      throw err;
+    }
 
     const approval = await transactionApprovalModel.getApprovalById(approvalId);
 
@@ -169,10 +184,13 @@ exports.approveSalesOrder = async (req, res) => {
       // NEW: the sale is recorded under the employee who raised the order (also fixes requests
       // that were raised before this update and are still pending)
       await applySalesPerformer(connection, newPayload, approval.created_by);
+      // CHANGED (stock-ledger): short stock no longer refuses the approval; the Senior
+      // Accountant confirms the negative-stock warning (confirm_negative_stock = 1)
       const result = await salesApprovalService.executeApprovedSales(
         connection,
         newPayload,
         approval.created_by,
+        { allowNegative: true, confirmNegative: stockQuery.isConfirmed(req.body.confirm_negative_stock) },
       );
 
       // Additional discount: reserved quantity -> used, linked to the posted sales lines
@@ -221,16 +239,39 @@ exports.approveSalesOrder = async (req, res) => {
       generated_by_name:     employeeName,
     });
 
+    // NEW (stock-ledger): orders already in the approval flow continue for a deactivated
+    // ledger, with a warning to the approver
+    const ledgerWarning = await ledgerStatus.warningFor(
+      connection,
+      newPayload.customer_ledger_id || oldPayload.customer_ledger_id,
+    );
+
     // ── Commit DB first, then fire WhatsApp ──────────────────────────────
     // WhatsApp is fire-and-forget: its failure must never roll back the DB
     await connection.commit();
 
     // if (whatsappTask) whatsappTask();
 
-    return res.status(200).json({ success: true, message: "Approved successfully" });
+    return res.status(200).json({
+      success: true,
+      message: "Approved successfully",
+      ...(ledgerWarning ? { ledger_status_warning: ledgerWarning } : {}),
+    });
 
   } catch (error) {
     await connection.rollback();
+    // NEW (stock-ledger): negative stock needs the approver's confirmation (nothing was saved)
+    if (error.code === "NEGATIVE_STOCK_CONFIRM") {
+      return res.status(409).json({
+        success: false,
+        message: error.message,
+        error_type: "NEGATIVE_STOCK_CONFIRM",
+        stock_warnings: error.stockWarnings || [],
+      });
+    }
+    if (error.code === "APPROVAL_NOT_PENDING") {
+      return res.status(409).json({ success: false, message: error.message, error_type: error.code });
+    }
     return res.status(500).json({ success: false, message: error.message });
   } finally {
     connection.release();

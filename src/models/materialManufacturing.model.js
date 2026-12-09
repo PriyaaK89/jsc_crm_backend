@@ -1,4 +1,16 @@
 const db = require("../config/db");
+// NEW (stock-ledger)
+const stockQuery = require("../services/stock/stockQuery");
+const idempotency = require("../utils/idempotency");
+
+// thrown for a request the user can correct (400), e.g. a missing co-product batch
+class ManufacturingInputError extends Error {
+  constructor(message, field) {
+    super(message);
+    this.status = 400;
+    this.field = field;
+  }
+}
 
 // const getStockItemsDropdown = async () => {
 //   const [rows] = await db.query(
@@ -92,39 +104,25 @@ const getStockItemsDropdown = async (hiddenGroupIds = []) => {
 //   return rows;
 // };
 
-const getStockItemBatches = async (itemId, godownId) => {
-  const [rows] = await db.query(
-    `
+// CHANGED (stock-ledger): same query, now in services/stock/stockQuery.js.
+// includeNegative = false (default) keeps today's result (batches above zero) for transfer,
+// manufacturing, purchase and debit note screens; the sale forms ask for negatives too.
+const getStockItemBatches = async (itemId, godownId, { includeNegative = false } = {}) =>
+  stockQuery.batchBalances(db, itemId, godownId, { includeNegative });
 
-        SELECT
-            batch_no,
-            MIN(transaction_date) AS mfg_date,
-            NULL AS expiry_date,
-
-            SUM(qty_in - qty_out) AS qty,
-
-            AVG(rate) AS rate
-
-        FROM stock_transactions
-
-        WHERE stock_item_id = ?
-        AND godown_id = ?
-        AND batch_no IS NOT NULL
-        GROUP BY batch_no
-        HAVING qty > 0
-        ORDER BY batch_no ASC
-    `,
-    [itemId, godownId],
-  );
-
-  return rows;
-};
-
-const createManufacturing = async (data) => {
+// opts: { userId, requestKey } — requestKey stops a repeated request from posting twice
+const createManufacturing = async (data, opts = {}) => {
   const connection = await db.getConnection();
 
   try {
     await connection.beginTransaction();
+
+    // NEW (stock-ledger): same request again -> first result, nothing posted again
+    const idem = await idempotency.claim(connection, "MANUFACTURING", opts.requestKey, opts.userId);
+    if (idem.replay) {
+      await connection.commit();
+      return { success: true, manufacturingId: idem.replay.reference_id, duplicate_submit: true };
+    }
 
     const [result] = await connection.query(
       `
@@ -158,7 +156,7 @@ const createManufacturing = async (data) => {
         data.total_cost,
         data.effective_rate,
         data.narration || null,
-        data.created_by || null,
+        data.created_by || opts.userId || null,
       ],
     );
 
@@ -230,9 +228,31 @@ const createManufacturing = async (data) => {
     // CO PRODUCTS
     // =========================
 
+    // CHANGED (stock-ledger): co-products are now added to stock in their own godown, with
+    // their own batch (never the finished product's). Batch is required only when the
+    // co-product item maintains batches.
     if (data.coproducts?.length) {
-      for (const item of data.coproducts) {
-        await connection.query(
+      for (const [index, item] of data.coproducts.entries()) {
+        const [[cpItem]] = await connection.query(
+          `SELECT id, item_name, maintain_in_batches, track_mfg_date, use_expiry_dates
+           FROM stock_items WHERE id = ?`,
+          [item.item_id],
+        );
+        if (!cpItem) {
+          throw new ManufacturingInputError(`Co-product item ${item.item_id} not found`, `coproducts.${index}.item_id`);
+        }
+        const keepsBatches = Number(cpItem.maintain_in_batches) === 1;
+        const cpBatch = keepsBatches && item.batch_no ? String(item.batch_no).trim() : null;
+        if (keepsBatches && !cpBatch) {
+          throw new ManufacturingInputError(
+            `Batch number is required for co-product "${cpItem.item_name}" because it maintains batches`,
+            `coproducts.${index}.batch_no`,
+          );
+        }
+        const cpMfg = keepsBatches && Number(cpItem.track_mfg_date) === 1 ? item.mfg_date || null : null;
+        const cpExpiry = keepsBatches && Number(cpItem.use_expiry_dates) === 1 ? item.expiry_date || null : null;
+
+        const [cpResult] = await connection.query(
           `
                     INSERT INTO manufacturing_coproducts (
                         manufacturing_id,
@@ -242,9 +262,13 @@ const createManufacturing = async (data) => {
                         cost_allocation_percent,
                         unit_id,
                         rate,
-                        amount
+                        amount,
+                        batch_no,
+                        mfg_date,
+                        expiry_date,
+                        stock_posted
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 `,
           [
             manufacturingId,
@@ -255,8 +279,48 @@ const createManufacturing = async (data) => {
             item.unit_id,
             item.rate,
             item.amount,
+            cpBatch,
+            cpMfg,
+            cpExpiry,
           ],
         );
+
+        // STOCK IN — one row per co-product line, referenced by the line id
+        if (Number(item.qty) > 0) {
+          await connection.query(
+            `
+    INSERT INTO stock_transactions (
+        transaction_type, reference_type, reference_id, transaction_date,
+        stock_item_id, godown_id, batch_no, unit_id, qty_in, rate, amount, remarks, created_by
+    )
+    VALUES ('MANUFACTURING_PRODUCTION', 'MANUFACTURING_COPRODUCT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`,
+            [
+              cpResult.insertId,
+              data.entry_date,
+              item.item_id,
+              item.godown_id,
+              cpBatch,
+              item.unit_id,
+              item.qty,
+              item.rate,
+              item.amount,
+              `Co-product of manufacturing entry ${manufacturingId}`,
+              opts.userId || null,
+            ],
+          );
+        }
+
+        if (cpBatch) {
+          await connection.query(
+            `INSERT INTO stock_batches (stock_item_id, godown_id, batch_no, mfg_date, expiry_date, qty, rate, manufacturing_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               mfg_date = COALESCE(VALUES(mfg_date), stock_batches.mfg_date),
+               expiry_date = COALESCE(VALUES(expiry_date), stock_batches.expiry_date)`,
+            [item.item_id, item.godown_id, cpBatch, cpMfg, cpExpiry, item.qty, item.rate, manufacturingId],
+          );
+        }
       }
     }
 
@@ -348,6 +412,7 @@ const createManufacturing = async (data) => {
       ],
     );
 
+    await idempotency.complete(connection, "MANUFACTURING", idem.key, manufacturingId, { manufacturingId });
     await connection.commit();
 
     return {
@@ -526,5 +591,6 @@ module.exports = {
   getStockItemsDropdown,
   getStockItemBatches,
   createManufacturing,
-  getAvailableStock, getManufacturingReport
+  getAvailableStock, getManufacturingReport,
+  ManufacturingInputError, // NEW (stock-ledger)
 };

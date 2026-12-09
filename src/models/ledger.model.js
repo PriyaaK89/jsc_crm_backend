@@ -292,7 +292,7 @@ const findLedgerByName = async (ledger_name) => {
 };
 
 const getLedgersModel = async (filters, limit, offset) => {
-  const { search, group_id, sub_group_id, state, activate_interest_calculation, } = filters;
+  const { search, group_id, sub_group_id, state, activate_interest_calculation, ledger_status } = filters; // CHANGED (stock-ledger): + ledger_status
 
   let whereConditions = [];
   let queryParams = [];
@@ -341,6 +341,14 @@ const getLedgersModel = async (filters, limit, offset) => {
     queryParams.push(state);
   }
 
+  // NEW (stock-ledger): ACTIVE | DEACTIVATED | DEFAULTER | INACTIVE (= not active)
+  if (ledger_status === "INACTIVE") {
+    whereConditions.push(`l.ledger_status <> 'ACTIVE'`);
+  } else if (["ACTIVE", "DEACTIVATED", "DEFAULTER"].includes(ledger_status)) {
+    whereConditions.push(`l.ledger_status = ?`);
+    queryParams.push(ledger_status);
+  }
+
   if (
     activate_interest_calculation !== undefined &&
     activate_interest_calculation !== ""
@@ -360,6 +368,9 @@ const getLedgersModel = async (filters, limit, offset) => {
 
       l.id,
       l.ledger_name,
+      l.ledger_status, -- NEW (stock-ledger)
+      l.ledger_status_remarks, -- NEW (stock-ledger)
+      l.distributor_id, -- NEW (stock-ledger)
       l.group_id,
       ag.group_name,
       l.sub_group_id,
@@ -504,7 +515,7 @@ const getLedgersModel = async (filters, limit, offset) => {
 };
 const getLedgerCountModel = async (filters) => {
 
-  const { search, group_id, sub_group_id, state, activate_interest_calculation, } = filters;
+  const { search, group_id, sub_group_id, state, activate_interest_calculation, ledger_status } = filters; // CHANGED (stock-ledger): + ledger_status
 
   let whereConditions = [];
   let queryParams = [];
@@ -531,6 +542,14 @@ const getLedgerCountModel = async (filters) => {
   if (state) {
     whereConditions.push(`l.state = ?`);
     queryParams.push(state);
+  }
+
+  // NEW (stock-ledger): ACTIVE | DEACTIVATED | DEFAULTER | INACTIVE (= not active)
+  if (ledger_status === "INACTIVE") {
+    whereConditions.push(`l.ledger_status <> 'ACTIVE'`);
+  } else if (["ACTIVE", "DEACTIVATED", "DEFAULTER"].includes(ledger_status)) {
+    whereConditions.push(`l.ledger_status = ?`);
+    queryParams.push(ledger_status);
   }
 
   if (
@@ -602,6 +621,13 @@ const getLedgerByIdModel = async (connection,id) => {
       l.created_at,
       l.updated_at,
 
+      -- NEW (stock-ledger): status and onboarding link
+      l.ledger_status,
+      l.ledger_status_remarks,
+      l.ledger_status_changed_at,
+      l.distributor_id,
+      l.distributor_linked_at,
+
       -- BANK DETAILS
       lbd.id AS bank_detail_id,
       lbd.account_holder_name,
@@ -641,12 +667,20 @@ const getLedgerByIdModel = async (connection,id) => {
       lod.fert_licence_no,
       lod.pest_licence_no,
       lod.transport_name,
+      lod.transport_name_2, -- NEW (stock-ledger)
       lod.bank_name AS crm_bank_name,
       lod.bank_acc_number,
       lod.bank_ifsc,
       lod.bank_branch,
       lod.security_cheque_no1,
-      lod.security_cheque_no2
+      lod.security_cheque_no2,
+
+      -- NEW (stock-ledger): Transport Name 1 = transport_name (unchanged), Transport Name 2
+      lod.transport_name AS transport_name_1,
+      lod.transport_name_2,
+      lod.cheque_details_changed,
+      lod.cheque_details_changed_at,
+      lod.cheque_details_changed_remarks
 
     FROM ledgers l
 
@@ -975,6 +1009,11 @@ const updateLedgerOtherDetailsModel = async (connection, ledger_id, crmData) => 
     security_cheque_no2 || null,
   ];
 
+  // NEW (stock-ledger): "transport_name_1" is accepted as another name for transport_name
+  if (crmData.transport_name === undefined && crmData.transport_name_1 !== undefined) {
+    values[26] = crmData.transport_name_1 || null;
+  }
+
   // Does a row already exist for this ledger?
   const [existing] = await connection.query(
     `SELECT id FROM ledger_other_details WHERE ledger_id = ? LIMIT 1`,
@@ -1019,6 +1058,15 @@ const updateLedgerOtherDetailsModel = async (connection, ledger_id, crmData) => 
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )`,
       [...values, ledger_id]
+    );
+  }
+
+  // NEW (stock-ledger): Transport Name 2 — only written when sent, so older clients that do
+  // not know the field never clear it
+  if (crmData.transport_name_2 !== undefined) {
+    await connection.query(
+      `UPDATE ledger_other_details SET transport_name_2 = ? WHERE ledger_id = ?`,
+      [crmData.transport_name_2 ? String(crmData.transport_name_2).trim() || null : null, ledger_id]
     );
   }
 };
@@ -1070,6 +1118,7 @@ const getLedgerDropdownModel = async (search = "") => {
     SELECT
       l.id,
       l.ledger_name,
+      l.ledger_status, -- NEW (stock-ledger)
       l.employee_under,
 
       COALESCE(u.name, '') AS employee_name,
@@ -1221,6 +1270,7 @@ const getMyAssignedLedgersModel = async (employeeId) => {
     ` SELECT
       l.id,
       l.ledger_name,
+      l.ledger_status, -- NEW (stock-ledger)
       l.group_id,
       l.employee_under,
       l.opening_balance,

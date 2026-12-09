@@ -10,8 +10,7 @@ const likeOf = (s) => `%${String(s).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 // ------------------------------------------------------------------ apply (on the transaction connection)
 const findByKey = async (conn, key) => {
   const [rows] = await conn.query(
-    `SELECT id, job_opening_id, email, created_at FROM job_applications WHERE submission_key = ?`,
-    [key],
+    `SELECT id, job_opening_id, email, created_at FROM job_applications WHERE submission_key = ?`, [key],
   );
   return rows[0] || null;
 };

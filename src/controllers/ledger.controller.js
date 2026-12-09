@@ -11,6 +11,72 @@ const whatsappService = require("../services/whatsapp.service");
 const companyConfig = require("../config/company");
 const { formatMobileForWhatsapp } = require("../utils/helper"); 
 const axios = require("axios");
+// NEW (stock-ledger): ledger status, document checklist / profile completion, onboarding link
+const ledgerStatus = require("../services/ledger/ledgerStatus");
+const ledgerProfile = require("../services/ledger/ledgerProfile");
+const Permission = require("../models/permission.model");
+
+// Admin / Super Admin or one of the codes (same rule as the permission middleware)
+const userCan = async (req, codes) => {
+  const access = req.access || (await Permission.getUserAccess(req.user.id));
+  return !!access && (access.isAdmin || codes.some((c) => access.codes.has(c)));
+};
+
+const sendKnownError = (res, error) => {
+  if (error instanceof ledgerStatus.LedgerStatusError || error instanceof ledgerProfile.ProfileError) {
+    res.status(error.status).json({ success: false, message: error.message, code: error.code });
+    return true;
+  }
+  return false;
+};
+
+const withStatusLabel = (row) => ({
+  ...row,
+  ledger_status: row.ledger_status || "ACTIVE",
+  ledger_status_label: ledgerStatus.labelOf(row.ledger_status || "ACTIVE"),
+});
+
+// checklist / cheque flag / onboarding link sent with create or update (optional)
+const saveProfileExtras = async (conn, req, ledgerId, body) => {
+  const out = { saved: [], skipped: [] };
+  const wantsDocs = body.document_checklist !== undefined || body.cheque_classification !== undefined
+    || body.distributor_id !== undefined;
+  const canDocs = wantsDocs ? await userCan(req, ["MANAGE_LEDGER_DOCUMENTS"]) : false;
+
+  if (body.cheque_details_changed !== undefined) {
+    await ledgerProfile.setChequeDetailsChanged(conn, ledgerId, {
+      changed: body.cheque_details_changed,
+      remarks: body.cheque_details_changed_remarks,
+    });
+    out.saved.push("cheque_details_changed");
+  }
+  if (body.distributor_id !== undefined) {
+    if (canDocs) {
+      await ledgerProfile.setLink(conn, {
+        ledgerId, distributorId: body.distributor_id, userId: req.user.id, remarks: body.distributor_link_remarks,
+      });
+      out.saved.push("distributor_id");
+    } else out.skipped.push("distributor_id");
+  }
+  if (body.document_checklist !== undefined) {
+    if (canDocs) {
+      await ledgerProfile.saveChecklist(conn, ledgerId, body.document_checklist, req.user.id);
+      out.saved.push("document_checklist");
+    } else out.skipped.push("document_checklist");
+  }
+  if (Array.isArray(body.cheque_classification)) {
+    const [[l]] = await conn.query(`SELECT distributor_id FROM ledgers WHERE id = ?`, [ledgerId]);
+    if (canDocs && l && l.distributor_id) {
+      for (const c of body.cheque_classification) {
+        await ledgerProfile.classifyCheque(conn, {
+          distributorId: l.distributor_id, slot: c.slot, chequeType: c.cheque_type, userId: req.user.id,
+        });
+      }
+      out.saved.push("cheque_classification");
+    } else out.skipped.push("cheque_classification");
+  }
+  return out;
+};
 
 // console.log(companyConfig, "company bank details")
 
@@ -310,12 +376,36 @@ const createLedgerController = async (req, res) => {
         security_cheque_no1: crm_details.security_cheque_no1 || null,
         security_cheque_no2: crm_details.security_cheque_no2 || null,
       });
+
+      // NEW (stock-ledger): Transport Name 2 (Transport Name 1 is transport_name)
+      if (crm_details.transport_name_2 !== undefined) {
+        await db.query(
+          `UPDATE ledger_other_details SET transport_name_2 = ? WHERE ledger_id = ?`,
+          [crm_details.transport_name_2 ? String(crm_details.transport_name_2).trim() || null : null, ledgerId]
+        );
+      }
+    }
+
+    // NEW (stock-ledger): every new ledger is Active (column default); optional checklist,
+    // cheque flag and onboarding link
+    let profileExtras = null;
+    try {
+      profileExtras = await saveProfileExtras(db, req, ledgerId, req.body);
+    } catch (extraError) {
+      if (extraError instanceof ledgerProfile.ProfileError) {
+        // the ledger itself is saved; report what could not be saved
+        profileExtras = { error: extraError.message };
+      } else {
+        throw extraError;
+      }
     }
 
     return res.status(201).json({
       success: true,
       message: "Ledger created successfully",
       ledger_id: ledgerId,
+      ledger_status: "ACTIVE",
+      ...(profileExtras ? { profile_extras: profileExtras } : {}),
     });
 
   } catch (error) {
@@ -343,7 +433,7 @@ const createLedgerController = async (req, res) => {
 
 const getLedgers = async (req, res) => {
   try {
-    let { page = 1, limit = 10, search = "", group_id, sub_group_id, state, activate_interest_calculation } = req.query;
+    let { page = 1, limit = 10, search = "", group_id, sub_group_id, state, activate_interest_calculation, ledger_status } = req.query;
 
     page = parseInt(page);
     limit = parseInt(limit);
@@ -356,6 +446,7 @@ const getLedgers = async (req, res) => {
       sub_group_id,
       state,
       activate_interest_calculation,
+      ledger_status: ledger_status ? String(ledger_status).toUpperCase() : undefined, // NEW (stock-ledger)
     };
 
     const totalRecords = await getLedgerCountModel(filters);
@@ -364,6 +455,11 @@ const getLedgers = async (req, res) => {
     const formattedData = rows.map((row) => ({
       id: row.id,
       ledger_name: row.ledger_name,
+      // NEW (stock-ledger)
+      ledger_status: row.ledger_status || "ACTIVE",
+      ledger_status_label: ledgerStatus.labelOf(row.ledger_status || "ACTIVE"),
+      ledger_status_remarks: row.ledger_status_remarks || null,
+      distributor_id: row.distributor_id || null,
 
       group: {
         id: row.group_id,
@@ -477,6 +573,8 @@ const getLedgers = async (req, res) => {
           },
 
           transport_name: row.transport_name,
+          transport_name_1: row.transport_name, // NEW (stock-ledger)
+          transport_name_2: row.transport_name_2 || null, // NEW (stock-ledger)
 
           bank_details: {
             bank_name: row.crm_bank_name,
@@ -535,6 +633,13 @@ const getLedgerByIdController = async (req, res) => {
       await getCurrentLedgerBalance(connection, id);
     ledger.current_balance = Number(currentBalance.toFixed(2));
     // ledger.current_balance = currentBalance;
+
+    // NEW (stock-ledger): status label, document checklist / profile completion, permissions
+    ledger.ledger_status = ledger.ledger_status || "ACTIVE";
+    ledger.ledger_status_label = ledgerStatus.labelOf(ledger.ledger_status);
+    ledger.profile = await ledgerProfile.getProfile(connection, id);
+    ledger.can_change_status = await userCan(req, ["MANAGE_LEDGER_STATUS"]);
+    ledger.can_manage_documents = await userCan(req, ["MANAGE_LEDGER_DOCUMENTS"]);
 
 
     return res.status(200).json({
@@ -656,15 +761,37 @@ const updateLedgerController = async (req, res) => {
       await updateLedgerOtherDetailsModel(connection, id, other_details);
     }
 
+    // NEW (stock-ledger): checklist, cheque flag and onboarding link (optional, same transaction)
+    const profileExtras = await saveProfileExtras(connection, req, Number(id), req.body);
+
+    // NEW (stock-ledger): status change from Edit Ledger needs MANAGE_LEDGER_STATUS
+    let statusChange = null;
+    if (req.body.ledger_status !== undefined) {
+      const current = await ledgerStatus.getStatus(connection, id);
+      const wanted = ledgerStatus.normalize(req.body.ledger_status);
+      if (current && wanted && wanted !== current.ledger_status) {
+        if (!(await userCan(req, ["MANAGE_LEDGER_STATUS"]))) {
+          await connection.rollback();
+          return res.status(403).json({ success: false, message: "You do not have permission to change the ledger status" });
+        }
+        statusChange = await ledgerStatus.changeStatus(connection, {
+          ledgerId: Number(id), status: wanted, remarks: req.body.ledger_status_remarks, userId: req.user.id, source: "CRM",
+        });
+      }
+    }
+
     await connection.commit();
 
     return res.status(200).json({
       success: true,
       message: "Ledger updated successfully",
+      profile_extras: profileExtras,
+      ...(statusChange ? { status_change: statusChange } : {}),
     });
 
   } catch (error) {
     await connection.rollback();
+    if (sendKnownError(res, error)) return; // NEW (stock-ledger)
 
     // NEW: DB unique index hit (e.g. two requests at the same instant)
     if (error.code === "ER_DUP_ENTRY") {
@@ -742,6 +869,9 @@ const getLedgerDropdown = async (req, res) => {
     const formattedData = rows.map((row) => ({
       id: row.id,
       ledger_name: row.ledger_name,
+      // NEW (stock-ledger)
+      ledger_status: row.ledger_status || "ACTIVE",
+      ledger_status_label: ledgerStatus.labelOf(row.ledger_status || "ACTIVE"),
 
       group: {
         id: row.group_id,
@@ -836,7 +966,7 @@ const reassignLedgerEmployee = async (req, res) => {
 const getMyAssignedLedgers = async (req, res) => {
   try {
     const employeeId = req.user.id;
-    const ledgers = await getMyAssignedLedgersModel(employeeId);
+    const ledgers = (await getMyAssignedLedgersModel(employeeId)).map(withStatusLabel); // CHANGED (stock-ledger)
 
     return res.status(200).json({
       success: true,
@@ -941,8 +1071,161 @@ const lookupIfsc = async (req, res) => {
   }
 };
 
+// =====================================================================
+// NEW (stock-ledger) — ledger status, history, profile, checklist, onboarding link
+// =====================================================================
+
+// PATCH /ledgers/:id/status  { status, remarks, source? }   (MANAGE_LEDGER_STATUS / admin)
+const changeLedgerStatus = async (req, res) => {
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const source = String(req.body.source || req.headers["x-client"] || "").toUpperCase() === "APK" ? "APK" : "CRM";
+    const result = await ledgerStatus.changeStatus(connection, {
+      ledgerId: Number(req.params.id),
+      status: req.body.status ?? req.body.ledger_status,
+      remarks: req.body.remarks ?? req.body.ledger_status_remarks,
+      userId: req.user.id,
+      source,
+    });
+    await connection.commit();
+    return res.status(200).json({
+      success: true,
+      message: `Ledger status changed to ${result.ledger_status_label}`,
+      data: result,
+    });
+  } catch (error) {
+    await connection.rollback();
+    if (sendKnownError(res, error)) return undefined;
+    console.error("changeLedgerStatus Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to change ledger status", error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+// GET /ledgers/:id/status-history
+const getLedgerStatusHistory = async (req, res) => {
+  try {
+    const current = await ledgerStatus.getStatus(db, Number(req.params.id));
+    if (!current) return res.status(404).json({ success: false, message: "Ledger not found" });
+    const history = await ledgerStatus.history(db, Number(req.params.id));
+    return res.status(200).json({ success: true, data: { current, history } });
+  } catch (error) {
+    console.error("getLedgerStatusHistory Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch status history", error: error.message });
+  }
+};
+
+// GET /ledgers/:id/profile — checklist + completion (CRM); APK uses party-details
+const getLedgerProfile = async (req, res) => {
+  try {
+    const profile = await ledgerProfile.getProfile(db, Number(req.params.id));
+    if (!profile) return res.status(404).json({ success: false, message: "Ledger not found" });
+    profile.can_manage_documents = await userCan(req, ["MANAGE_LEDGER_DOCUMENTS"]);
+    return res.status(200).json({ success: true, data: profile });
+  } catch (error) {
+    console.error("getLedgerProfile Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch profile", error: error.message });
+  }
+};
+
+// PUT /ledgers/:id/document-checklist
+//   { document_checklist: [{ doc_code, status, remarks }], cheque_details_changed, cheque_details_changed_remarks,
+//     cheque_classification: [{ slot, cheque_type }] }
+const saveLedgerChecklist = async (req, res) => {
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[ledger]] = await connection.query(`SELECT id FROM ledgers WHERE id = ? FOR UPDATE`, [req.params.id]);
+    if (!ledger) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: "Ledger not found" });
+    }
+    const body = { ...req.body };
+    delete body.distributor_id; // the link has its own endpoint
+    await saveProfileExtras(connection, req, Number(req.params.id), body);
+    await connection.commit();
+    const profile = await ledgerProfile.getProfile(db, Number(req.params.id));
+    return res.status(200).json({ success: true, message: "Document checklist saved", data: profile });
+  } catch (error) {
+    await connection.rollback();
+    if (sendKnownError(res, error)) return undefined;
+    console.error("saveLedgerChecklist Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to save the checklist", error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+// GET /ledger-profile-requirements — the configured documents / details (for Create Ledger,
+// before the ledger exists)
+const getProfileRequirements = async (req, res) => {
+  try {
+    const rows = await ledgerProfile.loadRequirements(db);
+    return res.status(200).json({
+      success: true,
+      data: rows.map((r) => ({
+        code: r.code,
+        label: r.label,
+        kind: r.kind,
+        firm_types: r.firm_types ? r.firm_types.split(",").map((s) => s.trim()) : null,
+        requirement: r.requirement,
+        rule: r.rule,
+        auto_source: !!r.source_key,
+      })),
+      can_manage_documents: await userCan(req, ["MANAGE_LEDGER_DOCUMENTS"]),
+    });
+  } catch (error) {
+    console.error("getProfileRequirements Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch requirements", error: error.message });
+  }
+};
+
+// GET /ledgers/:id/distributor-matches — suggested onboarding forms (GST / PAN / mobile)
+const getDistributorMatches = async (req, res) => {
+  try {
+    const data = await ledgerProfile.suggestions(db, Number(req.params.id));
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    console.error("getDistributorMatches Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch matches", error: error.message });
+  }
+};
+
+// PUT /ledgers/:id/distributor-link  { distributor_id | null, remarks }
+const setDistributorLink = async (req, res) => {
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const result = await ledgerProfile.setLink(connection, {
+      ledgerId: Number(req.params.id),
+      distributorId: req.body.distributor_id,
+      userId: req.user.id,
+      remarks: req.body.remarks,
+    });
+    await connection.commit();
+    const profile = await ledgerProfile.getProfile(db, Number(req.params.id));
+    return res.status(200).json({
+      success: true,
+      message: result.changed ? (result.distributor_id ? "Onboarding form linked" : "Onboarding form unlinked") : "No change",
+      data: profile,
+    });
+  } catch (error) {
+    await connection.rollback();
+    if (sendKnownError(res, error)) return undefined;
+    console.error("setDistributorLink Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to link the onboarding form", error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
 module.exports = {
   createLedgerController, getLedgers, getLedgerByIdController, updateLedgerController,
   deleteLedgerController, getLedgerDropdown, reassignLedgerEmployee, getMyAssignedLedgers, sendLedgerCreatedWhatsapp,
-  lookupIfsc
+  lookupIfsc,
+  // NEW (stock-ledger)
+  changeLedgerStatus, getLedgerStatusHistory, getLedgerProfile, saveLedgerChecklist, getDistributorMatches, setDistributorLink,
+  getProfileRequirements,
 };

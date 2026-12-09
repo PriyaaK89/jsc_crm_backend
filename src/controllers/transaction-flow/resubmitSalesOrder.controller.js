@@ -1,6 +1,7 @@
 const db = require("../../config/db");
 const transactionApprovalModel = require("../../models/transaction-flow/transactionApproval.model");
 const adrSales = require("../../services/additional-discount/adrSalesIntegration");
+const ledgerStatus = require("../../services/ledger/ledgerStatus"); // NEW (stock-ledger)
 
 exports.resubmitSalesOrder = async (req, res) => {
   const connection = await db.getConnection();
@@ -51,6 +52,9 @@ exports.resubmitSalesOrder = async (req, res) => {
   ...approval.payload_json,
   ...req.body,
 };
+
+    // NEW (stock-ledger): a resubmission is a new submission — only for Active ledgers
+    await ledgerStatus.assertActiveForSaleOrder(connection, updatedPayload.customer_ledger_id);
 
     // Additional discount: reserve the ADR lines of the resubmitted order again (balance and
     // validity re-checked; no-op for orders without ADR lines)
@@ -117,6 +121,15 @@ exports.resubmitSalesOrder = async (req, res) => {
     });
   } catch (error) {
     await connection.rollback();
+    // NEW (stock-ledger): ledger not Active -> 422 with a clear message (same JSON shape)
+    if (error instanceof ledgerStatus.LedgerStatusError) {
+      return res.status(error.status).json({
+        success: false,
+        message: error.message,
+        error_type: error.code,
+        ...(error.ledgerStatus ? { ledger_status: error.ledgerStatus.ledger_status } : {}),
+      });
+    }
     return res.status(500).json({
       success: false,
       message: error.message,

@@ -45,9 +45,12 @@ const getStockItemBatches = async (req, res) => {
       });
     }
 
+    // NEW (stock-ledger): include_negative=1 also lists batches below zero (sale forms only)
+    const includeNegative = ["1", "true", "yes"].includes(String(req.query.include_negative || "").toLowerCase());
     const data = await manufacturingModel.getStockItemBatches(
       item_id,
       godown_id,
+      { includeNegative },
     );
 
     return res.status(200).json({
@@ -86,14 +89,28 @@ const createManufacturing = async (req, res) => {
       });
     }
 
-    const result = await manufacturingModel.createManufacturing(value);
+    // CHANGED (stock-ledger): co-products are posted to stock; request_key stops double saves
+    const { request_key: requestKey, ...entry } = value;
+    const result = await manufacturingModel.createManufacturing(entry, {
+      userId: req.user ? req.user.id : null,
+      requestKey,
+    });
 
-    return res.status(201).json({
+    return res.status(result.duplicate_submit ? 200 : 201).json({
       success: true,
-      message: "Manufacturing entry created successfully",
+      message: result.duplicate_submit
+        ? "This manufacturing entry was already saved"
+        : "Manufacturing entry created successfully",
       data: result,
     });
   } catch (error) {
+    if (error instanceof manufacturingModel.ManufacturingInputError) {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+        errors: [{ field: error.field, message: error.message }],
+      });
+    }
     console.error("createManufacturing Error:", error);
     return res.status(500).json({
       success: false,

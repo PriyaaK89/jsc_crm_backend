@@ -50,6 +50,7 @@ router.get('/:id/results', auth, c.getDemoResults);          // NEW (employee + 
 router.post('/add-result/:id/results', auth, resultUpload, c.addResult);
 router.post('/:id/approve', auth, c.approveDemo);
 router.post('/:id/reject', auth, c.rejectDemo);
+router.post('/:id/stock-adjustment', auth, c.adjustDemoStock); // NEW (stock-ledger) — older-unit demos only
 router.put('/:id', auth, proofUpload, c.updateDemo);
 
 router.get('/eligible-customers', auth, PM.requireFeature(APK.PRODUCT_DEMO), c.eligibleCustomers);

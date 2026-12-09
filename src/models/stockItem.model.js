@@ -243,7 +243,11 @@ const getStockItems = async (search = "", page = 1, limit = 10, hiddenGroupIds =
             os.amount,
 
             gu.symbol AS opening_stock_unit,
-            g.godown_name
+            g.godown_name,
+
+            -- NEW (stock-ledger): current stock from the movements (base unit)
+            (SELECT COALESCE(SUM(st.qty_in), 0) - COALESCE(SUM(st.qty_out), 0)
+               FROM stock_transactions st WHERE st.stock_item_id = si.id) AS current_qty
 
         FROM stock_items si
         LEFT JOIN stock_groups sg ON si.stock_group_id = sg.id
@@ -430,7 +434,9 @@ const deleteStockItem = async (id) => {
 
         // stock_transactions: block only on non-OPENING rows (real stock movement)
         const [realTxns] = await connection.query(
-            `SELECT 1 FROM stock_transactions WHERE stock_item_id = ? AND transaction_type != 'OPENING' LIMIT 1`,
+            // CHANGED (stock-ledger): opening-stock adjustments count as opening rows too
+            `SELECT 1 FROM stock_transactions WHERE stock_item_id = ? AND transaction_type != 'OPENING'
+               AND (reference_type IS NULL OR reference_type <> 'OPENING_ADJUSTMENT') LIMIT 1`,
             [id]
         );
         if (realTxns.length > 0) {
@@ -443,6 +449,9 @@ const deleteStockItem = async (id) => {
 
         // Safe to cascade — pure config/setup data, including the OPENING transaction row itself
         await connection.query(`DELETE FROM stock_transactions WHERE stock_item_id = ? AND transaction_type = 'OPENING'`, [id]);
+        // NEW (stock-ledger): opening adjustments and their history go with the item
+        await connection.query(`DELETE FROM stock_transactions WHERE stock_item_id = ? AND reference_type = 'OPENING_ADJUSTMENT'`, [id]);
+        await connection.query(`DELETE FROM stock_opening_history WHERE stock_item_id = ?`, [id]);
         await connection.query(`DELETE FROM stock_batches WHERE stock_item_id = ?`, [id]);
         await connection.query(`DELETE FROM stock_item_opening_stock WHERE stock_item_id = ?`, [id]);
         await connection.query(`DELETE FROM stock_item_gst_details WHERE stock_item_id = ?`, [id]);

@@ -8,7 +8,7 @@ const INTERVIEW_DOCUMENTS = [
   { key: "DL", label: "Driving Licence (DL)" },
   { key: "JOINING_LETTER", label: "Last Company Joining Letter" },
   { key: "SALARY_STATEMENT", label: "Last Company 6 Months Salary Account Statement" },
-  { key: "SALARY_SLIPS", label: "Last Company Last 3 Months Salary Slips" },
+  { key: "SALARY_SLIPS", label: "Last 3 Months Salary Slips" },
   { key: "PHOTOS", label: "2 Passport Size Photographs" },
 ];
 

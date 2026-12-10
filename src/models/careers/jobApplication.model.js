@@ -1,9 +1,12 @@
 // NEW (careers) — job_applications and job_application_history queries.
 // resume_path (the MinIO key) is selected only by getResumeInfo(), which only the resume
 // stream endpoint uses; list and detail queries never return it.
+//
+// Times: every DB connection runs with time_zone = '+05:30' (config/db.js), so NOW() and
+// CURRENT_TIMESTAMP already store IST. Columns are read and filtered as they are — no
+// UTC <-> IST conversion here.
 const db = require("../../config/db");
 const F = require("../../services/careers/careerFormFields");
-const { toIST, fromIST } = require("../../services/common/istTime");
 
 const likeOf = (s) => `%${String(s).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
@@ -52,12 +55,11 @@ const addHistory = async (conn, { applicationId, fromStatus, toStatus, remarks, 
 // ------------------------------------------------------------------ CRM
 const LIST_COLS = `a.id, a.job_opening_id, a.full_name, a.phone, a.email, a.resume_name, a.resume_mime,
   a.resume_size, a.status, a.remarks, a.source,
-  ${toIST("a.status_updated_at")} AS status_updated_at,
-  ${toIST("a.created_at")} AS created_at,
-  ${toIST("a.updated_at")} AS updated_at,
+  a.status_updated_at,
+  a.created_at,
+  a.updated_at,
   j.title AS job_title, j.is_deleted AS job_is_deleted, su.name AS status_updated_by_name,
   ${F.COLUMNS.map((c) => `a.${c}`).join(", ")}`;
-
 
 const LIST_FROM = `FROM job_applications a
   LEFT JOIN job_openings j ON j.id = a.job_opening_id
@@ -69,7 +71,7 @@ const nextDay = (ymd) => {
   return `${d.toISOString().slice(0, 10)} 00:00:00`;
 };
 
-// filters: jobId | general, status, search (name / email / phone), from / to (applied date)
+// filters: jobId | general, status, search (name / email / phone), from / to (applied date, IST)
 const list = async ({ jobId, general, status, search, from, to, page = 1, limit = 20 } = {}) => {
   const where = ["1 = 1"];
   const params = [];
@@ -84,11 +86,11 @@ const list = async ({ jobId, general, status, search, from, to, page = 1, limit 
   }
 
   if (from) {
-    where.push(`a.created_at >= ${fromIST()}`);
+    where.push("a.created_at >= ?");
     params.push(`${from} 00:00:00`);
   }
   if (to) {
-    where.push(`a.created_at < ${fromIST()}`);
+    where.push("a.created_at < ?");
     params.push(nextDay(to));
   }
   const base = where.join(" AND ");
@@ -121,7 +123,7 @@ const get = async (id) => {
 const history = async (id) => {
   const [rows] = await db.query(
     `SELECT h.id, h.from_status, h.to_status, h.remarks, h.changed_by,
-            ${toIST("h.created_at")} AS created_at, u.name AS changed_by_name
+            h.created_at, u.name AS changed_by_name
      FROM job_application_history h
      LEFT JOIN users u ON u.id = h.changed_by
      WHERE h.application_id = ?

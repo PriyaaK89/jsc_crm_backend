@@ -2,6 +2,7 @@ const db = require("../config/db");
 const journalModel = require("../models/journal.modal");
 const generateVoucherNo = require("../utils/generateVoucherNo");
 const validateVoucherDate = require("../utils/validateVoucherDate");
+const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 
 exports.getJournalLedgerDropdown = async (req, res) => {
     try {
@@ -42,6 +43,8 @@ exports.createJournal = async (req, res) => {
 
     try {
         await connection.beginTransaction();
+        // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
+        const draftCtx = await draftPosting.begin(connection, req, "JOURNAL");
 
         const data = req.body;
 
@@ -160,7 +163,11 @@ exports.createJournal = async (req, res) => {
             [nextSequence, voucher_type_id]
         );
 
+        // NEW (transaction drafts): draft -> POSTED in this same transaction
+        await draftPosting.finish(connection, draftCtx, req, { referenceId: journalId, voucherNo: voucher_no });
+
         await connection.commit();
+        draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)
 
         return res.status(201).json({
             success: true,
@@ -168,9 +175,11 @@ exports.createJournal = async (req, res) => {
 
             journal_id: journalId,
             voucher_no,
+            ...draftPosting.responseInfo(draftCtx), // NEW (transaction drafts)
         });
     } catch (error) {
         await connection.rollback();
+        if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
 
         console.log("JOURNAL ERROR:", error);
 

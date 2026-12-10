@@ -5,12 +5,15 @@ const generateVoucherNo = require("../utils/generateVoucherNo");
 const creditNoteModal = require("../models/creditNote.model");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
+const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 
 exports.createDebitNote = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
     await connection.beginTransaction();
+    // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
+    const draftCtx = await draftPosting.begin(connection, req, "DEBIT_NOTE");
     const data = req.body;
     data.assign_employee_id =
   data.assign_employee_id || null;
@@ -44,6 +47,10 @@ data.employee_under_id =
 
       dispatch_doc_image = uploadedDispatch.object_path;
     }
+
+    // NEW (transaction drafts): no new file chosen -> the file saved with the draft
+    if (!bill_t_image) bill_t_image = draftPosting.attachmentPath(draftCtx, "bill_t_image");
+    if (!dispatch_doc_image) dispatch_doc_image = draftPosting.attachmentPath(draftCtx, "dispatch_doc_image");
     await validateVoucherDate(
   connection,
   "DEBIT_NOTE",
@@ -283,16 +290,22 @@ data.employee_under_id =
       [nextSequence, voucher_type_id],
     );
 
+    // NEW (transaction drafts): draft -> POSTED in this same transaction
+    await draftPosting.finish(connection, draftCtx, req, { referenceId: debitNoteId, voucherNo: voucher_no });
+
     await connection.commit();
+    draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)
 
     return res.status(201).json({
       success: true,
       message: "Debit Note created successfully",
       debit_note_id: debitNoteId,
       voucher_no,
+      ...draftPosting.responseInfo(draftCtx), // NEW (transaction drafts)
     });
   } catch (error) {
     await connection.rollback();
+    if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
 
     console.log("DEBIT NOTE ERROR =>", error);
 

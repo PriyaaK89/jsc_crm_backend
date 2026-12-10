@@ -4,6 +4,7 @@ const purchaseModel = require("../models/purchaseTxnMaster.model");
 const generateVoucherNo = require("../utils/generateVoucherNo");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
+const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 const { sendTemplateMessage } = require("../services/whatsapp.service");
 const { formatMobileForWhatsapp, formatDocNoForWhatsapp,formatAmountForWhatsapp, formatDateForWhatsapp, } = require("../utils/helper");
 
@@ -13,6 +14,8 @@ exports.createCreditNote = async (req, res) => {
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();
+    // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
+    const draftCtx = await draftPosting.begin(connection, req, "CREDIT_NOTE");
     const data = {
       ...req.body,
       items: JSON.parse(req.body.items || "[]"),
@@ -54,6 +57,10 @@ exports.createCreditNote = async (req, res) => {
 
       dispatch_doc_image = uploadedDispatch.object_path;
     }
+
+    // NEW (transaction drafts): no new file chosen -> the file saved with the draft
+    if (!bill_t_image) bill_t_image = draftPosting.attachmentPath(draftCtx, "bill_t_image");
+    if (!dispatch_doc_image) dispatch_doc_image = draftPosting.attachmentPath(draftCtx, "dispatch_doc_image");
 
     await validateVoucherDate(
       connection,
@@ -232,16 +239,22 @@ exports.createCreditNote = async (req, res) => {
       [nextSequence, voucher_type_id],
     );
 
+    // NEW (transaction drafts): draft -> POSTED in this same transaction
+    await draftPosting.finish(connection, draftCtx, req, { referenceId: creditNoteId, voucherNo: voucher_no });
+
     await connection.commit();
+    draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)
 
     return res.status(201).json({
       success: true,
       message: "Credit Note created successfully",
       credit_note_id: creditNoteId,
       voucher_no,
+      ...draftPosting.responseInfo(draftCtx), // NEW (transaction drafts)
     });
   } catch (error) {
     await connection.rollback();
+    if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
 
     console.log("CREDIT NOTE ERROR =>", error);
 

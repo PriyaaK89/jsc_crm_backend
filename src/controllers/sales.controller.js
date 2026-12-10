@@ -12,6 +12,7 @@ const { parseDateRange, DateRangeError } = require("../utils/dateRange"); // NEW
 const ALLOW_NEGATIVE_STOCK = true; // eslint-disable-line no-unused-vars
 const ledgerStatus = require("../services/ledger/ledgerStatus"); // NEW (stock-ledger)
 const idempotency = require("../utils/idempotency"); // NEW (stock-ledger)
+const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 
 exports.createSales = async (req, res) => {
   const connection = await db.getConnection();
@@ -32,6 +33,9 @@ exports.createSales = async (req, res) => {
         duplicate_submit: true,
       });
     }
+
+    // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
+    const draftCtx = await draftPosting.begin(connection, req, "SALE");
 
     data.items = typeof data.items === "string" ? JSON.parse(data.items || "[]") : data.items || [];
 
@@ -141,6 +145,10 @@ exports.createSales = async (req, res) => {
       );
       billTImage = uploaded.object_path;
     }
+
+    // NEW (transaction drafts): no new file chosen -> the file saved with the draft
+    if (!dispatchDocImage) dispatchDocImage = draftPosting.attachmentPath(draftCtx, "dispatch_doc_image");
+    if (!billTImage) billTImage = draftPosting.attachmentPath(draftCtx, "bill_t_image");
 
     const customerLedger = await purchaseModal.getLedgerById(connection, data.customer_ledger_id,);
     console.log("DEBUG customerLedger:", customerLedger);
@@ -326,7 +334,11 @@ exports.createSales = async (req, res) => {
     const ledgerWarning = await ledgerStatus.warningFor(connection, data.customer_ledger_id);
     await idempotency.complete(connection, "SALES", idem.key, saleId, { sales_id: saleId, voucher_no });
 
+    // NEW (transaction drafts): draft -> POSTED in this same transaction
+    await draftPosting.finish(connection, draftCtx, req, { referenceId: saleId, voucherNo: voucher_no });
+
     await connection.commit();
+    draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)
 
     return res.status(201).json({
       success: true,
@@ -335,9 +347,11 @@ exports.createSales = async (req, res) => {
       voucher_no,
       ...(ledgerWarning ? { ledger_status_warning: ledgerWarning } : {}),
       ...(stockWarnings.length ? { stock_warnings: stockWarnings } : {}),
+      ...draftPosting.responseInfo(draftCtx), // NEW (transaction drafts)
     });
   } catch (error) {
     await connection.rollback();
+    if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
     console.log(error);
     return res.status(error.code ? 400 : 500).json({
       success: false,

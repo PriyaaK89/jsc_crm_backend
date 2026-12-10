@@ -3,6 +3,7 @@ const paymentModel = require("../models/payment.model");
 const generateVoucherNo = require("../utils/generateVoucherNo");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
+const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 
 exports.getPaymentAccountDropdown = async (req, res) => {
   try {
@@ -41,6 +42,8 @@ exports.createPayment = async (req, res) => {
 
   try {
     await connection.beginTransaction();
+    // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
+    const draftCtx = await draftPosting.begin(connection, req, "PAYMENT");
 
     const data = {
       ...req.body,
@@ -57,6 +60,8 @@ exports.createPayment = async (req, res) => {
       const uploadedFile = await uploadFileToMinio(req.file, "txn_payments");
       attachment = uploadedFile.object_path;
     }
+    // NEW (transaction drafts): no new file chosen -> the file saved with the draft
+    if (!attachment) attachment = draftPosting.attachmentPath(draftCtx, "attachment");
 
     const paymentId = await paymentModel.createPayment(connection, {
       ...data,
@@ -143,16 +148,22 @@ const agstRefs = billRefs.filter(
       [nextSequence, voucher_type_id]
     );
 
+    // NEW (transaction drafts): draft -> POSTED in this same transaction
+    await draftPosting.finish(connection, draftCtx, req, { referenceId: paymentId, voucherNo: voucher_no });
+
     await connection.commit();
+    draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)
 
     return res.status(201).json({
       success: true,
       message: "Payment created successfully",
       payment_id: paymentId,
       voucher_no,
+      ...draftPosting.responseInfo(draftCtx), // NEW (transaction drafts)
     });
   } catch (error) {
     await connection.rollback();
+    if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
     return res.status(500).json({
       success: false,
       message: error.message,

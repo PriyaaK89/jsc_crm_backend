@@ -8,12 +8,15 @@ const ledgerModel = require("../models/ledger.model");
 const receiptNotifications = require("../services/sales/receiptNotifications.service");
 const { formatMobileForWhatsapp } = require("../utils/helper");
 const { parseDateRange, DateRangeError } = require("../utils/dateRange"); // NEW
+const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 
 exports.createReceipt = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
     await connection.beginTransaction();
+    // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
+    const draftCtx = await draftPosting.begin(connection, req, "RECEIPT");
 
     const data = {
       ...req.body,
@@ -30,6 +33,8 @@ exports.createReceipt = async (req, res) => {
       const uploadedFile = await uploadFileToMinio(req.file, "txn_receipt");
       attachment = uploadedFile.object_path;
     }
+    // NEW (transaction drafts): no new file chosen -> the file saved with the draft
+    if (!attachment) attachment = draftPosting.attachmentPath(draftCtx, "attachment");
 
     const receiptId = await receiptModel.createReceipt(connection, {
       ...data,
@@ -112,16 +117,22 @@ exports.createReceipt = async (req, res) => {
       [nextSequence, voucher_type_id]
     );
 
+    // NEW (transaction drafts): draft -> POSTED in this same transaction
+    await draftPosting.finish(connection, draftCtx, req, { referenceId: receiptId, voucherNo: voucher_no });
+
     await connection.commit();
+    draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)
 
     return res.status(201).json({
       success: true,
       message: "Receipt created successfully",
       receipt_id: receiptId,
       voucher_no,
+      ...draftPosting.responseInfo(draftCtx), // NEW (transaction drafts)
     });
   } catch (error) {
     await connection.rollback();
+    if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
     return res.status(500).json({
       success: false,
       message: error.message,

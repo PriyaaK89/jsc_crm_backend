@@ -36,6 +36,7 @@ const folderMap = {
   abs_payment: "abs/payment-proofs",          // FIX 01-Dec — ABS advance payment proof (absPayment.controller)
   abs_delivery: "abs/delivery-pod",           // FIX 01-Dec — ABS proof of delivery (absDispatch.controller)
   chat_documents: "chat/documents", chat_images: "chat/images", chat_kyc: "chat/kyc", chat_groups: "chat/groups",
+  txn_drafts: "drafts/transactions",          // NEW (transaction drafts) — files saved with a draft
 };
 
 const uploadFileToMinio = async (file, type, options = {}) => {

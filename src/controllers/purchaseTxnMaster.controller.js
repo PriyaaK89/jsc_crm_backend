@@ -3,6 +3,7 @@ const purchaseModel = require("../models/purchaseTxnMaster.model");
 const generateVoucherNo = require("../utils/generateVoucherNo");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
+const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 
 exports.getPurchaseLedgerDropdown = async (req, res) => {
   try {
@@ -38,6 +39,8 @@ exports.createPurchase = async (req, res) => {
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();
+    // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
+    const draftCtx = await draftPosting.begin(connection, req, "PURCHASE");
     const data = {
       ...req.body,
       items: JSON.parse(req.body.items || "[]"),
@@ -72,6 +75,10 @@ exports.createPurchase = async (req, res) => {
 
       dispatch_doc_image = uploadedDispatch.object_path;
     }
+
+    // NEW (transaction drafts): no new file chosen -> the file saved with the draft
+    if (!bill_t_image) bill_t_image = draftPosting.attachmentPath(draftCtx, "bill_t_image");
+    if (!dispatch_doc_image) dispatch_doc_image = draftPosting.attachmentPath(draftCtx, "dispatch_doc_image");
 
     await validateVoucherDate(connection, "PURCHASE", data.purchase_date);
 
@@ -207,16 +214,21 @@ exports.createPurchase = async (req, res) => {
       ` UPDATE voucher_types SET current_sequence = ? WHERE id = ? `,
       [nextSequence, voucher_type_id],
     );
+    // NEW (transaction drafts): draft -> POSTED in this same transaction
+    await draftPosting.finish(connection, draftCtx, req, { referenceId: purchaseId, voucherNo: voucher_no });
     await connection.commit();
+    draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)
 
     res.status(201).json({
       success: true,
       message: "Purchase created successfully",
       purchase_id: purchaseId,
       voucher_no,
+      ...draftPosting.responseInfo(draftCtx), // NEW (transaction drafts)
     });
   } catch (error) {
     await connection.rollback();
+    if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
     console.log(error);
     res.status(500).json({
       success: false,

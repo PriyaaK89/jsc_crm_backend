@@ -2,6 +2,7 @@ const db = require("../config/db");
 const contraModel = require("../models/contra.modal");
 const generateVoucherNo = require("../utils/generateVoucherNo");
 const validateVoucherDate = require("../utils/validateVoucherDate");
+const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 
 exports.getContraAccountDropdown = async (req, res) => {
   try {
@@ -24,6 +25,8 @@ exports.createContra = async (req, res) => {
 
   try {
     await connection.beginTransaction();
+    // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
+    const draftCtx = await draftPosting.begin(connection, req, "CONTRA");
 
     const data = req.body;
 
@@ -193,7 +196,11 @@ exports.createContra = async (req, res) => {
       ]
     );
 
+    // NEW (transaction drafts): draft -> POSTED in this same transaction
+    await draftPosting.finish(connection, draftCtx, req, { referenceId: contraId, voucherNo: voucher_no });
+
     await connection.commit();
+    draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)
 
     return res.status(201).json({
       success: true,
@@ -201,11 +208,13 @@ exports.createContra = async (req, res) => {
         "Contra voucher created successfully",
       contra_id: contraId,
       voucher_no,
+      ...draftPosting.responseInfo(draftCtx), // NEW (transaction drafts)
     });
 
   } catch (error) {
 
     await connection.rollback();
+    if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
 
     console.log(
       "CONTRA ERROR:",

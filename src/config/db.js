@@ -12,13 +12,23 @@ const pool = mysql.createPool({
   connectTimeout: 10000,
   charset: "utf8mb4",
   dateStrings: true,
+  timezone: "+05:30", // JS Date <-> MySQL conversion in IST
+});
+
+// Every new MySQL connection runs in IST, so NOW() / CURRENT_TIMESTAMP
+// give the same time on live as on local
+pool.pool.on('connection', (conn) => {
+  conn.query("SET time_zone = '+05:30'");
 });
 
 // Test connection
 (async () => {
   try {
     const connection = await pool.getConnection();
-    console.log('MySQL connected successfully');
+    const [[r]] = await connection.query(
+      "SELECT NOW() AS now_time, @@session.time_zone AS tz"
+    );
+    console.log('MySQL connected successfully', r); // tz should be +05:30
     connection.release();
   } catch (error) {
     console.error('MySQL connection failed:', error.message);

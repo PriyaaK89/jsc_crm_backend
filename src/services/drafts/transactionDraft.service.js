@@ -5,7 +5,7 @@
 // Posting is done by the existing create APIs (see draftPosting.js).
 
 const db = require("../../config/db");
-const { draftAccess, canSee, flagsFor } = require("./draftPermissions");
+const { draftAccess, canSee, canModify, flagsFor } = require("./draftPermissions");
 const draftModel = require("../../models/transactionDraft.model");
 const draftFiles = require("./draftFiles");
 const { DRAFT_TYPES, STATUSES, isDraftType } = require("./draftTypes");
@@ -144,7 +144,7 @@ const listDrafts = async (req, q) => {
   }
 
   // own drafts only, unless Admin / Super Admin / MANAGE_ALL_TRANSACTION_DRAFTS (everyone, or one owner when asked)
-  const ownerId = acc.all ? (String(q.created_by || "").toLowerCase() === "me" ? acc.userId : cleanId(q.created_by)) : acc.userId;
+  const ownerId = acc.seeAll ? (String(q.created_by || "").toLowerCase() === "me" ? acc.userId : cleanId(q.created_by)) : acc.userId;
 
   const { rows, total } = await draftModel.listDrafts(db, {
     ownerId,
@@ -161,7 +161,8 @@ const listDrafts = async (req, q) => {
     data: rows.map((r) => ({ ...shapeDraft(r), ...flagsFor(r, acc), attachment_count: Number(r.attachment_count) })),
     pagination: { page, limit, total, total_pages: Math.max(1, Math.ceil(total / limit)) },
     is_admin: acc.isAdmin,
-    can_manage_all: acc.all, // sees every user's drafts (Owner column, owner filter)
+    can_manage_all: acc.all, // may change / delete / post every user's drafts
+    can_see_all: acc.seeAll, // sees every user's drafts (Owner column, owner filter)
   };
 };
 
@@ -217,6 +218,7 @@ const updateDraft = async (req, id) => {
   const current = await draftModel.getDraftRow(db, id);
   if (!canSee(current, acc)) throw new DraftError(404, "DRAFT_NOT_FOUND", "Draft not found.");
   if (!acc.edit) throw new DraftError(403, "DRAFT_PERMISSION_DENIED", "You do not have permission to edit transaction drafts.");
+  if (!canModify(current, acc)) throw new DraftError(403, "DRAFT_PERMISSION_DENIED", "You can view this draft but not change it (it belongs to another user).");
   const type = current.transaction_type;
   checkFileFields(req.files, type);
   const fields = draftFieldsFrom(body, req.user.id);
@@ -229,6 +231,7 @@ const updateDraft = async (req, id) => {
     await conn.beginTransaction();
     const locked = await draftModel.lockDraftRow(conn, id);
     if (!canSee(locked, acc)) throw new DraftError(404, "DRAFT_NOT_FOUND", "Draft not found.");
+    if (!canModify(locked, acc)) throw new DraftError(403, "DRAFT_PERMISSION_DENIED", "You can view this draft but not change it (it belongs to another user).");
     if (locked.status !== "DRAFT") {
       throw new DraftError(409, "DRAFT_NOT_EDITABLE", locked.status === "POSTED"
         ? `Draft #${id} is already posted as voucher ${locked.posted_voucher_no}.`
@@ -280,6 +283,7 @@ const discardDraft = async (req, id) => {
     const locked = await draftModel.lockDraftRow(conn, id);
     if (!canSee(locked, acc)) throw new DraftError(404, "DRAFT_NOT_FOUND", "Draft not found.");
     if (!acc.delete) throw new DraftError(403, "DRAFT_PERMISSION_DENIED", "You do not have permission to delete transaction drafts.");
+    if (!canModify(locked, acc)) throw new DraftError(403, "DRAFT_PERMISSION_DENIED", "You can view this draft but not delete it (it belongs to another user).");
     if (locked.status === "POSTED") {
       throw new DraftError(409, "DRAFT_NOT_EDITABLE", "A posted draft cannot be deleted.", { voucher_no: locked.posted_voucher_no });
     }

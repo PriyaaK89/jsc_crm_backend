@@ -23,7 +23,7 @@ const draftModel = require("../../models/transactionDraft.model");
 const draftFiles = require("./draftFiles");
 const { DRAFT_TYPES } = require("./draftTypes");
 const { DraftError, isDraftError, sendDraftError } = require("./draftError");
-const { draftAccess, canSee } = require("./draftPermissions");
+const { draftAccess, canSee, canModify } = require("./draftPermissions");
 
 const parseFieldList = (raw) => {
   if (raw === undefined || raw === null || raw === "") return [];
@@ -55,6 +55,8 @@ const begin = async (connection, req, type) => {
   if (!acc.view) throw new DraftError(403, "DRAFT_PERMISSION_DENIED", "You do not have permission to use transaction drafts.");
   const draft = await draftModel.lockDraftRow(connection, id);
   if (!canSee(draft, acc)) throw new DraftError(404, "DRAFT_NOT_FOUND", "Draft not found.");
+  // REVIEW_ALL_TRANSACTION_DRAFTS (read only) can see another user's draft but never post it
+  if (!canModify(draft, acc)) throw new DraftError(403, "DRAFT_PERMISSION_DENIED", "You can view this draft but not post it (it belongs to another user).");
   if (draft.transaction_type !== type) {
     throw new DraftError(409, "DRAFT_TYPE_MISMATCH", `Draft #${id} is not a ${type.replace("_", " ").toLowerCase()} draft.`);
   }

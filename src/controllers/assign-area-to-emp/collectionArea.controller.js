@@ -1,6 +1,7 @@
 const db = require("../../config/db");
 const model = require("../../models/assign-area-to-emp/collectionArea.model");
 const { getHierarchyIds } = require("../rollingUser.controller");
+const { canViewAllAreas } = require("../../services/areaAssignment/areaPermissions"); // NEW (Area Assignment permissions)
 
 const ADMIN_ROLES = ["SUPER_ADMIN", "ADMIN"];
 // Who may override manager-coverage rules. Change if you have a permission system.
@@ -124,7 +125,8 @@ exports.getEmployeeCollectionAreas = async (req, res) => {
 
     if (!ADMIN_ROLES.includes(req.user.role) && employeeId !== req.user.id) {
       const ids = await getHierarchyIds(req.user.id);
-      if (!ids.includes(employeeId)) {
+      // NEW (Area Assignment permissions): VIEW_AREA_ASSIGNMENT / UPDATE_AREA_ASSIGNMENT may see any employee
+      if (!ids.includes(employeeId) && !(await canViewAllAreas(req))) {
         return res.status(403).json({ success: false, message: "Not allowed" });
       }
     }

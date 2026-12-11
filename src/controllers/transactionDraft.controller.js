@@ -19,7 +19,7 @@ const fail = (res, err, label) => {
 exports.listDrafts = async (req, res) => {
   try {
     const r = await service.listDrafts(req, req.query || {});
-    return res.status(200).json({ success: true, data: r.data, pagination: r.pagination, is_admin: r.is_admin, can_manage_all: r.can_manage_all });
+    return res.status(200).json({ success: true, data: r.data, pagination: r.pagination, is_admin: r.is_admin, can_manage_all: r.can_manage_all, can_see_all: r.can_see_all });
   } catch (err) {
     return fail(res, err, "listDrafts");
   }

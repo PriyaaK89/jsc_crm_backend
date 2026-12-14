@@ -12,7 +12,17 @@ const { isAdrBlockedDesignation, getDesignation } = require("../utils/designatio
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
 // permissions only Admin / Super Admin may grant or revoke (also on the general permission page)
-const ADMIN_ONLY_CODES = new Set(["MANAGE_BP_TERRITORIES"]);
+// APPROVE_INCENTIVES_FINAL restored (decision 17); the five Incentive Management codes added (decision 26):
+// all of them can be granted only by Admin / Super Admin.
+const ADMIN_ONLY_CODES = new Set([
+  "MANAGE_BP_TERRITORIES",
+  "APPROVE_INCENTIVES_FINAL",
+  "MANAGE_INCENTIVE_PAYOUTS",
+  "MANAGE_INCENTIVE_BUDGET",
+  "MANAGE_INCENTIVE_ADJUSTMENTS",
+  "RESOLVE_INCENTIVE_DISPUTES",
+  "MANAGE_INCENTIVE_REWARDS",
+]);
 
 const handle = (fn) => async (req, res) => {
   try {

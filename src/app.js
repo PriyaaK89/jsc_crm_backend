@@ -117,6 +117,7 @@ const penaltyRequestRoute = require("../src/routes/penaltyRequest.routes"); // N
 const careersPublicRoute = require("../src/routes/careers/careersPublic.routes"); // NEW (careers) — website job openings + apply (no login)
 const careersRoute = require("../src/routes/careers/careers.routes"); // NEW (careers) — CRM job openings + applications
 const transactionDraftRoute = require("../src/routes/transactionDraft.routes"); // NEW (transaction drafts)
+const incentiveRoute = require("../src/routes/incentive.routes"); // NEW (Incentive Management, Release 1)
 
 // Health check
 app.get('/', (req, res) => {
@@ -214,6 +215,7 @@ app.use(penaltyRequestRoute); // NEW (crm11)
 app.use("/public/careers", careersPublicRoute); // NEW (careers)
 app.use("/careers", careersRoute); // NEW (careers)
 app.use(transactionDraftRoute); // NEW (transaction drafts)
+app.use(incentiveRoute); // NEW (Incentive Management, Release 1)
 app.use( groupLocationTracking),
 
 

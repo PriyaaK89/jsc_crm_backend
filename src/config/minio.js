@@ -1,7 +1,7 @@
 const Minio = require("minio");
 
 const minioClient = new Minio.Client({
-  endPoint: "38.109.10.157",
+  endPoint: "38.108.230.83",
   port: 9000,
   useSSL: false,
   accessKey: process.env.MINIO_ACCESS_KEY,

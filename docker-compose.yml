@@ -22,17 +22,22 @@ services:
     image: mariadb:10.11
     container_name: mysql
     environment:
-      DB_PASS: ${DB_PASS}
-      DB_NAME: ${DB_NAME}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?DB_ROOT_PASSWORD is required}
+      MARIADB_DATABASE: ${DB_NAME:?DB_NAME is required}
+      MARIADB_USER: ${DB_USER:?DB_USER is required}
+      MARIADB_PASSWORD: ${DB_PASS:?DB_PASS is required}
+    ports:
+      - "127.0.0.1:3308:3306"
     volumes:
       - mysql-data:/var/lib/mysql
-      - ./crm_db:/docker-entrypoint-initdb.d
+      - ./crm_db:/docker-entrypoint-initdb.d:ro
     restart: always
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -psqlroot1239 || exit 1"]
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 5s
       timeout: 5s
       retries: 20
+      start_period: 30s
 
 volumes:
   mysql-data:

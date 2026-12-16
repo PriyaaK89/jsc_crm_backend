@@ -1,8 +1,8 @@
 const minioClient = require("../config/minio");
 const db = require("../config/db");
+const { getPresignedUrl } = require("../utils/fileUpload");
 
-const BUCKET = process.env.MINIO_BUCKET;;
-
+const BUCKET = process.env.MINIO_BUCKET;
 exports.uploadEmployeeLetter = async (req, res) => {
   try {
     const file = req.file;
@@ -101,20 +101,18 @@ exports.getEmployeeDocumentsByEmployee = async (req, res) => {
         let signedPreview = null;
 
         if (doc.file_url) {
-          filePreview = await minioClient.presignedGetObject(
-            BUCKET,
-            doc.file_url,
-            60 * 5
-          );
-        }
+  filePreview = await getPresignedUrl(
+    doc.file_url,
+    60 * 5
+  );
+}
 
-        if (doc.signed_file_url) {
-          signedPreview = await minioClient.presignedGetObject(
-            BUCKET,
-            doc.signed_file_url,
-            60 * 5
-          );
-        }
+if (doc.signed_file_url) {
+  signedPreview = await getPresignedUrl(
+    doc.signed_file_url,
+    60 * 5
+  );
+}
 
         return {
           ...doc,

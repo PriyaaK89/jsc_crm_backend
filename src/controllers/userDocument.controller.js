@@ -1,8 +1,11 @@
-const { uploadFileToMinio } = require("../utils/fileUpload"); //  ADD THIS
-const UserDoc = require("../models/userDocument.model");
-const minioClient = require("../config/minio");
 
-const BUCKET = process.env.MINIO_BUCKET;;
+
+const {
+  uploadFileToMinio,
+  getPresignedUrl,
+} = require("../utils/fileUpload");
+
+const UserDoc = require("../models/userDocument.model");
 
 exports.uploadUserDocument = async (req, res) => {
   try {
@@ -57,13 +60,12 @@ exports.getUserDocuments = async (req, res) => {
         typeof updatedDocs[key] === "string" &&
         updatedDocs[key].includes("users/documents")
       ) {
-        const presignedUrl = await minioClient.presignedGetObject(
-          BUCKET,
-          updatedDocs[key],
-          60 * 60 
-        );
+       const presignedUrl = await getPresignedUrl(
+  updatedDocs[key],
+  60 * 60
+);
 
-        updatedDocs[key] = presignedUrl;
+updatedDocs[key] = presignedUrl;
       }
     }
 

@@ -1,5 +1,7 @@
-const  axios  = require("axios");
+
+const axios = require("axios");
 const minioClient = require("../config/minio");
+const minioPublicClient = require("../config/minioPublic");
 const { v4: uuidv4 } = require("uuid");
 
 const BUCKET = process.env.MINIO_BUCKET;
@@ -12,12 +14,11 @@ const folderMap = {
   employee_letters: "employee/letter",
   bills: "employee/expenses/bills",
   visits: "employee/visits",
-  visits_shop: "employee/visits/shop",           // NEW
-  visits_documents: "employee/visits/documents", // NEW
+  visits_shop: "employee/visits/shop",
+  visits_documents: "employee/visits/documents",
   distributor_documents: "employee/dist-documents",
-  distributor_agreement: 'distributor/dist-letters',
-  
-  company: 'company/images',
+  distributor_agreement: "distributor/dist-letters",
+  company: "company/images",
   txn_payments: "txn-master/payment",
   txn_receipt: "txn-master/receipt",
   txn_sales: "txn-master/sales",
@@ -31,12 +32,15 @@ const folderMap = {
   demo_results: "demo/results",
   task_proof: "task/task_proof",
   adr_documents: "additional-discount/documents",
-  penalty_evidence: "hr/penalty/evidence", // NEW (crm11) — penalty request evidence
-  distributor_drafts: "distributor/drafts",   // FIX 01-Dec — distributor onboarding drafts (distributorDraft.controller)
-  abs_payment: "abs/payment-proofs",          // FIX 01-Dec — ABS advance payment proof (absPayment.controller)
-  abs_delivery: "abs/delivery-pod",           // FIX 01-Dec — ABS proof of delivery (absDispatch.controller)
-  chat_documents: "chat/documents", chat_images: "chat/images", chat_kyc: "chat/kyc", chat_groups: "chat/groups",
-  txn_drafts: "drafts/transactions",          // NEW (transaction drafts) — files saved with a draft
+  penalty_evidence: "hr/penalty/evidence",
+  distributor_drafts: "distributor/drafts",
+  abs_payment: "abs/payment-proofs",
+  abs_delivery: "abs/delivery-pod",
+  chat_documents: "chat/documents",
+  chat_images: "chat/images",
+  chat_kyc: "chat/kyc",
+  chat_groups: "chat/groups",
+  txn_drafts: "drafts/transactions",
 };
 
 const uploadFileToMinio = async (file, type, options = {}) => {
@@ -53,14 +57,13 @@ const uploadFileToMinio = async (file, type, options = {}) => {
 
   let fileName;
 
-  //  SPECIAL CASE: user documents (overwrite logic)
   if (type === "user_document" && options.user_id && options.document_type) {
     fileName = `${folder}/${options.user_id}/${options.document_type}.${fileExtension}`;
   } else {
-    //  DEFAULT (random file for others)
     fileName = `${folder}/${uuidv4()}.${fileExtension}`;
   }
 
+  // Upload using internal Docker connection.
   await minioClient.putObject(
     BUCKET,
     fileName,
@@ -70,29 +73,35 @@ const uploadFileToMinio = async (file, type, options = {}) => {
   );
 
   return {
-  object_path: fileName,   // store this in DB
-  file_url: `${process.env.MINIO_PUBLIC_URL}/${BUCKET}/${fileName}` // optional (not used)
-};
+    object_path: fileName,
+    file_url: `${process.env.MINIO_PUBLIC_URL}/${BUCKET}/${fileName}`,
+  };
 };
 
+// Generate browser-facing URLs using the public MinIO hostname.
 const getPresignedUrl = async (objectPath, expiry = 60 * 60) => {
-  try {
-    const url = await minioClient.presignedGetObject(
-      BUCKET,
-      objectPath,
-      expiry // seconds (1 hour default)
-    );
-    return url;
-  } catch (err) {
-    throw err;
-  }
-};
-
- async function fetchMinioObjectAsBuffer(objectPath) {
   if (!objectPath) return null;
 
-  const url = await getPresignedUrl(objectPath);
-  const response = await axios.get(url, { responseType: "arraybuffer" });
+  return minioPublicClient.presignedGetObject(
+    BUCKET,
+    objectPath,
+    expiry
+  );
+};
+
+// Keep backend file fetching on the internal Docker connection.
+async function fetchMinioObjectAsBuffer(objectPath) {
+  if (!objectPath) return null;
+
+  const internalUrl = await minioClient.presignedGetObject(
+    BUCKET,
+    objectPath,
+    60 * 60
+  );
+
+  const response = await axios.get(internalUrl, {
+    responseType: "arraybuffer",
+  });
 
   return {
     buffer: Buffer.from(response.data),
@@ -100,4 +109,8 @@ const getPresignedUrl = async (objectPath, expiry = 60 * 60) => {
   };
 }
 
-module.exports = { uploadFileToMinio, getPresignedUrl , fetchMinioObjectAsBuffer};
+module.exports = {
+  uploadFileToMinio,
+  getPresignedUrl,
+  fetchMinioObjectAsBuffer,
+};

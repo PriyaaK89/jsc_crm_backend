@@ -1,10 +1,9 @@
 const { default: axios } = require("axios");
 const db = require("../config/db");
 const minioClient = require("../config/minio");
-const { getPresignedUrl } = require("../utils/fileUpload");
 const https = require("https");
 
-const BUCKET = process.env.MINIO_BUCKET;
+const BUCKET = process.env.MINIO_BUCKET;;
 
 exports.sendForESign = async (req, res) => {
   try {
@@ -159,15 +158,11 @@ exports.checkLeegalityStatus = async (req, res) => {
     //  If already signed and file stored in MinIO → return directly
     if (existingDoc.signed_file_url) {
 
-      // const previewUrl = await minioClient.presignedGetObject(
-      //   BUCKET,
-      //   existingDoc.signed_file_url,
-      //   60 * 5
-      // );
-      const previewUrl = await getPresignedUrl(
-  existingDoc.signed_file_url,
-  60 * 5
-);
+      const previewUrl = await minioClient.presignedGetObject(
+        BUCKET,
+        existingDoc.signed_file_url,
+        60 * 5
+      );
 
       return res.json({
         status: 1,
@@ -248,8 +243,7 @@ if (signingStatus === "signed" && data?.files?.length) {
     [objectName, documentId]
   );
 
-  // previewUrl = await minioClient.presignedGetObject( BUCKET, objectName, 60 * 5 );
-  previewUrl = await getPresignedUrl(objectName, 60 * 5);
+  previewUrl = await minioClient.presignedGetObject( BUCKET, objectName, 60 * 5 );
 }
 
     //  Final response

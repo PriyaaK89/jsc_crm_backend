@@ -4,7 +4,10 @@
 // (checked by the route, i.e. on the server).
 //
 // Editable: Login Time, Logout Time, Attendance Unit, Odometer Reading, Day-Over Odometer
-// Reading, Travel Mode, Work Type, Vehicle Type, Location Off Count.
+// Reading, Travel Mode, Work Type, Field Work Type (Local / Tour), Vehicle Type, Location Off Count.
+// An ABSENT day (row made by the midnight job: status 'absent', no login) can be turned into a
+// worked day: login, logout and work type are then required, the status becomes 'day_over'
+// (as after Day Over) and the daily salary is generated from the new values.
 // Calculated, never typed: Total Working Hours (logout - login, same formula as Day Over),
 // Late Login (same rule as Day Over: utils/attendanceCalculator), Total KM (Day-Over Odometer -
 // Odometer, as every report already calculates it; there is no Total KM column).
@@ -25,6 +28,7 @@ const { calculateAttendanceUnit } = require("../utils/attendanceCalculator");
 const { isMonthLocked } = require("../models/empPaymentHold.model");
 
 const WORK_TYPES = ["office", "field", "wfh"];
+const FIELD_WORK_TYPES = ["city", "tour"]; // APK "Working Area": city = Local, tour = Tour
 const TRAVEL_MODES = ["public", "private", "company"];
 const VEHICLE_TYPES = ["two_wheeler", "four_wheeler"];
 const UNIT_CHOICES = ["full", "half", "absent"]; // "auto" = calculate from working hours
@@ -105,6 +109,7 @@ const present = (row, monthLocked) => ({
   location_off_count: Number(row.location_off_count) || 0,
   month_locked: monthLocked,
   protected_day: isProtectedDay(row),
+  absent_day: row.status === "absent",
   // what this row allows (the server checks the same rules again on save)
   editable: {
     attendance_fields: !monthLocked && !isProtectedDay(row),
@@ -114,6 +119,7 @@ const present = (row, monthLocked) => ({
 
 const OPTIONS = {
   work_types: WORK_TYPES,
+  field_work_types: FIELD_WORK_TYPES,
   travel_modes: TRAVEL_MODES,
   vehicle_types: VEHICLE_TYPES,
   attendance_units: ["auto", ...UNIT_CHOICES],
@@ -173,7 +179,7 @@ exports.getEditHistory = handle(async (req, res) => {
  *   login_time "HH:mm" (IST), logout_time "HH:mm" (IST), logout_next_day true|false,
  *   attendance_unit "auto"|"full"|"half"|"absent",
  *   odometer_reading "123456"|"" , day_over_odometer_reading "123456"|"",
- *   travel_mode, work_type, vehicle_type ("" clears travel mode / vehicle type),
+ *   travel_mode, work_type, field_work_type "city"|"tour", vehicle_type ("" clears travel mode / vehicle type),
  *   location_off_count 0..99, reason (required)
  */
 exports.updateAttendance = handle(async (req, res) => {
@@ -201,6 +207,7 @@ exports.updateAttendance = handle(async (req, res) => {
       day_over_odometer_reading: blank(row.day_over_odometer_reading) ? null : String(row.day_over_odometer_reading).trim(),
       travel_mode: blank(row.travel_mode) ? null : row.travel_mode,
       work_type: blank(row.work_type) ? null : row.work_type,
+      field_work_type: blank(row.field_work_type) ? null : row.field_work_type,
       vehicle_type: blank(row.vehicle_type) ? null : row.vehicle_type,
       location_off_count: Number(row.location_off_count) || 0,
     };
@@ -240,6 +247,12 @@ exports.updateAttendance = handle(async (req, res) => {
       if (!WORK_TYPES.includes(v)) throw new HttpError(400, "Invalid work type");
       next.work_type = v;
       touched.add("work_type");
+    }
+    if (body.field_work_type !== undefined) {
+      const v = blank(body.field_work_type) ? null : String(body.field_work_type).trim();
+      if (v !== null && !FIELD_WORK_TYPES.includes(v)) throw new HttpError(400, "Invalid field work type (Local or Tour)");
+      next.field_work_type = v;
+      touched.add("field_work_type");
     }
     if (body.travel_mode !== undefined) {
       const v = blank(body.travel_mode) ? null : String(body.travel_mode).trim();
@@ -282,7 +295,14 @@ exports.updateAttendance = handle(async (req, res) => {
 
     // ---------- rules ----------
     if (attendanceTouched) {
-      if (!next.check_in) throw new HttpError(400, "This attendance has no login time");
+      if (row.status === "absent") {
+        // absent day -> worked day: the full set the APK collects at Present + Day Over
+        if (!next.check_in || !next.check_out) {
+          throw new HttpError(400, "The employee was absent on this day. Enter both login time and logout time to mark the day as worked.");
+        }
+        if (!next.work_type) throw new HttpError(400, "Select the work type (Office, Field or Work From Home)");
+      }
+      if (!next.check_in) throw new HttpError(400, "Enter the login time");
       if (next.check_out && next.check_out <= next.check_in) {
         throw new HttpError(400, "Logout time must be after login time (tick 'next day' if the employee logged out after midnight)");
       }
@@ -296,8 +316,9 @@ exports.updateAttendance = handle(async (req, res) => {
       if (unitChoice && unitChoice !== "auto" && !next.check_out) {
         throw new HttpError(400, "Attendance unit can be set only after the day is closed (enter a logout time)");
       }
-      if (touched.has("work_type") && next.work_type === "field" && blank(row.field_work_type)) {
-        throw new HttpError(400, "This attendance has no field work type, so it cannot be changed to Field work here");
+      // same rule as markAttendance: field work needs a field work type
+      if (next.work_type === "field" && !next.field_work_type && (touched.has("work_type") || touched.has("field_work_type"))) {
+        throw new HttpError(400, "Select the Field Work Type (Local or Tour) for field work");
       }
       if (touched.has("work_type") && next.work_type === "office" && cur.work_type !== "office") {
         const [[u]] = await connection.query(`SELECT department_id FROM users WHERE id = ?`, [row.employee_id]);
@@ -345,9 +366,10 @@ exports.updateAttendance = handle(async (req, res) => {
         fields.late_login = late;
       }
     }
-    if (touched.has("logout_time") && row.status === "present") fields.status = "day_over"; // closes the day, as Day Over does
+    // closes the day, as Day Over does (an open 'present' day, or an 'absent' day now worked)
+    if (touched.has("logout_time") && ["present", "absent"].includes(row.status)) fields.status = "day_over";
 
-    ["odometer_reading", "day_over_odometer_reading", "travel_mode", "work_type", "vehicle_type", "location_off_count"].forEach((k) => {
+    ["odometer_reading", "day_over_odometer_reading", "travel_mode", "work_type", "field_work_type", "vehicle_type", "location_off_count"].forEach((k) => {
       if (touched.has(k) && next[k] !== cur[k]) fields[k] = next[k];
     });
 
@@ -356,7 +378,7 @@ exports.updateAttendance = handle(async (req, res) => {
       check_in_time: row.check_in_time, check_out_time: row.check_out_time, status: row.status,
       working_minutes: row.working_minutes, attendance_unit: row.attendance_unit, late_login: row.late_login,
       odometer_reading: cur.odometer_reading, day_over_odometer_reading: cur.day_over_odometer_reading,
-      travel_mode: cur.travel_mode, work_type: cur.work_type, vehicle_type: cur.vehicle_type,
+      travel_mode: cur.travel_mode, work_type: cur.work_type, field_work_type: cur.field_work_type, vehicle_type: cur.vehicle_type,
       location_off_count: cur.location_off_count,
     };
     const asComparable = (k, v) => {

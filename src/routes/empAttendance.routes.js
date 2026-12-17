@@ -42,6 +42,14 @@ router.post(
   attendanceController.adminMarkFullDay,
 );
 
+// NEW (Admin attendance edit): edit APK attendance from the CRM. Admin / Super Admin pass
+// automatically; everyone else needs EDIT_EMP_ATTENDANCE (sql/ATT1_attendance_edit.sql).
+const attendanceEditController = require("../controllers/empAttendanceEdit.controller");
+router.get("/attendance-edit/:attendanceId", auth, checkPermission("EDIT_EMP_ATTENDANCE"), attendanceEditController.getAttendanceForEdit);
+router.get("/attendance-edit/:attendanceId/history", auth, checkPermission("EDIT_EMP_ATTENDANCE"), attendanceEditController.getEditHistory);
+router.put("/attendance-edit/:attendanceId", auth, checkPermission("EDIT_EMP_ATTENDANCE"), attendanceEditController.updateAttendance);
+router.post("/attendance-edit/:attendanceId/regenerate-salary", auth, checkPermission("EDIT_EMP_ATTENDANCE"), attendanceEditController.regenerateSalary);
+
 router.get("/test-sunday-salary", auth, checkAdmin, async (req, res) => {
   try {
     await attendanceController.generateDailySalaryInternal(1, "2026-05-31"); // real employee id, last sunday

@@ -120,6 +120,7 @@ exports.getDayWiseAttendance = async ({ employeeId, search, startDate, endDate, 
       ea.visit_location,
       ea.travel_mode, ea.work_type, ea.field_work_type, ea.vehicle_type, ea.leave_reason,
       ea.beat_id, ea.beat_scope, bt.name AS beat_name, -- NEW — beat chosen at attendance
+      ea.id AS attendance_id, ea.location_off_count, -- NEW (Admin attendance edit)
       u.id AS employee_id,
       u.name AS employee_name
     FROM emp_attendance ea

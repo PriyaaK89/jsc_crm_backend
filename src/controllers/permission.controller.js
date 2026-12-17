@@ -22,6 +22,8 @@ const ADMIN_ONLY_CODES = new Set([
   "MANAGE_INCENTIVE_ADJUSTMENTS",
   "RESOLVE_INCENTIVE_DISPUTES",
   "MANAGE_INCENTIVE_REWARDS",
+  // NEW (Admin attendance edit): changes attendance and daily salary
+  "EDIT_EMP_ATTENDANCE",
 ]);
 
 const handle = (fn) => async (req, res) => {

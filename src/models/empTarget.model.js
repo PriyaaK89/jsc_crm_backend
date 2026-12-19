@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { newDistributorOwnerSql } = require("../utils/ledgerOwner"); // NEW (Dec 2026)
 
 // Shared SELECT for list + single. Dates are formatted in SQL to avoid timezone shifts.
 const TARGET_SELECT = `
@@ -151,14 +152,17 @@ const calculateAchievement = async (target) => {
   }
 
   // ---------- NEW_DISTRIBUTOR: new Sundry Debtors ledgers ----------
+  // CHANGED (Dec 2026): counted for the employee the ledger was CREATED for, so a reassigned
+  // ledger is not a new distributor for the employee who received it.
   if (target_type === "NEW_DISTRIBUTOR") {
+    const owner = await newDistributorOwnerSql("l");
     const [rows] = await db.query(
       `
       SELECT COUNT(*) AS achieved
       FROM ledgers l
       INNER JOIN account_groups ag ON ag.id = l.group_id
       WHERE ag.group_name = 'Sundry Debtors'
-        AND l.employee_under = ?
+        AND ${owner} = ?
         AND l.created_at >= ?
         AND l.created_at < DATE_ADD(?, INTERVAL 1 DAY)
       `,

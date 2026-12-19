@@ -10,6 +10,8 @@ const c = require("../controllers/beatPlan.controller");
 const r = require("../controllers/beatReport.controller");
 const h = require("../controllers/beatHistory.controller");
 const ba = require("../controllers/beatAttendance.controller");
+// NEW (Package C): beat permissions (VIEW_BEATS / CREATE_BEAT / EDIT_BEAT / MANAGE_BEATS)
+const { BEAT_CODES: BC } = require("../utils/beatAccess");
 
 router.use(authMiddleware);
 
@@ -17,15 +19,20 @@ router.use(authMiddleware);
 router.get("/beats/my", PM.requireFeature(APK.BEAT_PLAN), c.getMyBeats); //            beats assigned to me
 router.post("/beats/location", PM.requireFeature(APK.BEAT_PLAN), c.addLocation); //    "+ ADD & SELECT LOCATION"
 
-// ---------- beats: manager (Manage Beats screen) ----------
+// ---------- beats: Manage Beats screen ----------
 //  ⚠ fixed paths (/managed, /team, /parties) must stay ABOVE "/beats/:id"
-router.get("/team", c.getTeam); //                   is_manager + team members
-router.get("/parties", c.searchParties); //          party picker
-router.get("/beats/managed", c.listManagedBeats); // beats of my team
-router.post("/beats", PM.requireFeature(APK.BEAT_PLAN), c.createBeat); //              create + assign
+//  NEW (Package C): the controller checks the beat permissions on every call (Admin / Super Admin
+//  pass); a holder of CREATE_BEAT / EDIT_BEAT / MANAGE_BEATS also passes the APK feature gate.
+router.get("/team", c.getTeam); //                   is_manager + team members + beat permissions
+router.get("/parties", c.searchParties); //          party picker (tehsil_ids= for area beats)
+router.get("/beats/managed", c.listManagedBeats); // beats of my team (Admin: all)
+router.post("/beats", PM.requireFeature(APK.BEAT_PLAN, [BC.CREATE, BC.MANAGE]), c.createBeat); //              create + assign
 router.get("/beats/:id", c.getManagedBeat); //       one beat with parties
-router.put("/beats/:id", PM.requireFeature(APK.BEAT_PLAN), c.updateBeat); //           edit / reassign
-router.post("/beats/:id/status", PM.requireFeature(APK.BEAT_PLAN), c.setBeatStatus); // activate / deactivate
+router.put("/beats/:id", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.updateBeat); //           edit / reassign
+router.post("/beats/:id/status", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.setBeatStatus); // activate / deactivate
+// NEW (Package C): area beat — the assigned employee adds parties of the beat's tehsils directly
+router.get("/beats/:id/area-parties", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.getAreaParties);
+router.post("/beats/:id/parties", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.addAreaParties);
 
 // ---------- Beat Plan home screen ----------
 router.get("/today", c.getToday); //                 today's beat + counts
@@ -39,6 +46,7 @@ router.get("/reports/my-kpis", r.myKpis);
 router.get("/reports/party-coverage", r.partyCoverage);
 router.get("/reports/recovery-priority", r.recoveryPriority);
 router.get("/reports/exceptions", r.exceptions);
+router.get("/reports/unmatched-parties", c.unmatchedAreaParties); // NEW (Package C): parties whose area text matches no tehsil
 
 // ---------- beat change requests ----------
 //  ⚠ fixed paths must stay ABOVE the ":id" route

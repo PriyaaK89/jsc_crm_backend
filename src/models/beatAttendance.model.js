@@ -3,6 +3,7 @@
 // beat_plan_days, beat_notifications. New: emp_attendance.beat_id / beat_scope
 // and the beat_party_requests table (see sql/beat_attendance_party_requests.sql).
 const db = require("../config/db");
+const { todayIST } = require("../utils/istDate"); // NEW (Dec 2026)
 const { sharedBeatPartySql } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
 
 const PARTY_NAME = `COALESCE(NULLIF(c.firm_name, ''), c.name)`;
@@ -120,9 +121,9 @@ const getTodayAttendanceBeat = async (employeeId) => {
             b.name AS beat_name, b.source AS beat_source
      FROM emp_attendance a
      LEFT JOIN beats b ON b.id = a.beat_id
-     WHERE a.employee_id = ? AND a.attendance_date = CURDATE()
+     WHERE a.employee_id = ? AND a.attendance_date = ?
      LIMIT 1`,
-    [employeeId],
+    [employeeId, todayIST()], // CHANGED (Dec 2026): Indian date, same day as the attendance row
   );
   return rows[0] || null;
 };

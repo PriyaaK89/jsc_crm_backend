@@ -4,6 +4,8 @@ const { getHierarchyIds } = require("./rollingUser.controller");
 const visitTargetModel = require("../models/visitTargetTemplate.model");
 const { getUserWithRole } = require("../models/rollingUser.model");
 const { getSubordinates } = require("./rollingUser.controller");
+// NEW (Dec 2026): APK target period filter (Monthly / Quarterly / Half-Yearly / Yearly / assigned)
+const TP = require("../utils/targetPeriodFilter");
 const TARGET_TYPES = ["SALE", "COLLECTION", "NEW_DISTRIBUTOR"];
 const DURATION_MONTHS = { MONTHLY: 1, QUARTERLY: 3, HALF_YEARLY: 6, YEARLY: 12 };
 const ADMIN_ROLES = ["SUPER_ADMIN", "ADMIN"];
@@ -319,21 +321,33 @@ exports.getMyTargets = async (req, res) => {
       return res.status(400).json({ success: false, message: rangeError });
     }
 
-    const rows = await empTargetModel.getTargetsByFilters({
+    // NEW (Dec 2026): duration_type=ASSIGNED -> the targets running today in their assigned
+    // period (shortest one per type). Without duration_type the old behaviour is unchanged.
+    const assigned = String(duration_type || "").toUpperCase() === "ASSIGNED";
+    const period = TP.parsePeriod(duration_type);
+
+    let rows = await empTargetModel.getTargetsByFilters({
       userId: req.user.id,
       targetType: target_type || undefined,
-      durationType: duration_type || undefined,
+      durationType: assigned ? undefined : (duration_type || undefined),
       startDate: start_date || undefined,
       endDate: end_date || undefined
     });
+    if (assigned) rows = TP.pickAssigned(rows);
 
     const targets = rows.map(toTargetItem);
 
-    return res.status(200).json({
+    const body = {
       success: true,
       data: targets,
       summary: buildSummary(targets)
-    });
+    };
+    // NEW (Dec 2026): period shown + the visit target for the same filter (additive fields)
+    if (duration_type && !period.error && !start_date && !end_date) {
+      body.period = TP.describe(period, rows);
+      body.visit = await TP.visitSummary([req.user.id], period);
+    }
+    return res.status(200).json(body);
   } catch (error) {
     console.error("getMyTargets error:", error);
     return res.status(500).json({ success: false, message: "Failed to fetch targets" });
@@ -583,14 +597,18 @@ exports.getMyGroupSummary = async (req, res) => {
     if (levels.length) selected = selected.filter((u) => levels.includes(Number(u.level)));
     if (userIds.length) selected = selected.filter((u) => userIds.includes(u.id));
 
-    const rows = selected.length
+    // NEW (Dec 2026): duration_type=ASSIGNED -> each member's target running today in its
+    // assigned period (shortest per type). Absent duration_type stays MONTHLY as before.
+    const assigned = String(duration_type || "").toUpperCase() === "ASSIGNED";
+    let rows = selected.length
       ? await empTargetModel.getTargetsByFilters({
           userIds: selected.map((u) => u.id),
-          durationType: duration_type || "MONTHLY",
+          durationType: assigned ? undefined : (duration_type || "MONTHLY"),
           startDate: start_date || undefined,
           endDate: end_date || undefined
         })
       : [];
+    if (assigned) rows = TP.pickAssigned(rows);
 
     // ---- aggregate ----
     const summary = {};
@@ -631,10 +649,19 @@ exports.getMyGroupSummary = async (req, res) => {
           : 0;
     });
 
+    // NEW (Dec 2026): period shown + group visit target for the same filter (additive fields)
+    const period = TP.parsePeriod(duration_type || "MONTHLY");
+    const periodInfo = !period.error && !start_date && !end_date ? TP.describe(period, rows) : null;
+    const visit = !period.error && !start_date && !end_date && selected.length
+      ? await TP.visitSummary(selected.map((u) => u.id), period)
+      : null;
+
     return res.status(200).json({
       success: true,
       can_view_team: true,
       duration_type: duration_type || "MONTHLY",
+      period: periodInfo,
+      visit,
       summary,
       members,
       filters: {

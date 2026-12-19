@@ -15,14 +15,23 @@ const getManagers = async (userId) => {
   return managers;
 };
 
-const getSubordinates = async (userId) => {
+// Everyone below userId, deactivated users included (used only to walk the tree)
+const walkSubordinates = async (userId) => {
   let allSubordinates = [];
   const directSubs = await getDirectSubordinates(userId);
   for (const sub of directSubs) {
     allSubordinates.push(sub);
-    const nestedSubs = await getSubordinates(sub.id);
+    const nestedSubs = await walkSubordinates(sub.id);
     allSubordinates = [ ...allSubordinates, ...nestedSubs ]; }
   return allSubordinates;
+};
+
+// CHANGED (Dec 2026): deactivated employees are left out of team lists, group targets, team
+// totals and team performance. The walk still passes through a deactivated manager, so the
+// active people below them stay in the team. (A row without is_active counts as active.)
+const getSubordinates = async (userId) => {
+  const all = await walkSubordinates(userId);
+  return all.filter((u) => u.is_active === undefined || u.is_active === null || Number(u.is_active) === 1);
 };
 
 exports.getManagers = getManagers;

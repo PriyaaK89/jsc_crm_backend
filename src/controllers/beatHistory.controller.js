@@ -2,6 +2,7 @@ const plan = require("../models/beatPlan.model");
 const hist = require("../models/beatHistory.model");
 const rpt = require("../models/beatReport.model"); // NEW — beat chosen at attendance
 const D = require("../utils/beatDates");
+const areaModel = require("../models/beatArea.model"); // NEW (Package C)
 const { HttpError, wrap, ok, toId, clean } = require("../utils/beatHttp");
 
 // Read-only screens: an employee sees himself, a manager sees his team at any
@@ -80,6 +81,9 @@ exports.beats = wrap(async (req, res) => {
   const userId = await resolveTarget(req);
   const beats = await hist.getAssignedBeats(userId);
   const parties = await hist.getPartiesForBeats(beats.map((b) => b.id));
+  // NEW (Package C): tehsils of area beats; the employee himself may add their parties directly
+  const areaMap = await areaModel.getAreasForBeats(beats.map((b) => b.id));
+  const isSelf = Number(userId) === Number(req.user.id);
 
   return ok(res, {
     employee: await loadEmployee(userId),
@@ -98,6 +102,15 @@ exports.beats = wrap(async (req, res) => {
         created_at: b.created_at,
         parties_count: list.length,
         parties: list.map((p) => mapParty(p)),
+        areas: (areaMap.get(Number(b.id)) || []).map((x) => ({
+          district_id: x.district_id,
+          district_name: x.district_name,
+          tehsil_id: x.tehsil_id,
+          tehsil_name: x.tehsil_name,
+        })),
+        is_area_based: (areaMap.get(Number(b.id)) || []).length > 0,
+        can_add_parties:
+          isSelf && !!b.is_active && b.source === "MASTER" && (areaMap.get(Number(b.id)) || []).length > 0,
       };
     }),
   });

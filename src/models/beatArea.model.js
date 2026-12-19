@@ -1,0 +1,338 @@
+// models/beatArea.model.js — NEW (Package C: Area-Based Beat Management, Dec 2026)
+// Tehsils of a beat (table beat_areas, SQL C1) and the parties that lie in them.
+//
+// Where a party is:
+//   distributor            -> its ledger's tehsil_id (ledgers.tehsil_id, the geo master id): exact.
+//                             A distributor ledger without tehsil_id falls back to the name rule.
+//   retailer / farmer      -> customers keep only free text (district, area, town). The party is in
+//                             Tehsil T of District D when, ignoring case, spaces, "-" and ".",
+//                             customers.district = D's name AND (customers.area or customers.town) = T's name.
+// Parties that match no Tehsil of their District are listed by unmatchedParties() (read-only report),
+// so the office can correct their district / area text.
+//
+// Everything checks the schema first: before SQL C1 is run, area features answer "not installed"
+// and every classic beat keeps working exactly as before.
+const db = require("../config/db");
+const plan = require("./beatPlan.model");
+
+// ------------------------------------------------------------------ schema probe
+// A found table / column is remembered; a missing one is probed again after 60 s.
+const probes = new Map();
+const probe = async (key, sql) => {
+  const p = probes.get(key);
+  if (p && (p.ok || Date.now() - p.at < 60000)) return p.ok;
+  let ok = false;
+  try {
+    await db.query(sql);
+    ok = true;
+  } catch (e) {
+    ok = false;
+  }
+  probes.set(key, { ok, at: Date.now() });
+  return ok;
+};
+const hasAreaSchema = () => probe("beat_areas", "SELECT id, beat_id, district_id, tehsil_id, sort_order FROM beat_areas LIMIT 0");
+const hasStartEnd = () => probe("beats_start_end", "SELECT start_point, end_point FROM beats LIMIT 0");
+const hasPartyAudit = () => probe("beat_parties_audit", "SELECT added_by, added_at FROM beat_parties LIMIT 0");
+
+// ------------------------------------------------------------------ name matching
+// LOWER + remove spaces, "-" and "." (MySQL and SQLite both have LOWER / REPLACE / TRIM / COALESCE)
+const NORM = (expr) =>
+  `LOWER(REPLACE(REPLACE(REPLACE(TRIM(COALESCE(${expr}, '')), ' ', ''), '-', ''), '.', ''))`;
+const normText = (s) => String(s || "").trim().toLowerCase().replace(/[\s.-]+/g, "");
+
+// a customer c (with its distributor ledger dl LEFT JOINed) lies in one of the Tehsils "IN (?)"
+const AREA_MATCH = `EXISTS (
+  SELECT 1 FROM geo_tehsils gt
+  JOIN geo_districts gd ON gd.id = gt.district_id
+  WHERE gt.id IN (?) AND (
+        (c.type = 'distributor' AND dl.tehsil_id = gt.id)
+     OR ((c.type <> 'distributor' OR dl.id IS NULL OR dl.tehsil_id IS NULL)
+         AND ${NORM("gt.tehsil_name")} <> ''
+         AND ${NORM("c.district")} = ${NORM("gd.district_name_english")}
+         AND (${NORM("c.area")} = ${NORM("gt.tehsil_name")} OR ${NORM("c.town")} = ${NORM("gt.tehsil_name")}))
+  ))`;
+
+// ------------------------------------------------------------------ areas of beats
+// [{ district_id, tehsil_id }] -> validated rows with names, in the given order.
+// Throws { status: 400 } on unknown ids or a Tehsil that is not in the given District.
+const resolveAreas = async (areas) => {
+  if (!areas.length) return [];
+  const tehsilIds = [...new Set(areas.map((a) => a.tehsil_id))];
+  const [rows] = await db.query(
+    `SELECT t.id AS tehsil_id, t.tehsil_name, t.district_id, d.district_name_english AS district_name
+     FROM geo_tehsils t
+     JOIN geo_districts d ON d.id = t.district_id
+     WHERE t.id IN (?)`,
+    [tehsilIds],
+  );
+  const byId = new Map(rows.map((r) => [Number(r.tehsil_id), r]));
+  const seen = new Set();
+  const out = [];
+  for (const a of areas) {
+    const r = byId.get(a.tehsil_id);
+    if (!r) throw Object.assign(new Error(`Tehsil ${a.tehsil_id} not found`), { status: 400 });
+    if (a.district_id && Number(r.district_id) !== a.district_id) {
+      throw Object.assign(new Error(`${r.tehsil_name} is not in the selected district`), { status: 400 });
+    }
+    if (seen.has(a.tehsil_id)) continue;
+    seen.add(a.tehsil_id);
+    out.push({
+      district_id: Number(r.district_id),
+      district_name: r.district_name || "",
+      tehsil_id: Number(r.tehsil_id),
+      tehsil_name: r.tehsil_name || "",
+    });
+  }
+  return out;
+};
+
+// Map beatId -> [{ district_id, district_name, tehsil_id, tehsil_name, sort_order }]
+const getAreasForBeats = async (beatIds) => {
+  const map = new Map();
+  if (!beatIds.length || !(await hasAreaSchema())) return map;
+  const [rows] = await db.query(
+    `SELECT ba.beat_id, ba.district_id, ba.tehsil_id, ba.sort_order,
+            d.district_name_english AS district_name, t.tehsil_name
+     FROM beat_areas ba
+     LEFT JOIN geo_districts d ON d.id = ba.district_id
+     LEFT JOIN geo_tehsils t ON t.id = ba.tehsil_id
+     WHERE ba.beat_id IN (?)
+     ORDER BY ba.beat_id ASC, ba.sort_order ASC, ba.id ASC`,
+    [beatIds],
+  );
+  for (const r of rows) {
+    const id = Number(r.beat_id);
+    if (!map.has(id)) map.set(id, []);
+    map.get(id).push({
+      district_id: Number(r.district_id),
+      district_name: r.district_name || "",
+      tehsil_id: Number(r.tehsil_id),
+      tehsil_name: r.tehsil_name || "",
+      sort_order: Number(r.sort_order) || 0,
+    });
+  }
+  return map;
+};
+
+const getAreas = async (beatId) => (await getAreasForBeats([beatId])).get(Number(beatId)) || [];
+
+// replaces the Tehsils of a beat inside the caller's transaction (conn)
+const replaceAreas = async (conn, beatId, areas, userId) => {
+  await conn.query("DELETE FROM beat_areas WHERE beat_id = ?", [beatId]);
+  for (let i = 0; i < areas.length; i++) {
+    await conn.query(
+      `INSERT INTO beat_areas (beat_id, district_id, tehsil_id, sort_order, created_by)
+       VALUES (?, ?, ?, ?, ?)`,
+      [beatId, areas[i].district_id, areas[i].tehsil_id, i + 1, userId || null],
+    );
+  }
+};
+
+// start / end point (beats.start_point, beats.end_point) inside the caller's transaction
+const saveStartEnd = async (conn, beatId, { startPoint, endPoint }) => {
+  await conn.query("UPDATE beats SET start_point = ?, end_point = ? WHERE id = ?", [
+    startPoint || null,
+    endPoint || null,
+    beatId,
+  ]);
+};
+
+const getStartEnd = async (beatIds) => {
+  const map = new Map();
+  if (!beatIds.length || !(await hasStartEnd())) return map;
+  const [rows] = await db.query("SELECT id, start_point, end_point FROM beats WHERE id IN (?)", [beatIds]);
+  for (const r of rows) map.set(Number(r.id), { start_point: r.start_point || "", end_point: r.end_point || "" });
+  return map;
+};
+
+// ------------------------------------------------------------------ parties in areas
+const typeFilter = (type, where, params) => {
+  if (["distributor", "retailer", "farmer"].includes(type)) {
+    where.push("c.type = ?");
+    params.push(type);
+  }
+};
+const searchFilter = (search, where, params) => {
+  if (!search) return;
+  where.push(`(c.name LIKE ? OR c.firm_name LIKE ? OR c.contact_number LIKE ?
+     OR c.area LIKE ? OR c.town LIKE ? OR c.district LIKE ?)`);
+  const s = `%${search}%`;
+  params.push(s, s, s, s, s, s);
+};
+
+// parties lying in these Tehsils (any owner) — the area beat party picker
+const searchAreaParties = async ({ tehsilIds, search, type, limit, offset }) => {
+  if (!tehsilIds.length) return { rows: [], total: 0 };
+  const where = [AREA_MATCH];
+  const params = [tehsilIds];
+  typeFilter(type, where, params);
+  searchFilter(search, where, params);
+  const [rows] = await db.query(
+    `SELECT c.id, c.type, ${plan.PARTY_NAME} AS display_name, c.name AS person,
+            c.area, c.town, c.district, c.contact_number AS contact,
+            eu.name AS owner_name
+     ${plan.PARTY_FROM}
+     WHERE ${where.join(" AND ")}
+     ORDER BY display_name ASC
+     LIMIT ? OFFSET ?`,
+    [...params, Number(limit), Number(offset)],
+  );
+  const [[countRow]] = await db.query(
+    `SELECT COUNT(*) AS total ${plan.PARTY_FROM} WHERE ${where.join(" AND ")}`,
+    params,
+  );
+  return { rows, total: Number(countRow.total) || 0 };
+};
+
+// how many of these parties lie in the Tehsils (all of them must)
+const countPartiesInAreas = async (partyIds, tehsilIds) => {
+  if (!partyIds.length) return 0;
+  if (!tehsilIds.length) return 0;
+  const [[row]] = await db.query(
+    `SELECT COUNT(*) AS c ${plan.PARTY_FROM} WHERE c.id IN (?) AND ${AREA_MATCH}`,
+    [partyIds, tehsilIds],
+  );
+  return Number(row.c) || 0;
+};
+
+// the ones that do NOT lie in the Tehsils (for a clear error message)
+const partiesOutsideAreas = async (partyIds, tehsilIds) => {
+  if (!partyIds.length) return [];
+  const [rows] = await db.query(
+    `SELECT c.id, ${plan.PARTY_NAME} AS name ${plan.PARTY_FROM}
+     WHERE c.id IN (?) AND NOT ${AREA_MATCH}`,
+    [partyIds, tehsilIds.length ? tehsilIds : [0]],
+  );
+  return rows;
+};
+
+// ------------------------------------------------------------------ adding parties
+// Appends parties to a beat (never removes). Skips ones already in it. Returns the ids added.
+const appendParties = async (beatId, partyIds, addedBy) => {
+  const audit = await hasPartyAudit();
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [existing] = await conn.query("SELECT customer_id FROM beat_parties WHERE beat_id = ?", [beatId]);
+    const have = new Set(existing.map((r) => Number(r.customer_id)));
+    const [[seq]] = await conn.query(
+      "SELECT COALESCE(MAX(sequence_no), 0) AS last_no FROM beat_parties WHERE beat_id = ?",
+      [beatId],
+    );
+    let next = Number(seq.last_no) || 0;
+    const added = [];
+    for (const id of partyIds) {
+      if (have.has(id)) continue;
+      next += 1;
+      if (audit) {
+        await conn.query(
+          `INSERT INTO beat_parties (beat_id, customer_id, ledger_id, sequence_no, added_by, added_at)
+           SELECT ?, c.id, c.distributor_ledger_id, ?, ?, NOW() FROM customers c WHERE c.id = ?`,
+          [beatId, next, addedBy, id],
+        );
+      } else {
+        await conn.query(
+          `INSERT INTO beat_parties (beat_id, customer_id, ledger_id, sequence_no)
+           SELECT ?, c.id, c.distributor_ledger_id, ? FROM customers c WHERE c.id = ?`,
+          [beatId, next, id],
+        );
+      }
+      have.add(id);
+      added.push(id);
+    }
+    await conn.commit();
+    return added;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+};
+
+// Map customerId -> { added_by, added_by_name, added_at } for one beat
+const getPartyAudit = async (beatId) => {
+  const map = new Map();
+  if (!(await hasPartyAudit())) return map;
+  const [rows] = await db.query(
+    `SELECT bp.customer_id, bp.added_by, u.name AS added_by_name,
+            DATE_FORMAT(bp.added_at, '%Y-%m-%d %H:%i:%s') AS added_at
+     FROM beat_parties bp
+     LEFT JOIN users u ON u.id = bp.added_by
+     WHERE bp.beat_id = ?`,
+    [beatId],
+  );
+  for (const r of rows) {
+    map.set(Number(r.customer_id), {
+      added_by: r.added_by == null ? null : Number(r.added_by),
+      added_by_name: r.added_by_name || "",
+      added_at: r.added_at || null,
+    });
+  }
+  return map;
+};
+
+// ------------------------------------------------------------------ report
+// Parties of one District whose area / town text matches none of its Tehsils (and distributors of
+// that District whose ledger has no tehsil_id and no name match). scopeIds = null -> everybody.
+const unmatchedParties = async ({ districtId, scopeIds, limit, offset }) => {
+  const [[district]] = await db.query(
+    "SELECT id, district_name_english AS name FROM geo_districts WHERE id = ?",
+    [districtId],
+  );
+  if (!district) return null;
+  const where = [
+    `(${NORM("c.district")} = ? OR (c.type = 'distributor' AND dl.district_id = ?))`,
+    `NOT (c.type = 'distributor' AND dl.tehsil_id IS NOT NULL)`,
+    `NOT EXISTS (SELECT 1 FROM geo_tehsils gt WHERE gt.district_id = ?
+                   AND ${NORM("gt.tehsil_name")} <> ''
+                   AND (${NORM("c.area")} = ${NORM("gt.tehsil_name")} OR ${NORM("c.town")} = ${NORM("gt.tehsil_name")}))`,
+  ];
+  const params = [normText(district.name), districtId, districtId];
+  if (scopeIds) {
+    where.push(plan.PARTY_SCOPE);
+    params.push(...plan.scopeParams(scopeIds));
+  }
+  const [rows] = await db.query(
+    `SELECT c.id, c.type, ${plan.PARTY_NAME} AS display_name, c.name AS person,
+            c.area, c.town, c.district, c.contact_number AS contact, eu.name AS owner_name
+     ${plan.PARTY_FROM}
+     WHERE ${where.join(" AND ")}
+     ORDER BY c.type ASC, display_name ASC
+     LIMIT ? OFFSET ?`,
+    [...params, Number(limit), Number(offset)],
+  );
+  const [[countRow]] = await db.query(
+    `SELECT COUNT(*) AS total ${plan.PARTY_FROM} WHERE ${where.join(" AND ")}`,
+    params,
+  );
+  return { district: { id: Number(district.id), name: district.name }, rows, total: Number(countRow.total) || 0 };
+};
+
+// every active user id (Admin assigns beats to anybody)
+const getAllActiveUserIds = async () => {
+  const [rows] = await db.query("SELECT id FROM users WHERE is_active = 1");
+  return rows.map((r) => Number(r.id));
+};
+
+module.exports = {
+  hasAreaSchema,
+  hasStartEnd,
+  hasPartyAudit,
+  normText,
+  AREA_MATCH,
+  resolveAreas,
+  getAreasForBeats,
+  getAreas,
+  replaceAreas,
+  saveStartEnd,
+  getStartEnd,
+  searchAreaParties,
+  countPartiesInAreas,
+  partiesOutsideAreas,
+  appendParties,
+  getPartyAudit,
+  unmatchedParties,
+  getAllActiveUserIds,
+};

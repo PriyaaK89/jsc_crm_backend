@@ -3,6 +3,8 @@ const rpt = require("../models/beatReport.model");
 const hist = require("../models/beatHistory.model");
 const D = require("../utils/beatDates");
 const Leave = require("../models/leaveRequest.model");
+const areaModel = require("../models/beatArea.model"); // NEW (Package C)
+const beatAccess = require("../utils/beatAccess"); // NEW (Package C)
 
 // ------------------------------------------------------------------
 //  RULES (change here if your company policy changes)
@@ -323,14 +325,24 @@ exports.addLocation = wrap(async (req, res) => {
 });
 
 // ------------------------------------------------------------------
-//  MANAGE BEATS  (manager side)
+//  MANAGE BEATS  (Package C, Dec 2026: permission based + area based)
 // ------------------------------------------------------------------
-const requireManager = async (me) => {
-  const reports = await model.getDirectSubordinates(me);
-  if (!reports.length) {
-    throw new HttpError(403, "Only managers can manage beats");
-  }
-};
+// Access (utils/beatAccess.js, checked here for every request):
+//   Admin / Super Admin                    -> every beat, any employee
+//   VIEW_BEATS / CREATE_BEAT / EDIT_BEAT   -> beats of the own team (user + everybody below him)
+//   MANAGE_BEATS                           -> all three
+// A beat may carry Tehsils (beat_areas, several Districts). Its parties must then lie in those
+// Tehsils (models/beatArea.model.js); parties are optional. A beat without Tehsils is a classic
+// beat and keeps the old rule (parties of the manager's team, at least one party).
+// The weekly plan submission / approval workflow is not touched by any of this.
+
+const makeErr = (status, message) => new HttpError(status, message);
+
+// Admin: every active user; others: the own team (includes the user)
+const beatScope = async (me, access) => ({
+  all: !!access.isAdmin,
+  team: access.isAdmin ? await areaModel.getAllActiveUserIds() : await model.getSubordinateIds(me),
+});
 
 const parseBeatBody = (body) => {
   const name = clean(body.name, 150);
@@ -349,38 +361,86 @@ const parsePartyIds = (value) => {
   return [...new Set(value.map((p) => toId(p, "party id")))];
 };
 
-// parties must belong to the manager's team and may sit in only ONE active beat.
-// assignedUserId = employee of the beat: a distributor whose ledger has several employees may
-// also sit in the beats of the other employees assigned to that ledger (one beat per employee).
-const validateParties = async (partyIds, teamIds, excludeBeatId, assignedUserId = null) => {
-  if (!partyIds.length) return;
-
-  const inTeam = await model.countPartiesInScope(partyIds, teamIds);
-  if (inTeam !== partyIds.length) {
-    throw new HttpError(400, "Some parties do not belong to your team");
+// areas: [{ district_id, tehsil_id }] -> validated list; null when the field is missing (= keep)
+const parseAreas = async (value) => {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value)) throw new HttpError(400, "areas must be a list");
+  if (value.length > 60) throw new HttpError(400, "A beat can have at most 60 tehsils");
+  const list = value.map((a) => ({
+    district_id: a && a.district_id ? toId(a.district_id, "district_id") : null,
+    tehsil_id: toId(a && a.tehsil_id, "tehsil_id"),
+  }));
+  if (list.length && !(await areaModel.hasAreaSchema())) {
+    throw new HttpError(409, "Area-based beats are not installed yet. Please run SQL C1 first.");
   }
-
-  const conflicts = await model.findPartyConflicts(partyIds, excludeBeatId, assignedUserId);
-  if (conflicts.length) {
-    const c = conflicts[0];
-    const more = conflicts.length > 1 ? ` (and ${conflicts.length - 1} more)` : "";
-    throw new HttpError(
-      409,
-      `${c.party_name} is already in beat "${c.beat_name}"${more}`,
-    );
+  try {
+    return await areaModel.resolveAreas(list);
+  } catch (e) {
+    if (e.status) throw new HttpError(e.status, e.message);
+    throw e;
   }
 };
 
-const loadManagedBeat = async (me, beatId) => {
+// start / end point of the route (free text, like Market / Area)
+const parseStartEnd = (body) => ({
+  startPoint: clean(body.start_point, 150),
+  endPoint: clean(body.end_point, 150),
+});
+const wantsStartEnd = (body) => body.start_point !== undefined || body.end_point !== undefined;
+
+// text columns kept filled for every older screen / report that reads beats.district / market_area
+const areaText = (areas, base) => {
+  if (!areas || !areas.length) return base;
+  const districts = [...new Set(areas.map((a) => a.district_name).filter(Boolean))].join(", ");
+  const tehsils = areas.map((a) => a.tehsil_name).filter(Boolean).join(", ");
+  return {
+    ...base,
+    district: base.district || clean(districts, 100),
+    marketArea: base.marketArea || clean(tehsils, 150),
+  };
+};
+
+const conflictError = (conflicts) => {
+  const c = conflicts[0];
+  const more = conflicts.length > 1 ? ` (and ${conflicts.length - 1} more)` : "";
+  return new HttpError(409, `${c.party_name} is already in beat "${c.beat_name}"${more}`);
+};
+
+// Classic beat: parties of the manager's team (Admin: any party). Area beat: parties lying in its
+// Tehsils. In both cases a party may sit in only ONE active beat (shared distributors excepted).
+const validateParties = async (partyIds, scope, excludeBeatId, assignedUserId = null, areas = null) => {
+  if (!partyIds.length) return;
+
+  if (areas && areas.length) {
+    const tehsilIds = areas.map((a) => a.tehsil_id);
+    const inArea = await areaModel.countPartiesInAreas(partyIds, tehsilIds);
+    if (inArea !== partyIds.length) {
+      const outside = await areaModel.partiesOutsideAreas(partyIds, tehsilIds);
+      const first = outside[0] ? outside[0].name : "Some parties";
+      const more = outside.length > 1 ? ` (and ${outside.length - 1} more)` : "";
+      throw new HttpError(400, `${first}${more} ${outside.length > 1 ? "are" : "is"} not in the selected tehsils`);
+    }
+  } else if (!scope.all) {
+    const inTeam = await model.countPartiesInScope(partyIds, scope.team);
+    if (inTeam !== partyIds.length) {
+      throw new HttpError(400, "Some parties do not belong to your team");
+    }
+  }
+
+  const conflicts = await model.findPartyConflicts(partyIds, excludeBeatId, assignedUserId);
+  if (conflicts.length) throw conflictError(conflicts);
+};
+
+const loadManagedBeat = async (me, beatId, access) => {
   const beat = await model.getBeatById(beatId);
   if (!beat || beat.source !== "MASTER") {
     throw new HttpError(404, "Beat not found");
   }
-  const team = await model.getSubordinateIds(me);
-  if (beat.created_by !== me && !team.includes(beat.assigned_user_id)) {
+  const scope = await beatScope(me, access);
+  if (!scope.all && beat.created_by !== me && !scope.team.includes(beat.assigned_user_id)) {
     throw new HttpError(403, "This beat is not in your team");
   }
-  return { beat, team };
+  return { beat, team: scope.team, scope };
 };
 
 // a beat that is used in a plan waiting for approval cannot be moved / switched off
@@ -395,7 +455,7 @@ const guardPendingUses = async (beatId, today) => {
 };
 
 // a party is a CUSTOMER row: distributor / retailer / farmer
-const partyRow = (p, beatInfo) => ({
+const partyRow = (p, beatInfo, audit = null) => ({
   id: p.id,
   type: p.type || "",
   name: p.display_name || p.name || "",
@@ -405,9 +465,21 @@ const partyRow = (p, beatInfo) => ({
   owner_name: p.owner_name || "",
   in_beat_id: beatInfo ? beatInfo.beat_id : null,
   in_beat_name: beatInfo ? beatInfo.beat_name : "",
+  // NEW (Package C): who put the party in the beat (null for parties added before SQL C1)
+  ...(audit
+    ? { added_by: audit.added_by, added_by_name: audit.added_by_name, added_at: audit.added_at }
+    : {}),
 });
 
-const mapBeat = (b, parties = null) => ({
+const mapAreas = (areas) =>
+  (areas || []).map((a) => ({
+    district_id: a.district_id,
+    district_name: a.district_name,
+    tehsil_id: a.tehsil_id,
+    tehsil_name: a.tehsil_name,
+  }));
+
+const mapBeat = (b, parties = null, extra = {}) => ({
   id: b.id,
   name: b.name,
   market_area: b.market_area || "",
@@ -419,25 +491,51 @@ const mapBeat = (b, parties = null) => ({
   assigned_role: b.assigned_role || "",
   created_by_name: b.created_by_name || "",
   is_active: !!b.is_active,
-  ...(parties ? { parties: parties.map((p) => partyRow(p, null)) } : {}),
+  // NEW (Package C)
+  areas: mapAreas(extra.areas),
+  is_area_based: !!(extra.areas && extra.areas.length),
+  start_point: (extra.startEnd && extra.startEnd.start_point) || "",
+  end_point: (extra.startEnd && extra.startEnd.end_point) || "",
+  ...(parties ? { parties } : {}),
 });
 
 const beatPayload = async (beatId) => {
-  const beat = await model.getBeatById(beatId);
-  const parties = await model.getBeatParties(beatId);
-  return mapBeat(beat, parties);
+  const [beat, parties, areaMap, startEnd, audit] = await Promise.all([
+    model.getBeatById(beatId),
+    model.getBeatParties(beatId),
+    areaModel.getAreasForBeats([beatId]),
+    areaModel.getStartEnd([beatId]),
+    areaModel.getPartyAudit(beatId),
+  ]);
+  return mapBeat(
+    beat,
+    parties.map((p) => partyRow(p, null, audit.get(Number(p.id)) || { added_by: null, added_by_name: "", added_at: null })),
+    { areas: areaMap.get(Number(beatId)) || [], startEnd: startEnd.get(Number(beatId)) },
+  );
 };
 
 // GET /team   -> is the user a manager + the people he can assign beats to
+// NEW (Package C): + can_manage_beats / beat_permissions (what Manage Beats may show).
+// Admin, and a user with beat permissions but no reports, get the people they may assign to.
 exports.getTeam = wrap(async (req, res) => {
   const me = req.user.id;
-  const isAdmin = ["ADMIN", "SUPER_ADMIN"].includes(req.user.role);
+  const access = await beatAccess.getBeatAccess(me);
+  const isAdmin = access.isAdmin || ["ADMIN", "SUPER_ADMIN"].includes(req.user.role);
+  const beatInfo = {
+    can_manage_beats: !!access.view,
+    beat_permissions: beatAccess.beatPermissionsPayload(access),
+    area_beats_installed: await areaModel.hasAreaSchema(),
+  };
   const reports = await model.getDirectSubordinates(me);
-  if (!reports.length) {
-    return ok(res, { is_manager: false, is_admin: isAdmin, members: [] });
-  }
+  const isManager = reports.length > 0;
 
-  const ids = await model.getSubordinateIds(me); // includes the manager
+  let ids = [];
+  if (access.isAdmin && (access.create || access.edit)) ids = await areaModel.getAllActiveUserIds();
+  else if (isManager || access.create || access.edit) ids = await model.getSubordinateIds(me); // includes the manager
+
+  if (!isManager && !ids.length) {
+    return ok(res, { is_manager: false, is_admin: isAdmin, members: [], ...beatInfo });
+  }
   const rows = await model.getUsersByIds(ids);
   const members = rows.map((u) => ({
     id: u.id,
@@ -445,13 +543,13 @@ exports.getTeam = wrap(async (req, res) => {
     job_role: u.job_role || "",
     is_self: u.id === me,
   }));
-  return ok(res, { is_manager: true, is_admin: isAdmin, members });
+  return ok(res, { is_manager: isManager, is_admin: isAdmin, members, ...beatInfo });
 });
 
 // GET /beats/managed?status=active|inactive|all&assigned_user_id=&search=
 exports.listManagedBeats = wrap(async (req, res) => {
   const me = req.user.id;
-  await requireManager(me);
+  const access = await beatAccess.requireBeatAccess(me, "view", makeErr);
 
   const status = ["active", "inactive", "all"].includes(req.query.status)
     ? req.query.status
@@ -460,45 +558,59 @@ exports.listManagedBeats = wrap(async (req, res) => {
     ? toId(req.query.assigned_user_id, "assigned_user_id")
     : null;
 
-  const team = await model.getSubordinateIds(me);
+  const scope = await beatScope(me, access);
   const rows = await model.listManagedBeats({
-    teamIds: team,
+    teamIds: scope.team,
     createdBy: me,
     status,
     assignedUserId,
     search: clean(req.query.search, 100),
+    allBeats: scope.all,
   });
-  return ok(res, rows.map((b) => mapBeat(b)));
+  const ids = rows.map((b) => b.id);
+  const [areaMap, startEnd] = await Promise.all([areaModel.getAreasForBeats(ids), areaModel.getStartEnd(ids)]);
+  return ok(
+    res,
+    rows.map((b) => mapBeat(b, null, { areas: areaMap.get(Number(b.id)) || [], startEnd: startEnd.get(Number(b.id)) })),
+  );
 });
 
-// GET /beats/:id   -> one beat with its parties
+// GET /beats/:id   -> one beat with its parties (Admin: any beat, with who added each party)
 exports.getManagedBeat = wrap(async (req, res) => {
   const me = req.user.id;
-  await requireManager(me);
+  const access = await beatAccess.requireBeatAccess(me, "view", makeErr);
   const beatId = toId(req.params.id, "beat id");
-  await loadManagedBeat(me, beatId);
+  await loadManagedBeat(me, beatId, access);
   return ok(res, await beatPayload(beatId));
 });
 
-// POST /beats   body: { name, market_area, district, total_km,
-//                       assigned_user_id, party_ids: [] }
+// POST /beats   body: { name, market_area, district, total_km, assigned_user_id,
+//                       party_ids: [] (optional), areas: [{ district_id, tehsil_id }] (optional),
+//                       start_point, end_point }
 exports.createBeat = wrap(async (req, res) => {
   const me = req.user.id;
-  await requireManager(me);
+  const access = await beatAccess.requireBeatAccess(me, "create", makeErr);
 
-  const base = parseBeatBody(req.body);
-  const team = await model.getSubordinateIds(me);
+  const areas = (await parseAreas(req.body.areas)) || [];
+  const base = areaText(areas, parseBeatBody(req.body));
+  const scope = await beatScope(me, access);
 
   const assignedUserId = req.body.assigned_user_id
     ? toId(req.body.assigned_user_id, "assigned_user_id")
     : me;
-  if (!team.includes(assignedUserId)) {
+  if (!scope.team.includes(assignedUserId)) {
     throw new HttpError(403, "You can assign beats only to your own team");
   }
 
   const partyIds = parsePartyIds(req.body.party_ids) || [];
-  if (!partyIds.length) throw new HttpError(400, "Select at least one party");
-  await validateParties(partyIds, team, null, assignedUserId);
+  // parties are optional; a beat needs at least its tehsils or one party
+  if (!partyIds.length && !areas.length) {
+    throw new HttpError(400, "Select the tehsils of the beat or at least one party");
+  }
+  await validateParties(partyIds, scope, null, assignedUserId, areas);
+
+  const startEnd = parseStartEnd(req.body);
+  const saveStartEnd = wantsStartEnd(req.body) && (await areaModel.hasStartEnd());
 
   const id = await model.createBeat({
     ...base,
@@ -506,40 +618,50 @@ exports.createBeat = wrap(async (req, res) => {
     source: "MASTER",
     createdBy: me,
     partyIds,
+    inTx: async (conn, beatId) => {
+      if (areas.length) await areaModel.replaceAreas(conn, beatId, areas, me);
+      if (saveStartEnd) await areaModel.saveStartEnd(conn, beatId, startEnd);
+    },
   });
 
   return ok(res, await beatPayload(id), "Beat created", 201);
 });
 
-// PUT /beats/:id   same body as create. Also used to REASSIGN (change assigned_user_id)
+// PUT /beats/:id   same body as create. Also used to REASSIGN (change assigned_user_id).
+// areas missing = keep the beat's tehsils; areas [] = make it a classic beat again.
 exports.updateBeat = wrap(async (req, res) => {
   const me = req.user.id;
-  await requireManager(me);
+  const access = await beatAccess.requireBeatAccess(me, "edit", makeErr);
   const beatId = toId(req.params.id, "beat id");
-  const { beat, team } = await loadManagedBeat(me, beatId);
+  const { beat, scope } = await loadManagedBeat(me, beatId, access);
 
-  const base = parseBeatBody(req.body);
+  const newAreas = await parseAreas(req.body.areas);
+  const areas = newAreas === null ? await areaModel.getAreas(beatId) : newAreas;
+  const base = areaText(areas, parseBeatBody(req.body));
 
   const assignedUserId = req.body.assigned_user_id
     ? toId(req.body.assigned_user_id, "assigned_user_id")
     : beat.assigned_user_id;
-  if (!team.includes(assignedUserId)) {
+  if (!scope.team.includes(assignedUserId)) {
     throw new HttpError(403, "You can assign beats only to your own team");
   }
 
   const partyIds = parsePartyIds(req.body.party_ids);
   if (partyIds) {
-    if (!partyIds.length) throw new HttpError(400, "Select at least one party");
-    await validateParties(partyIds, team, beatId, assignedUserId);
-  } else if (assignedUserId !== beat.assigned_user_id) {
-    // reassigned with the same parties: a shared distributor must not end up twice for the new employee
-    // (only the beat-conflict check; the parties themselves are unchanged)
+    if (!partyIds.length && !areas.length) {
+      throw new HttpError(400, "Select the tehsils of the beat or at least one party");
+    }
+    await validateParties(partyIds, scope, beatId, assignedUserId, areas);
+  } else {
     const existing = await model.getBeatParties(beatId);
-    const conflicts = await model.findPartyConflicts(existing.map((p) => p.id), beatId, assignedUserId);
-    if (conflicts.length) {
-      const c = conflicts[0];
-      const more = conflicts.length > 1 ? ` (and ${conflicts.length - 1} more)` : "";
-      throw new HttpError(409, `${c.party_name} is already in beat "${c.beat_name}"${more}`);
+    const ids = existing.map((p) => p.id);
+    if (newAreas !== null && newAreas.length && ids.length) {
+      // tehsils changed, parties kept: they must still lie in the new tehsils
+      await validateParties(ids, scope, beatId, assignedUserId, areas);
+    } else if (assignedUserId !== beat.assigned_user_id) {
+      // reassigned with the same parties: a shared distributor must not end up twice for the new employee
+      const conflicts = await model.findPartyConflicts(ids, beatId, assignedUserId);
+      if (conflicts.length) throw conflictError(conflicts);
     }
   }
 
@@ -547,7 +669,20 @@ exports.updateBeat = wrap(async (req, res) => {
   const reassigned = assignedUserId !== beat.assigned_user_id;
   if (reassigned) await guardPendingUses(beatId, today);
 
-  await model.updateBeat(beatId, { ...base, assignedUserId, partyIds });
+  const startEnd = parseStartEnd(req.body);
+  const saveStartEnd = wantsStartEnd(req.body) && (await areaModel.hasStartEnd());
+  const saveAreas = newAreas !== null && (await areaModel.hasAreaSchema());
+
+  await model.updateBeat(beatId, {
+    ...base,
+    assignedUserId,
+    partyIds,
+    updatedBy: me,
+    inTx: async (conn, id) => {
+      if (saveAreas) await areaModel.replaceAreas(conn, id, newAreas, me);
+      if (saveStartEnd) await areaModel.saveStartEnd(conn, id, startEnd);
+    },
+  });
 
   let message = "Beat updated";
   if (reassigned) {
@@ -563,9 +698,9 @@ exports.updateBeat = wrap(async (req, res) => {
 // POST /beats/:id/status   body: { is_active: true | false }
 exports.setBeatStatus = wrap(async (req, res) => {
   const me = req.user.id;
-  await requireManager(me);
+  const access = await beatAccess.requireBeatAccess(me, "edit", makeErr);
   const beatId = toId(req.params.id, "beat id");
-  const { beat } = await loadManagedBeat(me, beatId);
+  const { beat, scope } = await loadManagedBeat(me, beatId, access);
 
   if (typeof req.body.is_active !== "boolean") {
     throw new HttpError(400, "is_active must be true or false");
@@ -586,29 +721,35 @@ exports.setBeatStatus = wrap(async (req, res) => {
     );
   }
 
-  // re-activating: its parties must not be sitting in another active beat now
+  // re-activating: its parties must not be sitting in another active beat now (same checks as
+  // before; an area beat checks its tehsils instead of the team)
   const parties = await model.getBeatParties(beatId);
   await validateParties(
     parties.map((p) => p.id),
-    await model.getSubordinateIds(me),
+    scope,
     beatId,
     beat.assigned_user_id,
+    await areaModel.getAreas(beatId),
   );
   await model.setBeatActive(beatId, true);
   return ok(res, await beatPayload(beatId), "Beat activated");
 });
 
-// GET /parties?assigned_user_id=&search=&exclude_beat_id=&limit=&offset=
-//   parties of the manager's team, each flagged if it is already in another beat
+// GET /parties?assigned_user_id=&search=&exclude_beat_id=&limit=&offset=&tehsil_ids=1,2
+//   classic: parties of the manager's team, each flagged if it is already in another beat
+//   tehsil_ids given (area beat): parties lying in those tehsils, any owner
 exports.searchParties = wrap(async (req, res) => {
   const me = req.user.id;
-  await requireManager(me);
-  const team = await model.getSubordinateIds(me);
+  const access = await beatAccess.getBeatAccess(me);
+  if (!access.create && !access.edit) {
+    await beatAccess.requireBeatAccess(me, "create", makeErr);
+  }
+  const scope = await beatScope(me, access);
 
   const ownerId = req.query.assigned_user_id
     ? toId(req.query.assigned_user_id, "assigned_user_id")
     : null;
-  if (ownerId && !team.includes(ownerId)) {
+  if (ownerId && !scope.team.includes(ownerId)) {
     throw new HttpError(403, "That employee is not in your team");
   }
 
@@ -617,15 +758,33 @@ exports.searchParties = wrap(async (req, res) => {
     : null;
   const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 50);
   const offset = Math.max(Number(req.query.offset) || 0, 0);
+  const search = clean(req.query.search, 100);
+  const type = clean(req.query.type, 20).toLowerCase();
 
-  const { rows, total } = await model.searchParties({
-    teamIds: team,
-    ownerId,
-    search: clean(req.query.search, 100),
-    type: clean(req.query.type, 20).toLowerCase(),
-    limit,
-    offset,
-  });
+  const tehsilIds = String(req.query.tehsil_ids || "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .map((x) => toId(x, "tehsil id"));
+
+  let result;
+  if (tehsilIds.length) {
+    if (!(await areaModel.hasAreaSchema())) {
+      throw new HttpError(409, "Area-based beats are not installed yet. Please run SQL C1 first.");
+    }
+    if (tehsilIds.length > 60) throw new HttpError(400, "Too many tehsils");
+    result = await areaModel.searchAreaParties({ tehsilIds, search, type, limit, offset });
+  } else {
+    result = await model.searchParties({
+      teamIds: scope.team,
+      ownerId,
+      search,
+      type,
+      limit,
+      offset,
+    });
+  }
+  const { rows, total } = result;
 
   // with assigned_user_id: a shared distributor already in another assigned employee's beat is
   // NOT shown as taken for this employee
@@ -639,6 +798,103 @@ exports.searchParties = wrap(async (req, res) => {
     total,
     items: rows.map((r) => partyRow(r, beatMap.get(r.id))),
   });
+});
+
+// ------------------------------------------------------------------
+//  AREA BEAT: parties added directly by the assigned employee (no approval)
+// ------------------------------------------------------------------
+// The employee the beat is assigned to, or anybody who may edit the beat.
+const loadAreaBeatFor = async (me, beatId) => {
+  const beat = await model.getBeatById(beatId);
+  if (!beat || beat.source !== "MASTER") throw new HttpError(404, "Beat not found");
+  const isAssignee = Number(beat.assigned_user_id) === Number(me);
+  let editor = false;
+  if (!isAssignee) {
+    const access = await beatAccess.getBeatAccess(me);
+    if (access.edit) {
+      const scope = await beatScope(me, access);
+      editor = scope.all || beat.created_by === me || scope.team.includes(beat.assigned_user_id);
+    }
+    if (!editor) throw new HttpError(403, "You can add parties only to your own beat");
+  }
+  const areas = await areaModel.getAreas(beatId);
+  if (!areas.length) {
+    throw new HttpError(400, "This beat has no tehsils. Ask your manager to add the party.");
+  }
+  return { beat, areas, isAssignee };
+};
+
+// GET /beats/:id/area-parties?search=&type=&limit=&offset=
+//   parties lying in the beat's tehsils; ones already in this or another active beat are flagged
+exports.getAreaParties = wrap(async (req, res) => {
+  const me = req.user.id;
+  const beatId = toId(req.params.id, "beat id");
+  const { beat, areas } = await loadAreaBeatFor(me, beatId);
+  const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 50);
+  const offset = Math.max(Number(req.query.offset) || 0, 0);
+  const { rows, total } = await areaModel.searchAreaParties({
+    tehsilIds: areas.map((a) => a.tehsil_id),
+    search: clean(req.query.search, 100),
+    type: clean(req.query.type, 20).toLowerCase(),
+    limit,
+    offset,
+  });
+  const ids = rows.map((r) => r.id);
+  const own = new Set((await model.getBeatParties(beatId)).map((p) => Number(p.id)));
+  const others = await model.getPartyBeatMap(ids, beatId, beat.assigned_user_id);
+  return ok(res, {
+    total,
+    areas: mapAreas(areas),
+    items: rows.map((r) =>
+      partyRow(r, own.has(Number(r.id)) ? { beat_id: beat.id, beat_name: beat.name } : others.get(r.id)),
+    ),
+  });
+});
+
+// POST /beats/:id/parties   body: { party_ids: [] }  -> appended at once, no approval
+exports.addAreaParties = wrap(async (req, res) => {
+  const me = req.user.id;
+  const beatId = toId(req.params.id, "beat id");
+  const { beat, areas } = await loadAreaBeatFor(me, beatId);
+  if (!beat.is_active) throw new HttpError(400, "This beat is not active");
+
+  const partyIds = parsePartyIds(req.body.party_ids) || [];
+  if (!partyIds.length) throw new HttpError(400, "Select at least one party");
+  if (partyIds.length > 100) throw new HttpError(400, "Add at most 100 parties at a time");
+
+  const own = new Set((await model.getBeatParties(beatId)).map((p) => Number(p.id)));
+  const fresh = partyIds.filter((id) => !own.has(id));
+  if (!fresh.length) throw new HttpError(409, "These parties are already in this beat");
+
+  await validateParties(fresh, { all: true, team: [] }, beatId, beat.assigned_user_id, areas);
+  const added = await areaModel.appendParties(beatId, fresh, me);
+
+  return ok(
+    res,
+    await beatPayload(beatId),
+    `${added.length} ${added.length === 1 ? "party" : "parties"} added to ${beat.name}`,
+    201,
+  );
+});
+
+// GET /reports/unmatched-parties?district_id=&limit=&offset=
+//   read-only: parties of a District whose area / town text matches none of its Tehsils
+//   (Admin: everybody's; others with beat access: own team's)
+exports.unmatchedAreaParties = wrap(async (req, res) => {
+  const me = req.user.id;
+  const access = await beatAccess.requireBeatAccess(me, "view", makeErr);
+  const districtId = toId(req.query.district_id, "district_id");
+  const scope = await beatScope(me, access);
+  const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+  const offset = Math.max(Number(req.query.offset) || 0, 0);
+  const r = await areaModel.unmatchedParties({
+    districtId,
+    scopeIds: scope.all ? null : scope.team,
+    limit,
+    offset,
+  });
+  if (!r) throw new HttpError(404, "District not found");
+  return ok(res, { district: r.district, total: r.total, items: r.rows.map((p) => partyRow(p, null)) });
 });
 
 // ------------------------------------------------------------------

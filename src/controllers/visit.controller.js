@@ -7,6 +7,7 @@ const { getSubordinates, getHierarchyIds } = require("../controllers/rollingUser
 const { getUsersByLevelAndHierarchy } = require("../models/rollingUser.model");
 const whatsappService = require("../services/whatsapp.service");
 const attendanceModel = require("../models/empAttendance.model");
+const { todayIST } = require("../utils/istDate"); // NEW (Dec 2026)
 const beatAttendance = require("./beatAttendance.controller");
 const { parsePoint, distanceMeters, isTruthyFlag, visitDuplicateRadius, formatMeters } = require("../utils/geo");
 const { acquireNamedLock } = require("../utils/namedLock");
@@ -733,9 +734,19 @@ exports.getTodayVisitCount = async (req, res) => {
        AND verification_status <> 'NOT_VERIFIED'`,
       [userId]
     );
+    // NEW (Dec 2026): the APK shows "Visit Reminder" notifications only while today's attendance
+    // (Indian date) is Present - Field Work and Day Over is not done yet. The server decides.
+    const [attRows] = await db.query(
+      `SELECT id FROM emp_attendance
+       WHERE employee_id = ? AND attendance_date = ?
+         AND status = 'present' AND work_type = 'field'
+       LIMIT 1`,
+      [userId, todayIST()]
+    );
     return res.json({
       success: true,
-      totalVisits: rows[0].total
+      totalVisits: rows[0].total,
+      visit_reminder_allowed: attRows.length > 0,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

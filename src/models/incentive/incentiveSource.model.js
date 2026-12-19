@@ -7,6 +7,7 @@
 // Row shape: { source_type, source_id, source_date, employee_id, value, sign, note }
 const C = require("../../services/incentive/incentiveConstants");
 const P = require("../../services/incentive/periodService");
+const { newDistributorOwnerSql } = require("../../utils/ledgerOwner"); // NEW (Dec 2026)
 
 const n = (v) => Number(v) || 0;
 const row = (type, r, value, sign = 1, note = null) => ({
@@ -268,13 +269,15 @@ const absRows = async (conn, { employeeIds, start, end, config }) => {
 // ---------------------------------------------------------------- NEW DISTRIBUTOR (B5)
 // Same rule as the NEW_DISTRIBUTOR target: new ledgers in "Sundry Debtors" by employee_under,
 // by created_at (TIMESTAMP -> IST day boundaries).
+// CHANGED (Dec 2026): by the employee the ledger was CREATED for (reassignment does not move it).
 const newDistributorRows = async (conn, { employeeIds, start, end, sessionOffset }) => {
+  const owner = await newDistributorOwnerSql("l");
   const [rows] = await conn.query(
-    `SELECT l.id, l.created_at AS created_at, l.employee_under AS emp, l.ledger_name
+    `SELECT l.id, l.created_at AS created_at, ${owner} AS emp, l.ledger_name
        FROM ledgers l
        INNER JOIN account_groups ag ON ag.id = l.group_id
       WHERE ag.group_name = ?
-        AND l.employee_under IN (?)
+        AND ${owner} IN (?)
         AND l.created_at >= ? AND l.created_at < ?
       ORDER BY l.created_at, l.id`,
     [C.DEBTORS_GROUP, employeeIds, P.istDayStartInSession(start, sessionOffset), P.istDayEndInSession(end, sessionOffset)]

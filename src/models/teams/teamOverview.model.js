@@ -3,6 +3,7 @@ const db = require("../../config/db");
 // one attendance row per employee per day, so the LEFT JOIN never duplicates users
 const MEMBER_COLS = `
   u.id, u.name, u.contact_no, u.reporting_under, u.headquarter, u.profile_image,
+  u.is_active, -- NEW (Dec 2026): a deactivated member cannot be opened from My Team
   jr.id AS job_role_id, jr.name AS job_role, jr.level,
   ea.status AS attendance_status, ea.work_type, ea.field_work_type,
   ea.visit_location, ea.day_over_location`;

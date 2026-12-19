@@ -73,7 +73,10 @@ const createBeat = async ({
   contactMobile,
   createdBy,
   partyIds = [],
+  inTx = null, // NEW (Package C): async (conn, beatId) => {} — areas / start-end in the same transaction
 }) => {
+  // NEW (Package C): "who added the party" when SQL C1 added beat_parties.added_by / added_at
+  const audit = partyIds.length ? await require("./beatArea.model").hasPartyAudit() : false;
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
@@ -97,13 +100,24 @@ const createBeat = async ({
     const beatId = result.insertId;
 
     for (let i = 0; i < partyIds.length; i++) {
-      await conn.query(
-        `INSERT INTO beat_parties (beat_id, customer_id, ledger_id, sequence_no)
-         SELECT ?, c.id, c.distributor_ledger_id, ?
-         FROM customers c WHERE c.id = ?`,
-        [beatId, i + 1, partyIds[i]],
-      );
+      if (audit) {
+        await conn.query(
+          `INSERT INTO beat_parties (beat_id, customer_id, ledger_id, sequence_no, added_by, added_at)
+           SELECT ?, c.id, c.distributor_ledger_id, ?, ?, NOW()
+           FROM customers c WHERE c.id = ?`,
+          [beatId, i + 1, createdBy || null, partyIds[i]],
+        );
+      } else {
+        await conn.query(
+          `INSERT INTO beat_parties (beat_id, customer_id, ledger_id, sequence_no)
+           SELECT ?, c.id, c.distributor_ledger_id, ?
+           FROM customers c WHERE c.id = ?`,
+          [beatId, i + 1, partyIds[i]],
+        );
+      }
     }
+
+    if (inTx) await inTx(conn, beatId);
 
     await conn.commit();
     return beatId;
@@ -376,12 +390,14 @@ const listManagedBeats = async ({
   status,
   assignedUserId,
   search,
+  allBeats = false, // NEW (Package C): Admin / Super Admin see every beat of the company
 }) => {
-  const where = [
-    `b.source = 'MASTER'`,
-    `(b.created_by = ? OR b.assigned_user_id IN (?))`,
-  ];
-  const params = [createdBy, teamIds];
+  const where = [`b.source = 'MASTER'`];
+  const params = [];
+  if (!allBeats) {
+    where.push(`(b.created_by = ? OR b.assigned_user_id IN (?))`);
+    params.push(createdBy, teamIds);
+  }
 
   if (status === "active") where.push("b.is_active = 1");
   if (status === "inactive") where.push("b.is_active = 0");
@@ -574,8 +590,10 @@ const getPartyBeatMap = async (partyIds, excludeBeatId = null, assignedUserId = 
 
 const updateBeat = async (
   beatId,
-  { name, marketArea, district, totalKm, assignedUserId, partyIds },
+  { name, marketArea, district, totalKm, assignedUserId, partyIds, inTx = null, updatedBy = null },
 ) => {
+  // NEW (Package C): keep "who added / when" of parties that stay; new ones get updatedBy / now
+  const audit = Array.isArray(partyIds) ? await require("./beatArea.model").hasPartyAudit() : false;
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
@@ -589,16 +607,38 @@ const updateBeat = async (
 
     // partyIds === null  ->  keep the existing parties
     if (Array.isArray(partyIds)) {
+      const before = new Map();
+      if (audit) {
+        const [old] = await conn.query(
+          `SELECT customer_id, added_by, added_at FROM beat_parties WHERE beat_id = ?`,
+          [beatId],
+        );
+        for (const r of old) before.set(Number(r.customer_id), r);
+      }
       await conn.query(`DELETE FROM beat_parties WHERE beat_id = ?`, [beatId]);
       for (let i = 0; i < partyIds.length; i++) {
-        await conn.query(
-          `INSERT INTO beat_parties (beat_id, customer_id, ledger_id, sequence_no)
-         SELECT ?, c.id, c.distributor_ledger_id, ?
-         FROM customers c WHERE c.id = ?`,
-          [beatId, i + 1, partyIds[i]],
-        );
+        if (audit) {
+          const kept = before.get(Number(partyIds[i]));
+          await conn.query(
+            `INSERT INTO beat_parties (beat_id, customer_id, ledger_id, sequence_no, added_by, added_at)
+             SELECT ?, c.id, c.distributor_ledger_id, ?, ?, ${kept ? "?" : "NOW()"}
+             FROM customers c WHERE c.id = ?`,
+            kept
+              ? [beatId, i + 1, kept.added_by, kept.added_at, partyIds[i]]
+              : [beatId, i + 1, updatedBy, partyIds[i]],
+          );
+        } else {
+          await conn.query(
+            `INSERT INTO beat_parties (beat_id, customer_id, ledger_id, sequence_no)
+           SELECT ?, c.id, c.distributor_ledger_id, ?
+           FROM customers c WHERE c.id = ?`,
+            [beatId, i + 1, partyIds[i]],
+          );
+        }
       }
     }
+
+    if (inTx) await inTx(conn, beatId);
 
     await conn.commit();
   } catch (err) {
@@ -1062,5 +1102,7 @@ module.exports = {
   markNotificationRead,
   markAllNotificationsRead,
   deleteNotification,
-  deleteAllNotifications, getWeekBeatDays, getVisitDates, getWeekPlanRange, getBeatStops
+  deleteAllNotifications, getWeekBeatDays, getVisitDates, getWeekPlanRange, getBeatStops,
+  // NEW (Package C): shared with models/beatArea.model.js
+  PARTY_NAME, PARTY_FROM, PARTY_SCOPE, scopeParams,
 };

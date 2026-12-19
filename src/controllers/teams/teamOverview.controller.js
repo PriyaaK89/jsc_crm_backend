@@ -1,6 +1,7 @@
 const model = require("../../models/teams/teamOverview.model");
 const empTargetModel = require("../../models/empTarget.model");
 const performanceService = require("../../services/performance.service");
+const TP = require("../../utils/targetPeriodFilter"); // NEW (Dec 2026): target period filter
 // const { toMember, minutesLabel, abbreviate, inrShort } = require("../../utils/teamStatus.helper");
 const { toMember, minutesLabel, abbreviate, inrShort, cleanRole, roleCode } =
   require("../../utils/teamStatus.helper"); // keep your existing relative path
@@ -31,6 +32,11 @@ const authorizeMember = async (req, res) => {
   const member = await model.getMemberWithAttendance(memberId);
   if (!member) {
     res.status(404).json({ message: "Member not found" });
+    return null;
+  }
+  // NEW (Dec 2026): deactivated employees are not shown in My Team
+  if (member.is_active !== undefined && member.is_active !== null && Number(member.is_active) === 0) {
+    res.status(404).json({ message: "This employee is deactivated" });
     return null;
   }
   return member;
@@ -70,19 +76,39 @@ const buildLocation = (member, loc) => {
   };
 };
 
-const sumTarget = (rows, type) => {
+const sumTarget = (rows, type, { count = false } = {}) => {
   const list = rows.filter((t) => t.target_type === type);
   if (!list.length) return null;
   const target = list.reduce((s, t) => s + (Number(t.target_amount) || 0), 0);
   const achieved = list.reduce((s, t) => s + (Number(t.achieved_amount) || 0), 0);
+  const span = TP.spanOf(list); // NEW (Dec 2026): the assigned period shown on the card
   return {
     target,
     achieved,
-    target_label: inrShort(target),
-    achieved_label: inrShort(achieved),
+    // NEW (Dec 2026): counts (New Distributor) are not money
+    target_label: count ? String(Math.round(target)) : inrShort(target),
+    achieved_label: count ? String(Math.round(achieved)) : inrShort(achieved),
     percent: target > 0 ? Math.round((achieved / target) * 100) : null,
+    duration_type: [...new Set(list.map((t) => t.duration_type))].join(","),
+    start_date: span.start_date,
+    end_date: span.end_date,
   };
 };
+
+// NEW (Dec 2026): visit target card (same shape as sumTarget)
+const visitCard = (v) =>
+  v && v.total_target > 0
+    ? {
+        target: v.total_target,
+        achieved: v.total_achieved,
+        target_label: String(v.total_target),
+        achieved_label: String(v.total_achieved),
+        percent: Math.round((v.total_achieved / v.total_target) * 100),
+        duration_type: v.frequency,
+        start_date: v.start_date,
+        end_date: v.end_date,
+      }
+    : null;
 
 const safeSummary = async (userId) => {
   try {
@@ -214,14 +240,25 @@ exports.getMemberDashboard = async (req, res) => {
     const member = await authorizeMember(req, res);
     if (!member) return;
 
-    const [targets, attendance, plan, points, reports, perf] = await Promise.all([
-      empTargetModel.getTargetsByFilters({ userIds: [member.id], durationType: "MONTHLY" }),
+    // CHANGED (Dec 2026): ?duration_type=MONTHLY|QUARTERLY|HALF_YEARLY|YEARLY, default the
+    // assigned period running today (was: MONTHLY only, so Quarterly / Yearly targets showed
+    // "No target set"). Achievement stays over each target's own period.
+    const period = TP.parsePeriod(req.query.duration_type);
+    if (period.error) return res.status(400).json({ message: period.error });
+
+    const [targetRows, attendance, plan, points, reports, perf, visit] = await Promise.all([
+      empTargetModel.getTargetsByFilters({
+        userIds: [member.id],
+        durationType: period.mode === "DURATION" ? period.duration : undefined,
+      }),
       model.getMonthAttendanceCounts(member.id),
       model.getTodayPlanStats(member.id),
       model.getTodayVisitPoints(member.id),
       model.getDirectReportsWithAttendance(member.id),
       safeSummary(member.id),
+      TP.visitSummary([member.id], period),
     ]);
+    const targets = period.mode === "ASSIGNED" ? TP.pickAssigned(targetRows) : targetRows;
 
     const m = toMember(member);
 
@@ -238,7 +275,11 @@ exports.getMemberDashboard = async (req, res) => {
       targets: {
         sales: sumTarget(targets, "SALE"),
         collection: sumTarget(targets, "COLLECTION"),
+        new_distributor: sumTarget(targets, "NEW_DISTRIBUTOR", { count: true }), // NEW (Dec 2026)
+        visits: visitCard(visit), // NEW (Dec 2026)
       },
+      // NEW (Dec 2026): the period the cards show
+      target_period: TP.describe(period, targets),
       today_plan: plan, // { planned, completed, pending }
       performance: perf && {
         score: perf.score,

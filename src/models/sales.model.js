@@ -532,21 +532,36 @@ const getOverdueBills = async (connection, ledgerId, referenceDate) => {
   const [rows] = await connection.query(
     `
     SELECT
-      sbr.id,
-      sbr.reference_no,
-      sbr.due_date,
-      sbr.bill_amount,
-      sbr.pending_amount,
-      s.sales_date AS bill_date,
-      DATEDIFF(?, sbr.due_date) AS duration_days
-    FROM sales_bill_references sbr
-    LEFT JOIN sales s ON s.id = sbr.sale_id
-    WHERE sbr.ledger_id = ?
-      AND sbr.pending_amount > 0
-      AND sbr.due_date IS NOT NULL
-      AND sbr.due_date < ?
-      AND sbr.status IN ('PENDING', 'PARTIAL')
-    ORDER BY sbr.due_date ASC
+      x.id,
+      x.reference_no,
+      x.due_date,
+      x.bill_amount,
+      x.pending_amount,
+      x.bill_date,
+      DATEDIFF(?, x.due_date) AS duration_days
+    FROM (
+      SELECT
+        sbr.id,
+        sbr.reference_no,
+        sbr.bill_amount,
+        sbr.pending_amount,
+        s.sales_date AS bill_date,
+        -- due date always follows the ledger's CURRENT credit days
+        CASE
+          WHEN s.sales_date IS NOT NULL
+            THEN DATE_ADD(s.sales_date, INTERVAL COALESCE(l.default_credit_period, 0) DAY)
+          ELSE sbr.due_date
+        END AS due_date
+      FROM sales_bill_references sbr
+      LEFT JOIN sales s ON s.id = sbr.sale_id
+      INNER JOIN ledgers l ON l.id = sbr.ledger_id
+      WHERE sbr.ledger_id = ?
+        AND sbr.pending_amount > 0
+        AND sbr.status IN ('PENDING', 'PARTIAL')
+    ) x
+    WHERE x.due_date IS NOT NULL
+      AND x.due_date < ?
+    ORDER BY x.due_date ASC
     `,
     [referenceDate, ledgerId, referenceDate]
   );

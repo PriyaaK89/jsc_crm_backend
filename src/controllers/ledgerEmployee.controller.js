@@ -113,7 +113,7 @@ const addLedgerEmployees = async (req, res) => {
       let primarySet = null;
       if ((ledger.employee_under === null || ledger.employee_under === undefined) && added.length) {
         const first = added[0];
-        await model.setPrimary(conn, ledgerId, first.id);
+        await model.setPrimary(conn, ledgerId, first.id, me); // CHANGED (Dec 2026): who changed it
         await model.deactivate(conn, ledgerId, first.id, me);
         await model.log(conn, ledgerId, first.id, "PRIMARY_SET", me, "first employee of the ledger");
         primarySet = first.name;
@@ -151,7 +151,7 @@ const removeLedgerEmployee = async (req, res) => {
       if (Number(ledger.employee_under) === userId) {
         // removing the primary employee leaves the ledger without one (same as the old
         // "unassign"); the additional employees keep their access
-        await model.setPrimary(conn, ledgerId, null);
+        await model.setPrimary(conn, ledgerId, null, me); // CHANGED (Dec 2026): who changed it
         await model.log(conn, ledgerId, userId, "PRIMARY_REMOVED", me);
         return true;
       }
@@ -194,7 +194,7 @@ const setPrimaryLedgerEmployee = async (req, res) => {
       const previous = ledger.employee_under === null || ledger.employee_under === undefined ? null : Number(ledger.employee_under);
       if (previous === userId) throw new HttpError(409, `${user.name} is already the primary employee`);
 
-      await model.setPrimary(conn, ledgerId, userId);
+      await model.setPrimary(conn, ledgerId, userId, me); // CHANGED (Dec 2026): who changed it
       await model.deactivate(conn, ledgerId, userId, me); // no longer an "additional" row
       await model.log(conn, ledgerId, userId, "PRIMARY_SET", me);
 

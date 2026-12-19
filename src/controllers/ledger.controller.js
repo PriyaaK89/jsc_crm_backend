@@ -731,7 +731,7 @@ const updateLedgerController = async (req, res) => {
     }
 
     if (ledger) {
-      await updateLedgerModel(connection, id, ledger);
+      await updateLedgerModel(connection, id, ledger, { byUserId: req.user && req.user.id }); // CHANGED (Dec 2026)
     }
     if (nextSubGroupId !== undefined) {
       await connection.query(`UPDATE ledgers SET sub_group_id = ? WHERE id = ?`, [nextSubGroupId, id]);
@@ -937,7 +937,7 @@ const reassignLedgerEmployee = async (req, res) => {
       });
     }
 
-    await reassignLedgerEmployeeModel(ledger_id, employee_under);
+    await reassignLedgerEmployeeModel(ledger_id, employee_under, { byUserId: req.user && req.user.id }); // CHANGED (Dec 2026): who reassigned
 
     return res.status(200).json({
       success: true,

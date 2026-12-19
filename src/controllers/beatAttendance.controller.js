@@ -3,6 +3,7 @@
 const ba = require("../models/beatAttendance.model");
 const plan = require("../models/beatPlan.model");
 const D = require("../utils/beatDates");
+const areaModel = require("../models/beatArea.model"); // NEW (Package C)
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -194,6 +195,36 @@ const createPartyRequest = wrap(async (req, res) => {
 
   if (await ba.isPartyInBeat(beatId, customer.id)) {
     throw new HttpError(409, `${customer.name} is already in ${beat.name}`);
+  }
+
+  // NEW (Package C): an AREA beat assigned to me and a party lying in its tehsils -> the party is
+  // added at once, no approval. Every other case (classic beat, party outside the tehsils, a beat
+  // of somebody else) goes to the manager exactly as before.
+  if (beat.source === "MASTER" && Number(beat.assigned_user_id) === Number(me)) {
+    const areas = await areaModel.getAreas(beatId);
+    const tehsilIds = areas.map((a) => a.tehsil_id);
+    if (tehsilIds.length && (await areaModel.countPartiesInAreas([customer.id], tehsilIds)) === 1) {
+      const conflicts = await plan.findPartyConflicts([customer.id], beatId, beat.assigned_user_id);
+      if (conflicts.length) {
+        throw new HttpError(409, `${customer.name} is already in beat ${conflicts[0].beat_name}`);
+      }
+      await areaModel.appendParties(beatId, [customer.id], me);
+      return ok(
+        res,
+        {
+          id: 0,
+          user_id: me,
+          beat_id: beatId,
+          beat_name: beat.name,
+          customer_id: customer.id,
+          party_name: customer.name,
+          status: "APPROVED",
+          added_directly: true,
+        },
+        `${customer.name} added to your beat ${beat.name}`,
+        201,
+      );
+    }
   }
   if (await ba.findPendingRequest(beatId, customer.id)) {
     throw new HttpError(409, "A request for this party is already pending with your manager");

@@ -1,7 +1,9 @@
 const db = require("../config/db");
+const { todayIST } = require("../utils/istDate"); // NEW (Dec 2026): Indian date for attendance checks
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const User = require("../models/user.model");
+const { getUserAccess } = require("../models/permission.model"); // NEW (Dec 2026): include_inactive checks
 const Role = require("../models/role.model");
 const UserDocument = require("../models/userDocument.model");
 const UserDevice = require("../models/UserDevice.model");
@@ -203,7 +205,8 @@ exports.login = async (req, res) => {
     }
 
     //  NEW LOGIC: CHECK TODAY LOCATION OFF COUNT
-    const today = new Date().toISOString().split("T")[0];
+    // CHANGED (Dec 2026): Indian date (the UTC date was yesterday before 5:30 AM IST)
+    const today = todayIST();
 
     const [attendance] = await db.query(
       `SELECT location_off_count 
@@ -295,14 +298,29 @@ exports.approveDeviceRequest = async (req, res) => {
   }
 };
 
+// NEW (Dec 2026): "?include_inactive=1" is honoured only for these users (server-side check)
+const wantsInactive = (req) => ["1", "true", "yes"].includes(String(req.query.include_inactive || "").toLowerCase());
+
 exports.getUsersList = async (req, res) => {
   try {
     const { search = "", page = 1, limit = 10 } = req.query;
 
+    // CHANGED (Dec 2026): deactivated users are hidden. Admin / Super Admin and users who can
+    // activate / deactivate users (UPDATE_USER) may ask for them with include_inactive=1.
+    let includeInactive = false;
+    if (wantsInactive(req)) {
+      const access = await getUserAccess(req.user.id);
+      if (!access || !(access.isAdmin || access.codes.has("UPDATE_USER"))) {
+        return res.status(403).json({ success: false, message: "Not allowed to view deactivated users" });
+      }
+      includeInactive = true;
+    }
+
     const result = await User.getAllUsers({
       search,
       page: Number(page),
-      limit: Number(limit)
+      limit: Number(limit),
+      includeInactive,
     });
 
     //  Convert image path → presigned URL
@@ -545,7 +563,17 @@ exports.getDeletedUsers = async (req, res) => {
 
 exports.getUserDropdown = async (req, res) => {
   try {
-    const users = await User.getUserDropdown();
+    // NEW (Dec 2026): include_inactive=1 (salary records of deactivated employees) is for
+    // Admin / Super Admin only; everyone else gets active users as before.
+    let includeInactive = false;
+    if (wantsInactive(req)) {
+      const access = await getUserAccess(req.user.id);
+      if (!access || !access.isAdmin) {
+        return res.status(403).json({ success: false, message: "Only Admin / Super Admin can view deactivated employees" });
+      }
+      includeInactive = true;
+    }
+    const users = await User.getUserDropdown({ includeInactive });
 
     res.status(200).json({
       success: true,
@@ -565,7 +593,8 @@ exports.updateUserStatus = async (req, res) => {
     const userId = req.user.id;
     const { internet_status, location_status } = req.body;
 
-    const today = new Date().toISOString().split("T")[0];
+    // CHANGED (Dec 2026): Indian date (the UTC date was yesterday before 5:30 AM IST)
+    const today = todayIST();
 
     // STEP 1: Get previous user data
     const [rows] = await db.query(
@@ -590,13 +619,16 @@ exports.updateUserStatus = async (req, res) => {
     let profileImageUrl = null;
     let count = 0;
 
-    //  STEP 2: Check if user has marked PRESENT today
+    //  STEP 2: Check if user has marked PRESENT - FIELD WORK today
+    // CHANGED (Dec 2026): Location Off is counted (and limited) only for Present - Field Work;
+    // Office / Work From Home days are not counted.
     const [attendanceRows] = await db.query(
       `SELECT id, location_off_count 
        FROM emp_attendance 
        WHERE employee_id = ? 
        AND attendance_date = ? 
        AND status = 'present'
+       AND work_type = 'field'
        AND check_in_time IS NOT NULL`,
       [userId, today]
     );
@@ -651,8 +683,8 @@ exports.updateUserStatus = async (req, res) => {
       await db.query(
         `UPDATE emp_attendance 
          SET location_off_count = location_off_count + 1
-         WHERE employee_id = ? AND attendance_date = ?`,
-        [userId, today]
+         WHERE id = ?`,
+        [attendanceRows[0].id] // CHANGED (Dec 2026): exactly the Present - Field Work row found above
       );
 
       count++;

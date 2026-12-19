@@ -1,6 +1,7 @@
 // Ledger ↔ employee assignments (see utils/ledgerAssignment.js for the rules).
 // All writes take a connection that is already inside a transaction (the controller opens it).
 const { TABLE } = require("../utils/ledgerAssignment");
+const { logReassignments, fillCreatedForIfEmpty } = require("../utils/ledgerOwner"); // NEW (Dec 2026)
 
 const LOG_TABLE = "ledger_employee_assignment_log";
 
@@ -129,10 +130,22 @@ const deactivate = async (conn, ledgerId, userId, byUserId) => {
   return result.affectedRows > 0;
 };
 
-const setPrimary = (conn, ledgerId, userId) =>
-  conn.query(`UPDATE ledgers SET employee_under = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [
+// CHANGED (Dec 2026): optional byUserId; the owner change is also written to
+// ledger_reassign_log (created_for_employee_id is never changed here).
+const setPrimary = async (conn, ledgerId, userId, byUserId = null) => {
+  const [[before]] = await conn.query(`SELECT employee_under FROM ledgers WHERE id = ?`, [ledgerId]);
+  const result = await conn.query(`UPDATE ledgers SET employee_under = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [
     userId,
     ledgerId,
   ]);
+  if (before) {
+    await logReassignments(conn, [{ ledgerId, fromUserId: before.employee_under, toUserId: userId }], {
+      byUserId,
+      source: "SET_PRIMARY",
+    });
+    await fillCreatedForIfEmpty(conn, ledgerId, before.employee_under, userId);
+  }
+  return result;
+};
 
 module.exports = { getLedger, getUsers, getAssignment, getRows, activate, deactivate, setPrimary, log };

@@ -105,18 +105,24 @@ const updatePasswordByAdmin = async (userId, hashedPassword) => {
   );
 };
 
-const getAllUsers = async ({ search = "", page = 1, limit = 10 }) => {
+// CHANGED (Dec 2026): deactivated users are left out unless includeInactive (the controller
+// allows that only for Admin / Super Admin / UPDATE_USER, so HR can still reactivate someone).
+const getAllUsers = async ({ search = "", page = 1, limit = 10, includeInactive = false }) => {
   const offset = (page - 1) * limit;
 
-  let whereClause = "";
+  const conditions = [];
   let params = [];
 
+  if (!includeInactive) conditions.push(`u.is_active = 1`);
+
   if (search) {
-    whereClause = ` WHERE u.name LIKE ? 
+    conditions.push(` (u.name LIKE ? 
       OR u.email LIKE ? 
-      OR u.contact_no LIKE ? `;
+      OR u.contact_no LIKE ?) `);
     params.push(`%${search}%`, `%${search}%`, `%${search}%`);
   }
+
+  const whereClause = conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "";
 
   // Get paginated users
   const [rows] = await db.query(
@@ -404,12 +410,18 @@ const getDeletedUsers = async () => {
   return rows;
 };
 
-const getUserDropdown = async () => {
+// CHANGED (Dec 2026): includeInactive (Admin / Super Admin only, checked in the controller)
+// adds deactivated users, marked is_active = 0, for salary reports / final settlement.
+const getUserDropdown = async ({ includeInactive = false } = {}) => {
   const [rows] = await db.query(
-    `SELECT id, name, contact_no
-     FROM users
-     WHERE is_active = 1
-     ORDER BY name ASC`,
+    includeInactive
+      ? `SELECT id, name, contact_no, is_active
+         FROM users
+         ORDER BY is_active DESC, name ASC`
+      : `SELECT id, name, contact_no
+         FROM users
+         WHERE is_active = 1
+         ORDER BY name ASC`,
   );
 
   return rows;
@@ -422,20 +434,22 @@ const updateProfileImage = async (userId, imagePath) => {
   ]);
 };
 
+// CHANGED (Dec 2026): the walk still goes through a deactivated middle manager (so people
+// below them stay in the team), but deactivated users are not returned.
 const getUsersUnderManager = async (managerId) => {
   const [rows] = await db.query(
     `WITH RECURSIVE team AS (
-      SELECT id, name, reporting_under
+      SELECT id, name, reporting_under, is_active
       FROM users
       WHERE reporting_under = ?
 
       UNION ALL
 
-      SELECT u.id, u.name, u.reporting_under
+      SELECT u.id, u.name, u.reporting_under, u.is_active
       FROM users u
       INNER JOIN team t ON u.reporting_under = t.id
     )
-    SELECT * FROM team`,
+    SELECT id, name, reporting_under FROM team WHERE is_active = 1`,
     [managerId],
   );
 

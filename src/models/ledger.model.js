@@ -1,4 +1,6 @@
 const db = require("../config/db");
+// NEW (Dec 2026): creation owner for the New Distributor count + reassign log
+const { hasCreatedForColumn, logReassignments, fillCreatedForIfEmpty } = require("../utils/ledgerOwner");
 
 // ===============================
 // UNIQUENESS CHECKS
@@ -43,6 +45,11 @@ const createLedger = async (ledgerData) => {
     od_limit, created_by,
   } = ledgerData;
 
+  // NEW (Dec 2026): created_for_employee_id = the employee the ledger is created for. It is
+  // never changed by reassignment, so only this employee counts it as a New Distributor.
+  // (Left out until sql/A1_new_distributor_owner.sql has added the column.)
+  const withCreatedFor = await hasCreatedForColumn();
+
   const [result] = await db.query(
     ` INSERT INTO ledgers (
       ledger_name, group_id, employee_under,
@@ -54,9 +61,9 @@ const createLedger = async (ledgerData) => {
       inventory_values_affected, use_for_payroll,
       activate_interest_calculation,
       od_limit,
-      created_by
+      created_by${withCreatedFor ? ", created_for_employee_id" : ""}
     )
-    VALUES ( ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ) `,
+    VALUES ( ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${withCreatedFor ? ", ?" : ""} ) `,
     [
       ledger_name, group_id, employee_under || null,
       opening_balance || 0, balance_type || "Dr", opening_date || null,
@@ -67,6 +74,7 @@ const createLedger = async (ledgerData) => {
       inventory_values_affected || 0, use_for_payroll || 0,
       activate_interest_calculation || 0,
       od_limit || 0, created_by || null,
+      ...(withCreatedFor ? [employee_under || null] : []),
     ]
   );
 
@@ -731,7 +739,10 @@ const getLedgerByIdModel = async (connection,id) => {
 // UPDATE LEDGER
 // ===============================
 
-const updateLedgerModel = async ( connection,  id, ledgerData ) => {
+// CHANGED (Dec 2026): optional meta { byUserId } — an owner change made here is written to
+// ledger_reassign_log; created_for_employee_id is never touched.
+const updateLedgerModel = async ( connection,  id, ledgerData, meta = {} ) => {
+  const [[ownerBefore]] = await connection.query(`SELECT employee_under FROM ledgers WHERE id = ?`, [id]);
 
   const {
     ledger_name,
@@ -824,6 +835,25 @@ const updateLedgerModel = async ( connection,  id, ledgerData ) => {
       id,
     ]
   );
+
+    // keep pending bills' due dates in line with the new credit days
+  await connection.query(
+    `UPDATE sales_bill_references sbr
+     INNER JOIN sales s ON s.id = sbr.sale_id
+     SET sbr.due_date = DATE_ADD(s.sales_date, INTERVAL ? DAY)
+     WHERE sbr.ledger_id = ?
+       AND sbr.status IN ('PENDING', 'PARTIAL')`,
+    [Number(default_credit_period || 0), id]
+  );
+  // NEW (Dec 2026): record an owner change made from the edit screen
+  if (ownerBefore) {
+    await logReassignments(connection, [{
+      ledgerId: id,
+      fromUserId: ownerBefore.employee_under,
+      toUserId: ledgerData.employee_under || null,
+    }], { byUserId: meta.byUserId || null, source: "EDIT" });
+    await fillCreatedForIfEmpty(connection, id, ownerBefore.employee_under, ledgerData.employee_under || null);
+  }
 };
 
 const updateLedgerBankDetailsModel = async (connection, ledger_id, bankData) => {
@@ -1155,7 +1185,8 @@ const getLedgerDropdownModel = async (search = "") => {
 
 const reassignLedgerEmployeeModel = async (
   ledger_id,
-  employee_under
+  employee_under,
+  meta = {} // NEW (Dec 2026): { byUserId } for ledger_reassign_log
 ) => {
 
   console.log("MODEL ledger_id:", ledger_id);
@@ -1194,6 +1225,9 @@ const reassignLedgerEmployeeModel = async (
     throw new Error("Invalid employee_under");
   }
 
+  // NEW (Dec 2026): previous owner, for ledger_reassign_log
+  const [[ownerBefore]] = await db.query(`SELECT employee_under FROM ledgers WHERE id = ?`, [parsedLedgerId]);
+
   const [result] = await db.query(
     `
     UPDATE ledgers
@@ -1207,6 +1241,16 @@ const reassignLedgerEmployeeModel = async (
       parsedLedgerId,
     ]
   );
+
+  // NEW (Dec 2026): log the reassignment; created_for_employee_id stays with the creator
+  if (ownerBefore) {
+    await logReassignments(db, [{
+      ledgerId: parsedLedgerId,
+      fromUserId: ownerBefore.employee_under,
+      toUserId: parsedEmployeeUnder,
+    }], { byUserId: meta.byUserId || null, source: "REASSIGN" });
+    await fillCreatedForIfEmpty(db, parsedLedgerId, ownerBefore.employee_under, parsedEmployeeUnder);
+  }
 
   return result;
 };

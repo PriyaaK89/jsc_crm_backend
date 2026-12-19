@@ -1,6 +1,7 @@
 // Read-only aggregates for the dashboard charts.
 // Every function receives userIds = null (whole company) or the ids the caller may see.
 const db = require("../config/db");
+const { newDistributorOwnerSql } = require("../utils/ledgerOwner"); // NEW (Dec 2026)
 const empTargetModel = require("./empTarget.model");
 
 // A cancelled voucher stays in its own table; only ledger_transactions is flagged.
@@ -573,7 +574,8 @@ const MAX_CATEGORIES = 6;
 exports.getBusiness = async ({ from, to, userIds }) => {
   const granularity = getGranularity(from, to);
   const saleScope = inScope(SALE_OWNER, userIds);
-  const ledgerScope = inScope("l.employee_under", userIds);
+  // CHANGED (Dec 2026): new dealers count for the employee each ledger was created for
+  const ledgerScope = inScope(await newDistributorOwnerSql("l"), userIds);
   const saleWhere = `s.sales_date >= ? AND s.sales_date < DATE_ADD(?, INTERVAL 1 DAY)
          AND ${ACTIVE_SALE}${saleScope.sql}`;
   const saleParams = [from, to, ...saleScope.params];

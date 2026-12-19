@@ -2,6 +2,7 @@ const Attendance = require("../models/empAttendance.model");
 const { calculateAttendanceUnit } = require("../utils/attendanceCalculator");
 const SalaryDaily = require("../models/empDailySalary.model");
 const db = require("../config/db");
+const { getUserAccess } = require("../models/permission.model"); // NEW (Dec 2026)
 const { getHierarchyIds } = require("../controllers/rollingUser.controller");
 const { uploadFileToMinio, getPresignedUrl } = require("../utils/fileUpload");
 const userModal = require("../models/user.model")
@@ -691,7 +692,8 @@ exports.markAttendance = async (req, res) => {
         day_over_device || null,
         todayAttendance.id,
       ]);
-      await generateDailySalaryInternal(employee_id, new Date().toISOString().split("T")[0],);
+      // CHANGED (Dec 2026): the attendance row's own date (was the UTC date, wrong before 5:30 AM IST)
+      await generateDailySalaryInternal(employee_id, String(todayAttendance.attendance_date).slice(0, 10));
 
       // Upload images
       for (const field in req.files) {
@@ -873,6 +875,16 @@ exports.getMonthlyAttendanceSummary = async (req, res) => {
 
     if (!month || !year) {
       return res.status(400).json({ message: "Month and year are required" });
+    }
+
+    // NEW (Dec 2026): a deactivated employee's month is shown only to Admin / Super Admin
+    // (final settlement / reference); everyone else gets 404 as for an unknown employee.
+    const [[target]] = await db.query(`SELECT is_active FROM users WHERE id = ?`, [employeeId]);
+    if (target && Number(target.is_active) === 0) {
+      const access = await getUserAccess(req.user.id);
+      if (!access || !access.isAdmin) {
+        return res.status(404).json({ message: "This employee is deactivated" });
+      }
     }
 
     const summary = await Attendance.getMonthlyAttendanceSummary(employeeId, month, year);

@@ -26,7 +26,8 @@ const getDirectSubordinates = async (userId) => {
         u.reporting_under,
         jr.id AS job_role_id,
         jr.name AS job_role,
-        jr.level
+        jr.level,
+        u.is_active -- NEW (Dec 2026): team lists leave out deactivated users
      FROM users u
      LEFT JOIN job_roles jr 
         ON u.job_role_id = jr.id

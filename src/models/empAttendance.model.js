@@ -1,9 +1,11 @@
 const db = require("../config/db");
+// CHANGED (Dec 2026): "today" for attendance is the Indian date (was MySQL CURDATE())
+const { todayIST } = require("../utils/istDate");
 
 exports.getTodayAttendance = async (employeeId) => {
   const [rows] = await db.query(
-    `SELECT * FROM emp_attendance WHERE employee_id = ? AND attendance_date = CURDATE() `,
-    [employeeId],
+    `SELECT * FROM emp_attendance WHERE employee_id = ? AND attendance_date = ? `,
+    [employeeId, todayIST()],
   );
   return rows[0];
 };
@@ -22,8 +24,8 @@ exports.getMyTodayAttendance = async (employeeId) => {
        DATE_FORMAT(check_in_time, '%Y-%m-%dT%H:%i:%s.000Z')  AS check_in_time,
        DATE_FORMAT(check_out_time, '%Y-%m-%dT%H:%i:%s.000Z') AS check_out_time
      FROM emp_attendance
-     WHERE employee_id = ? AND attendance_date = CURDATE()`,
-    [employeeId],
+     WHERE employee_id = ? AND attendance_date = ?`,
+    [employeeId, todayIST()],
   );
   return rows[0];
 };
@@ -38,8 +40,8 @@ exports.createAttendance = async (data, beat = null) => {
  travel_mode, vehicle_type, public_transport, odometer_reading, visit_location,
  district, route, check_in_time, check_in_latitude, check_in_longitude,
  check_in_accuracy, check_in_device, leave_reason, beat_id, beat_scope )
- VALUES (?, CURDATE(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) `,
-      [...data, beat.beatId || null, beat.scope || null],
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) `,
+      [data[0], todayIST(), ...data.slice(1), beat.beatId || null, beat.scope || null],
     );
     return res.insertId;
   }
@@ -64,8 +66,8 @@ exports.createAttendance = async (data, beat = null) => {
  check_in_longitude,
  check_in_accuracy,
  check_in_device,
- leave_reason ) VALUES (?, CURDATE(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) `,
-    data,
+ leave_reason ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) `,
+    [data[0], todayIST(), ...data.slice(1)],
   );
   return result.insertId;
 };
@@ -127,6 +129,7 @@ exports.getDayWiseAttendance = async ({ employeeId, search, startDate, endDate, 
     JOIN users u ON u.id = ea.employee_id
     LEFT JOIN beats bt ON bt.id = ea.beat_id
     WHERE 1=1
+      AND u.is_active = 1 -- NEW (Dec 2026): deactivated employees are not in the Attendance Report
   `;
 
   const params = [];
@@ -159,7 +162,8 @@ exports.getDayWiseAttendance = async ({ employeeId, search, startDate, endDate, 
 
 exports.getDayWiseAttendanceCount = async ({ employeeId, search, startDate, endDate, }) => {
   let query = ` SELECT COUNT(*) AS total
-    FROM emp_attendance ea JOIN users u ON u.id = ea.employee_id WHERE 1=1 `;
+    FROM emp_attendance ea JOIN users u ON u.id = ea.employee_id WHERE 1=1
+      AND u.is_active = 1 `; // NEW (Dec 2026): same filter as the list
 
   const params = [];
 

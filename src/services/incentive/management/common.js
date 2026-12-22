@@ -89,19 +89,83 @@ const yearPeriod = (y, m) => {
   return { key: `FY${fy}`, start: `${fy}-04-01`, end: `${fy + 1}-03-31`, label: `FY ${fyLabel(fy)}` };
 };
 
+// ---- scheme periods (CHANGED Dec 2026) ----------------------------------------------------
+// Monthly / Quarterly / Yearly periods are counted FROM THE SCHEME'S START DATE in steps of
+// 1 / 3 / 12 months, and the last period is cut at the scheme's end date. Nothing before the
+// start or after the end is ever inside a period.
+//   e.g. Quarterly, 1 Dec 2026 – 31 Mar 2027 -> Q1 1 Dec 2026 – 28 Feb 2027, Q2 1 Mar – 31 Mar 2027
+// (Before: fixed financial-year quarters / FY, so this scheme got Q3 FY = 1 Oct – 31 Dec 2026 and
+// counted October and November, before the scheme started.)
+// A period that is exactly a calendar month, an FY quarter or an FY keeps its previous key and
+// label ("Dec 2026", "Q3 FY 2026-27 (Oct-Dec 2026)", "FY 2026-27"), so schemes that start on
+// such a boundary get exactly the periods they had before.
+const STEP_MONTHS = { MONTHLY: 1, QUARTERLY: 3, YEARLY: 12 };
+const isoAddMonths = (iso, k) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1 + k, 1));
+  const yy = t.getUTCFullYear(); const mm = t.getUTCMonth() + 1;
+  return `${yy}-${pad(mm)}-${pad(Math.min(d, lastDay(yy, mm)))}`;
+};
+const isoPrevDay = (iso) => new Date(Date.parse(`${iso}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
+const monthName = (iso) => `${MONTHS[Number(iso.slice(5, 7)) - 1]} ${iso.slice(0, 4)}`;
+const isMonthStart = (iso) => iso.slice(8) === "01";
+const isMonthEnd = (iso) => Number(iso.slice(8)) === lastDay(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)));
+const dmy = (iso) => `${iso.slice(8)} ${monthName(iso)}`;
+// "Dec 2026-Feb 2027" when the period is whole months, else "01 Dec 2026 – 15 Feb 2027"
+const spanText = (start, end) => {
+  if (isMonthStart(start) && isMonthEnd(end)) {
+    return start.slice(0, 7) === end.slice(0, 7) ? monthName(start) : `${monthName(start)}-${monthName(end)}`;
+  }
+  return `${dmy(start)} – ${dmy(end)}`;
+};
+
+// the n-th period (0 = the first) of a Monthly / Quarterly / Yearly scheme
+const schemePeriodAt = (scheme, n) => {
+  const step = STEP_MONTHS[scheme.frequency];
+  const start = isoAddMonths(scheme.valid_from, n * step);
+  const fullEnd = isoPrevDay(isoAddMonths(scheme.valid_from, (n + 1) * step));
+  const cut = !!scheme.valid_to && fullEnd > scheme.valid_to;
+  const end = cut ? scheme.valid_to : fullEnd;
+  const [y, m] = start.split("-").map(Number);
+  // unchanged key / label when the period is exactly the calendar / FY period it was before
+  const same = (p) => p.start === start && p.end === end;
+  if (scheme.frequency === "MONTHLY" && same(monthPeriod(start.slice(0, 7)))) return { ...monthPeriod(start.slice(0, 7)), index: n + 1 };
+  if (scheme.frequency === "QUARTERLY" && same(quarterPeriod(y, m))) return { ...quarterPeriod(y, m), index: n + 1 };
+  if (scheme.frequency === "YEARLY" && same(yearPeriod(y, m))) return { ...yearPeriod(y, m), index: n + 1 };
+  const name = { MONTHLY: "Month ", QUARTERLY: "Q", YEARLY: "Year " }[scheme.frequency];
+  const label = `${name}${n + 1} (${spanText(start, end)})${cut ? " · until scheme end" : ""}`;
+  return { key: `${start}_${end}`, start, end, label, index: n + 1 };
+};
+
 /**
- * The period a Incentive Management scheme is calculated for, from the month the user picked (or a date in it).
- * Monthly -> that month; Quarterly -> the FY quarter containing it; Yearly -> the FY;
+ * The period a Incentive Management scheme is calculated for, from the month the user picked (or a date).
+ * Monthly / Quarterly / Yearly -> the scheme period (counted from the scheme start, see above)
+ *   that holds the last day of the picked month (or the date), kept inside the scheme dates;
  * Seasonal / One-Time -> the scheme's own start..end dates (decision 15).
  */
 const periodForScheme = (scheme, refMonthOrDate) => {
   const ref = String(refMonthOrDate || currentMonth());
-  const [y, m] = ref.slice(0, 7).split("-").map(Number);
   let p;
   switch (scheme.frequency) {
-    case "MONTHLY": p = monthPeriod(ref.slice(0, 7)); break;
-    case "QUARTERLY": p = quarterPeriod(y, m); break;
-    case "YEARLY": p = yearPeriod(y, m); break;
+    case "MONTHLY":
+    case "QUARTERLY":
+    case "YEARLY": {
+      const isDate = /^\d{4}-\d{2}-\d{2}$/.test(ref);
+      const key = isDate ? ref.slice(0, 7) : monthKey(ref.slice(0, 7));
+      const mp = monthPeriod(key);
+      const first = isDate ? ref : mp.start;
+      const last = isDate ? ref : mp.end;
+      if (last < scheme.valid_from || (scheme.valid_to && first > scheme.valid_to)) {
+        throw bad(`${scheme.name}: ${isDate ? ref : mp.label} is outside the scheme dates (${scheme.valid_from} to ${scheme.valid_to || "open"}).`);
+      }
+      let pick = last;
+      if (scheme.valid_to && pick > scheme.valid_to) pick = scheme.valid_to;
+      if (pick < scheme.valid_from) pick = scheme.valid_from;
+      let n = 0;
+      p = schemePeriodAt(scheme, 0);
+      while (p.end < pick && n < 1200) { n += 1; p = schemePeriodAt(scheme, n); }
+      break;
+    }
     case "SEASONAL":
     case "ONE_TIME":
       if (!scheme.valid_to) throw bad(`${scheme.name}: a ${scheme.frequency === "SEASONAL" ? "seasonal" : "one-time"} scheme needs an end date.`);
@@ -120,19 +184,16 @@ const periodForScheme = (scheme, refMonthOrDate) => {
 // 12 months ahead of today when open (newest first, max 36)
 const periodsForScheme = (scheme, limit = 36) => {
   if (["SEASONAL", "ONE_TIME"].includes(scheme.frequency)) return scheme.valid_to ? [periodForScheme(scheme, scheme.valid_from)] : [];
-  if (!["MONTHLY", "QUARTERLY", "YEARLY"].includes(scheme.frequency)) return [];
+  if (!STEP_MONTHS[scheme.frequency]) return [];
   const today = P.todayIst();
   const [ty, tm] = today.split("-").map(Number);
   const ahead = new Date(Date.UTC(ty, tm - 1 + 12, 1)).toISOString().slice(0, 10);
   const last = scheme.valid_to && scheme.valid_to < ahead ? scheme.valid_to : ahead;
   const out = [];
-  let [y, m] = scheme.valid_from.split("-").map(Number);
-  for (let i = 0; i < 400 && out.length < 400; i += 1) {
-    const ref = `${y}-${pad(m)}`;
-    if (`${ref}-01` > last) break;
-    const p = periodForScheme(scheme, ref);
-    if (!out.some((o) => o.key === p.key)) out.push(p);
-    m += 1; if (m === 13) { m = 1; y += 1; }
+  for (let n = 0; n < 1200; n += 1) {
+    const p = schemePeriodAt(scheme, n);
+    if (p.start > last) break;
+    out.push({ ...p, closed: p.end < today });
   }
   return out.reverse().slice(0, limit);
 };
@@ -158,5 +219,5 @@ const daysSince = (v) => {
 
 module.exports = {
   r2, r3, n, withTx, text, money, posInt, date, idList, monthKey, currentMonth, monthPeriod, quarterPeriod,
-  yearPeriod, periodForScheme, periodsForScheme, monthsBack, daysSince, fyLabel, fyOf,
+  yearPeriod, periodForScheme, periodsForScheme, schemePeriodAt, monthsBack, daysSince, fyLabel, fyOf,
 };

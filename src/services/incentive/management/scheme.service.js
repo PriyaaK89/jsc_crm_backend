@@ -259,6 +259,104 @@ const fullScheme = async (conn, s) => {
   return toApi(s, { version, mapping, versions, assignmentCount: counts[s.id] || 0, draft });
 };
 
+// ---------------------------------------------------------------------- readable terms (NEW Dec 2026)
+// What a scheme offers, written out from its stored rule, so the CRM and the APK show the same
+// thing: [{ label, value }]. Built only from the configuration (nothing hard-coded per scheme).
+const inr = (v) => `₹${Number(v || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+const pctText = (v) => `${Number(v || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 })}%`;
+const COMBO_TEXT = {
+  "Allow Multiple": "Paid together with your other schemes.",
+  "Restrict Duplicate": "Not paid twice for the same achievement when another scheme already pays it.",
+  "Highest Only": "When several schemes apply, only the highest incentive is paid.",
+  "Priority-Based": "When several schemes apply, the scheme with the better priority is paid.",
+};
+const schemeTerms = async (conn, api) => {
+  const out = [];
+  const add = (label, value) => { if (value !== null && value !== undefined && value !== "") out.push({ label, value: String(value) }); };
+  const rule = api.rule || {};
+  const cfg = rule.config || {};
+  const method = rule.method;
+  const meta = V.methodById(method);
+  const cropName = async (id) => {
+    if (!id) return null;
+    const [[r]] = await conn.query("SELECT crop_name FROM crops WHERE id = ?", [id]);
+    return r ? r.crop_name : `Crop ${id}`;
+  };
+  add("Calculation method", meta ? meta.label : method);
+  if (cfg.target_type) add("Target type", cfg.target_type);
+  if (cfg.team_target_type) add("Team target type", `${cfg.team_target_type} (your direct and indirect reports together)`);
+  if (Array.isArray(cfg.weights) && cfg.weights.length) add("Weighted targets", cfg.weights.map((w) => `${w.target_type} × ${w.weight}`).join(" · "));
+  const slabAmount = cfg.amount_mode === "percent_of_achievement" ? "% of the achieved value shown on the slab" : "fixed ₹ shown on the slab";
+  switch (method) {
+    case "fixed": {
+      const min = cfg.min_achievement_pct === null || cfg.min_achievement_pct === undefined ? 100 : cfg.min_achievement_pct;
+      add("Reward", `${inr(cfg.amount)} when achievement is ${pctText(min)} or more of the target`);
+      add("Achievement required", `${pctText(min)} of the target`);
+      break;
+    }
+    case "percentage": add("Reward", `${pctText(cfg.rate_pct)} of the achieved value`); break;
+    case "points": add("Reward", `1 point for every ${cfg.point_step || 10}% achievement × ${inr(cfg.points_rate)} per point`); break;
+    case "achievement-slab":
+    case "target-percentage":
+    case "weighted":
+    case "team":
+      add("Reward", `The slab your achievement % reaches pays the ${slabAmount}`);
+      if ((api.slabs || []).length) add("Achievement required", `${pctText(Math.min(...api.slabs.map((x) => Number(x.min_pct) || 0)))} (lowest slab)`);
+      break;
+    case "progressive-slab":
+      add("Reward", "Each slab band pays its rate % on the part of the target that falls inside the band");
+      if ((api.slabs || []).length) add("Achievement required", `${pctText(Math.min(...api.slabs.map((x) => Number(x.min_pct) || 0)))} (first band)`);
+      break;
+    case "per-unit": {
+      const unit = (V.PER_UNIT_UNITS.find((u) => u.id === cfg.unit) || {}).label || cfg.unit;
+      add("Reward", `${inr(cfg.rate)} per ${unit}`);
+      if (cfg.unit === "visits") {
+        const c = [];
+        if (cfg.require_gps) c.push("location (GPS) required");
+        if (cfg.min_duration) c.push(`at least ${cfg.min_duration} minute(s)`);
+        if (cfg.max_per_party) c.push(`at most ${cfg.max_per_party} per party`);
+        if (cfg.purpose) c.push(`purpose: ${cfg.purpose}`);
+        add("Visit conditions", c.join(" · ") || "verified visits");
+      }
+      if (cfg.unit === "distributors" && Array.isArray(cfg.count_stages)) add("Distributor stages counted", cfg.count_stages.join(", "));
+      if (cfg.unit === "abs" || cfg.unit === "packets") {
+        add("Crop filter", await cropName(cfg.crop_id));
+        if (Array.isArray(cfg.statuses)) add("ABS statuses counted", cfg.statuses.map((x) => String(x).replaceAll("_", " ").toLowerCase()).join(", "));
+      }
+      break;
+    }
+    case "milestone":
+      add("Reward", cfg.milestone_mode === "cumulative" ? "Every milestone you cross pays its reward (added together)" : "The highest milestone you cross pays its reward");
+      add("Milestone basis", { count: "number of ABS bookings", packets: "ABS packets / bags", amount: "₹ value" }[cfg.basis] || cfg.basis);
+      add("Crop filter", await cropName(cfg.crop_id));
+      break;
+    default: break;
+  }
+  if (Array.isArray(cfg.exclusions) && cfg.exclusions.length) {
+    add("Not counted", cfg.exclusions.map((x) => (V.EXCLUSIONS.find((e) => e.id === x) || {}).label || x).map((l) => l.replace(/^Exclude /, "")).join(", "));
+  }
+  if (Number(api.max_per_employee) > 0) add("Maximum per employee", inr(api.max_per_employee));
+  if (Number(api.max_combined) > 0) add("Maximum combined", inr(api.max_combined));
+  add("Combination rule", `${api.combination_rule}${COMBO_TEXT[api.combination_rule] ? ` — ${COMBO_TEXT[api.combination_rule]}` : ""}`);
+  add("Priority", api.priority);
+  add("Reward type", api.reward_type);
+  const f = V.FREQUENCIES.find((x) => x.label === api.frequency);
+  if (f && f.note) add("Calculation periods", f.note);
+  return out;
+};
+
+// The scheme as an assigned employee sees it: the LIVE (current) version only — never an open
+// draft — without admin-only fields (versions, drafts, creator, assignment count), plus terms.
+const employeeScheme = async (conn, s) => {
+  const version = await M.getVersion(conn, s.id, s.current_version);
+  const mapping = s.scheme_kind === "V2" ? await M.getMappings(conn, s.id, s.current_version) : null;
+  const api = toApi(s, { version, mapping });
+  ["versions", "draft", "draft_version", "editable", "assignmentCount", "created_by", "created_by_name", "created_at", "updated_at", "published_at", "activated_at", "closed_at", "archived_at"]
+    .forEach((k) => { delete api[k]; });
+  api.terms = await schemeTerms(conn, api);
+  return api;
+};
+
 // ---------------------------------------------------------------------- reads
 const listSchemes = async (req, q = {}) => {
   await context(req);
@@ -277,7 +375,10 @@ const getScheme = async (req, id) => {
   await context(req);
   const s = await M.getScheme(db, posInt(id, "Scheme"));
   if (!s) throw notFound("Scheme");
-  return fullScheme(db, s);
+  const full = await fullScheme(db, s);
+  // NEW (Dec 2026): readable terms of the current rule (same as employees see in the APK)
+  full.terms = await schemeTerms(db, full);
+  return full;
 };
 const getSchemeRow = async (conn, id, opts) => {
   const s = await M.getScheme(conn, posInt(id, "Scheme"), opts);
@@ -497,4 +598,5 @@ const removeAssignment = async (req, id) => {
 module.exports = {
   listSchemes, getScheme, getSchemeRow, createScheme, updateScheme, changeStatus, duplicateScheme, newVersion,
   listAssignments, assign, removeAssignment, toApi, fullScheme, FREQ_LABEL, COMBO_LABEL, ABS_ALLOWED,
+  schemeTerms, employeeScheme,
 };

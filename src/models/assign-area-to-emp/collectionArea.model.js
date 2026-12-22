@@ -137,10 +137,12 @@ const getCoverageValues = async (conn, managerId, key) => {
 };
 
 // ================= WRITE =================
+// CHANGED (Package T, 22 Dec 2026): only the hand-assigned rows (territory_id IS NULL).
+// Rows that come from an Assign Area territory are changed only by that territory.
 const deactivateActiveAreas = async (conn, employeeId) => {
   await conn.query(
     `UPDATE employee_collection_areas SET is_active = 0
-     WHERE employee_id = ? AND is_active = 1`,
+     WHERE employee_id = ? AND is_active = 1 AND territory_id IS NULL`,
     [employeeId]
   );
 };
@@ -170,8 +172,10 @@ const getActiveAreas = async (employeeId) => {
            a.district_id, d.district_name_english AS district_name,
            a.tehsil_id, t.tehsil_name,
            a.village_id, v.village_name,
-           a.is_override, a.override_reason, a.assigned_by, a.created_at
+           a.is_override, a.override_reason, a.assigned_by, a.created_at,
+           a.territory_id, tr.name AS territory_name
     FROM employee_collection_areas a
+    LEFT JOIN area_territories tr ON tr.id = a.territory_id
     LEFT JOIN geo_states s ON s.id = a.state_id
     LEFT JOIN geo_districts d ON d.id = a.district_id
     LEFT JOIN geo_tehsils t ON t.id = a.tehsil_id
@@ -198,8 +202,42 @@ const getEmployeesByLevel = async (departmentId, level) => {
   return rows;
 };
 
+// NEW (Package T): a named territory made from selected areas takes over the employee's own
+// (manual) rows for exactly those areas: they are ended (is_active = 0, kept as history).
+// unit = "district" | "tehsil" (from ROLE_AREA_CONFIG, never from the request)
+const deactivateManualAreasByUnit = async (conn, employeeId, unit, ids) => {
+  if (!ids.length) return 0;
+  const col = { district: "district_id", tehsil: "tehsil_id" }[unit];
+  if (!col) throw new Error(`Unknown unit: ${unit}`);
+  const levelSql = unit === "district" ? "AND tehsil_id IS NULL AND village_id IS NULL" : "AND village_id IS NULL";
+  const [r] = await conn.query(
+    `UPDATE employee_collection_areas SET is_active = 0
+      WHERE employee_id = ? AND is_active = 1 AND territory_id IS NULL AND ${col} IN (?) ${levelSql}`,
+    [employeeId, ids]
+  );
+  return r.affectedRows || 0;
+};
+
+// NEW (Package T): the employee's areas of `unit` that he already holds through a named
+// territory (a manual save must not add the same area a second time)
+const getTerritoryHeldIds = async (conn, employeeId, unit) => {
+  const col = { state: "state_id", district: "district_id", tehsil: "tehsil_id", village: "village_id" }[unit];
+  if (!col) throw new Error(`Unknown unit: ${unit}`);
+  const below = { state: "AND a.district_id IS NULL", district: "AND a.tehsil_id IS NULL AND a.village_id IS NULL", tehsil: "AND a.village_id IS NULL", village: "" }[unit];
+  const [rows] = await conn.query(
+    `SELECT a.${col} AS area_id, tr.name AS territory_name
+       FROM employee_collection_areas a
+       JOIN area_territories tr ON tr.id = a.territory_id
+      WHERE a.employee_id = ? AND a.is_active = 1 AND a.territory_id IS NOT NULL AND a.${col} IS NOT NULL ${below}`,
+    [employeeId]
+  );
+  return new Map(rows.map((r) => [Number(r.area_id), r.territory_name]));
+};
+
 module.exports = {
+  getTerritoryHeldIds, // NEW (Package T)
   getStates, getDistricts, getTehsils, getVillages,
   getEmployee, resolveAreas, getCoverageValues,
-  deactivateActiveAreas, insertAreas, getActiveAreas, getEmployeesByLevel
+  deactivateActiveAreas, insertAreas, getActiveAreas, getEmployeesByLevel,
+  deactivateManualAreasByUnit, // NEW (Package T)
 };

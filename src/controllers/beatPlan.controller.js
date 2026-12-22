@@ -113,7 +113,11 @@ const canEditDay = (plan, viewerId, date, row, today) => {
   return false;
 };
 
-const buildPlanPayload = async (plan, viewerId) => {
+// CHANGED (Package T, 22 Dec 2026): opts.canAct = the viewer manages this employee's plan from
+// the CRM (Admin / reporting chain, request names the employee); the buttons then work for him
+// as for the owner. Without it (every APK call) the payload is exactly as before.
+const buildPlanPayload = async (plan, viewerId, opts = {}) => {
+  const editorId = opts.canAct ? plan.user_id : viewerId;
   const owner = await model.getUserForPlan(plan.user_id);
   const holidays = await model.getHolidaySet(plan.week_start, plan.week_end);
   const rows = await model.getPlanDays(plan.id);
@@ -148,7 +152,7 @@ const buildPlanPayload = async (plan, viewerId) => {
       remark: r ? r.remark || "" : "",
       amend_status: r ? r.amend_status || "" : "",
       amend_remark: r ? r.amend_remark || "" : "",
-      can_edit: canEditDay(plan, viewerId, date, r, today),
+      can_edit: canEditDay(plan, editorId, date, r, today),
       resubmission_required: !!r && r.amend_status === "RESUBMIT_REQUIRED",
       change_request: change
         ? {
@@ -188,7 +192,7 @@ const buildPlanPayload = async (plan, viewerId) => {
     if (m) routeTo = { id: m.id, name: m.name, job_role: m.job_role };
   }
 
-  const isOwner = viewerId === plan.user_id;
+  const isOwner = editorId === plan.user_id;
   const editable = isOwner && EDITABLE.includes(plan.status);
 
   return {
@@ -214,6 +218,8 @@ const buildPlanPayload = async (plan, viewerId) => {
     totals,
     can_edit: editable,
     can_submit: editable && daysPlanned >= MIN_DAYS_TO_SUBMIT,
+    can_withdraw: isOwner && plan.status === "SUBMITTED",         // NEW (Package T)
+    managed_for_employee: !!opts.canAct && viewerId !== plan.user_id, // NEW (Package T)
     has_pending_amendments: rows.some((r) => r.amend_status === "PENDING"),
     resubmit_days: rows.filter((r) => r.amend_status === "RESUBMIT_REQUIRED").length,
     days,
@@ -240,10 +246,57 @@ const loadPlan = async (planId) => {
   return plan;
 };
 
+// ------------------------------------------------------------------ NEW (Package T, 22 Dec 2026)
+// Weekly plans of an employee managed from the CRM. Allowed: the employee himself (as before),
+// Admin / Super Admin, or anybody above the employee in the reporting chain (the people who
+// can approve his plans). The request must name the employee (employee_id in the body or the
+// query string); the APK never does, so every APK call keeps the owner-only rules.
+// Approval is unchanged: a submitted plan goes to the employee's reporting manager.
+const requestedEmployeeId = (req) => {
+  const raw = (req.body && req.body.employee_id) ?? (req.query && req.query.employee_id);
+  if (raw === undefined || raw === null || raw === "") return null;
+  return toId(raw, "employee_id");
+};
+
+const isAdminUser = async (req) => {
+  if (["ADMIN", "SUPER_ADMIN"].includes(req.user.role)) return true;
+  const access = await beatAccess.getBeatAccess(req.user.id);
+  return !!access.isAdmin;
+};
+
+const canActForEmployee = async (req, employeeId) => {
+  if (employeeId === req.user.id) return true;
+  if (await isAdminUser(req)) return true;
+  const team = await model.getSubordinateIds(req.user.id);
+  return team.includes(employeeId);
+};
+
+// whose plans this request is about: the named employee (checked) or the logged-in user
+const planOwnerOf = async (req) => {
+  const id = requestedEmployeeId(req);
+  if (id === null || id === req.user.id) return req.user.id;
+  const u = await model.getUserForPlan(id);
+  if (!u) throw new HttpError(404, "Employee not found");
+  if (!(await canActForEmployee(req, id))) {
+    throw new HttpError(403, "You cannot manage this employee's beat plans");
+  }
+  return id;
+};
+
+// may the logged-in user change this plan? the owner, or (request naming the owner) Admin /
+// reporting chain. Returns { canAct } for buildPlanPayload.
+const assertPlanActor = async (req, plan) => {
+  if (plan.user_id === req.user.id) return { canAct: false };
+  const named = requestedEmployeeId(req);
+  if (named === plan.user_id && (await canActForEmployee(req, plan.user_id))) return { canAct: true };
+  throw new HttpError(403, "This is not your plan");
+};
+
 // day edits are also allowed on an APPROVED plan (new days that need approval)
-const loadDayEditablePlan = async (userId, planId) => {
+// CHANGED (Package T): (req, planId); the actor check is assertPlanActor
+const loadDayEditablePlan = async (req, planId) => {
   const plan = await loadPlan(planId);
-  if (plan.user_id !== userId) throw new HttpError(403, "This is not your plan");
+  plan._actor = await assertPlanActor(req, plan);
   if (![...EDITABLE, "APPROVED"].includes(plan.status)) {
     throw new HttpError(
       409,
@@ -253,9 +306,9 @@ const loadDayEditablePlan = async (userId, planId) => {
   return plan;
 };
 
-const loadEditablePlan = async (userId, planId) => {
+const loadEditablePlan = async (req, planId) => {
   const plan = await loadPlan(planId);
-  if (plan.user_id !== userId) throw new HttpError(403, "This is not your plan");
+  plan._actor = await assertPlanActor(req, plan);
   if (!EDITABLE.includes(plan.status)) {
     throw new HttpError(
       409,
@@ -271,7 +324,8 @@ const loadEditablePlan = async (userId, planId) => {
 
 // GET /beats/my   -> beats the logged-in user can pick in Day Plan
 exports.getMyBeats = wrap(async (req, res) => {
-  const rows = await model.getBeatsForUser(req.user.id);
+  // CHANGED (Package T): ?employee_id= -> that employee's beats (Admin / reporting chain)
+  const rows = await model.getBeatsForUser(await planOwnerOf(req));
   const data = rows.map((b) => ({
     id: b.id,
     name: b.name,
@@ -903,7 +957,8 @@ exports.unmatchedAreaParties = wrap(async (req, res) => {
 
 // GET /plans   -> my recent plans + which week is "current"
 exports.listMyPlans = wrap(async (req, res) => {
-  const me = req.user.id;
+  // CHANGED (Package T): ?employee_id= -> that employee's plans (Admin / reporting chain)
+  const me = await planOwnerOf(req);
   const today = D.todayIST();
   const currentWeekStart = D.weekStartOf(today);
 
@@ -941,7 +996,10 @@ exports.listMyPlans = wrap(async (req, res) => {
 // POST /plans   body: { week_start? }   (any date inside the week is fine)
 // -> opens the plan for that week. Creates an empty DRAFT if there is none.
 exports.openPlan = wrap(async (req, res) => {
-  const me = req.user.id;
+  // CHANGED (Package T): body.employee_id -> open / create that employee's plan
+  const actorId = req.user.id;
+  const me = await planOwnerOf(req);
+  const canAct = me !== actorId;
   const today = D.todayIST();
   const currentWeekStart = D.weekStartOf(today);
 
@@ -969,7 +1027,7 @@ exports.openPlan = wrap(async (req, res) => {
         weekStart,
         weekEnd: D.weekEndOf(weekStart),
       });
-      await model.addLog(id, "CREATED", me);
+      await model.addLog(id, "CREATED", actorId, canAct ? "Created from the CRM for the employee" : undefined);
       plan = await model.getPlanById(id);
       created = true;
     } catch (err) {
@@ -984,7 +1042,7 @@ exports.openPlan = wrap(async (req, res) => {
 
   return ok(
     res,
-    await buildPlanPayload(plan, me),
+    await buildPlanPayload(plan, actorId, { canAct }),
     created ? "Plan created" : "Plan loaded",
     created ? 201 : 200,
   );
@@ -1000,7 +1058,12 @@ exports.getPlan = wrap(async (req, res) => {
     throw new HttpError(403, "You cannot view this plan");
   }
 
-  const payload = await buildPlanPayload(plan, me);
+  // NEW (Package T): ?employee_id=<owner> from the CRM -> edit buttons for Admin / reporting chain
+  let canAct = false;
+  if (plan.user_id !== me && requestedEmployeeId(req) === plan.user_id) {
+    canAct = await canActForEmployee(req, plan.user_id);
+  }
+  const payload = await buildPlanPayload(plan, me, { canAct });
   payload.logs = await model.getLogs(plan.id);
   payload.new_dealers_done = await hist.countNewDealers(
     plan.user_id,
@@ -1019,7 +1082,8 @@ exports.saveDay = wrap(async (req, res) => {
   const date = req.params.date;
   if (!D.isValidDate(date)) throw new HttpError(400, "date must be YYYY-MM-DD");
 
-  const plan = await loadDayEditablePlan(me, planId);
+  const plan = await loadDayEditablePlan(req, planId);
+  const actorOpts = plan._actor;
 
   if (date < plan.week_start || date > plan.week_end) {
     throw new HttpError(400, "This date is outside the plan week");
@@ -1028,7 +1092,7 @@ exports.saveDay = wrap(async (req, res) => {
     throw new HttpError(400, "You cannot plan a past date");
   }
 
-  const owner = await model.getUserForPlan(me);
+  const owner = await model.getUserForPlan(plan.user_id); // CHANGED (Package T): the plan's employee
   const holidays = await model.getHolidaySet(date, date);
   const reason = D.nonWorkingReason(date, owner && owner.week_off, holidays);
   if (reason) {
@@ -1036,7 +1100,7 @@ exports.saveDay = wrap(async (req, res) => {
       400,
       reason === "HOLIDAY"
         ? "This date is a company holiday"
-        : "This date is your weekly off",
+        : actorOpts.canAct ? "This date is the employee's weekly off" : "This date is your weekly off",
     );
   }
 
@@ -1055,8 +1119,8 @@ exports.saveDay = wrap(async (req, res) => {
   }
 
   const beatId = toId(req.body.beat_id, "beat_id");
-  const beat = await model.getBeatForUser(beatId, me);
-  if (!beat) throw new HttpError(400, "This beat is not assigned to you");
+  const beat = await model.getBeatForUser(beatId, plan.user_id);
+  if (!beat) throw new HttpError(400, actorOpts.canAct ? "This beat is not assigned to this employee" : "This beat is not assigned to you");
 
   // a day revised through an approved Beat Change Request
   const change = addOn ? await rpt.getActiveChangeForDay(planId, date) : null;
@@ -1123,7 +1187,7 @@ exports.saveDay = wrap(async (req, res) => {
   const fresh = await loadPlan(planId);
   return ok(
     res,
-    await buildPlanPayload(fresh, me),
+    await buildPlanPayload(fresh, me, actorOpts),
     change
       ? "Revised beat sent to your manager for approval"
       : addOn
@@ -1139,7 +1203,7 @@ exports.clearDay = wrap(async (req, res) => {
   const date = req.params.date;
   if (!D.isValidDate(date)) throw new HttpError(400, "date must be YYYY-MM-DD");
 
-  const plan = await loadDayEditablePlan(me, planId);
+  const plan = await loadDayEditablePlan(req, planId);
   if (date < D.todayIST()) {
     throw new HttpError(400, "You cannot change a past date");
   }
@@ -1165,14 +1229,15 @@ exports.clearDay = wrap(async (req, res) => {
   }
 
   const fresh = await loadPlan(planId);
-  return ok(res, await buildPlanPayload(fresh, me), "Day plan cleared");
+  return ok(res, await buildPlanPayload(fresh, me, plan._actor), "Day plan cleared");
 });
 
 // POST /plans/:id/submit   -> send to the reporting manager
 exports.submitPlan = wrap(async (req, res) => {
   const me = req.user.id;
   const planId = toId(req.params.id, "plan id");
-  const plan = await loadEditablePlan(me, planId);
+  const plan = await loadEditablePlan(req, planId);
+  const actorOpts = plan._actor;
 
   const planned = await model.countPlannedDays(planId);
   if (planned < MIN_DAYS_TO_SUBMIT) {
@@ -1182,7 +1247,8 @@ exports.submitPlan = wrap(async (req, res) => {
     );
   }
 
-  const employee = await model.getUserForPlan(me);
+  // CHANGED (Package T): the plan's employee (= me for the APK); approval rules unchanged
+  const employee = await model.getUserForPlan(plan.user_id);
   const approverId = await resolveApproverId(employee);
 
   // top of the hierarchy (nobody to report to) -> auto approved
@@ -1199,7 +1265,7 @@ exports.submitPlan = wrap(async (req, res) => {
 
     await model.addLog(planId, "AUTO_APPROVED", me, "No reporting manager");
     const fresh = await loadPlan(planId);
-    return ok(res, await buildPlanPayload(fresh, me), "Plan approved automatically");
+    return ok(res, await buildPlanPayload(fresh, me, actorOpts), "Plan approved automatically");
   }
 
   const done = await model.transitionStatus(planId, EDITABLE, {
@@ -1212,7 +1278,7 @@ exports.submitPlan = wrap(async (req, res) => {
   });
   if (!done) throw new HttpError(409, "Plan status has just changed, please refresh");
 
-  await model.addLog(planId, "SUBMITTED", me);
+  await model.addLog(planId, "SUBMITTED", me, actorOpts.canAct ? `Submitted from the CRM for ${employee.name}` : undefined);
 
   notify([approverId], {
     planId,
@@ -1222,7 +1288,7 @@ exports.submitPlan = wrap(async (req, res) => {
   });
 
   const fresh = await loadPlan(planId);
-  return ok(res, await buildPlanPayload(fresh, me), "Plan submitted for approval");
+  return ok(res, await buildPlanPayload(fresh, me, actorOpts), "Plan submitted for approval");
  
 });
 
@@ -1231,7 +1297,7 @@ exports.withdrawPlan = wrap(async (req, res) => {
   const me = req.user.id;
   const planId = toId(req.params.id, "plan id");
   const plan = await loadPlan(planId);
-  if (plan.user_id !== me) throw new HttpError(403, "This is not your plan");
+  const actorOpts = await assertPlanActor(req, plan); // CHANGED (Package T): owner or Admin / reporting chain
 
   const done = await model.transitionStatus(planId, ["SUBMITTED"], {
     status: "DRAFT",
@@ -1246,7 +1312,7 @@ exports.withdrawPlan = wrap(async (req, res) => {
 
   clearPending(planId);
   const fresh = await loadPlan(planId);
-  return ok(res, await buildPlanPayload(fresh, me), "Plan withdrawn");
+  return ok(res, await buildPlanPayload(fresh, me, actorOpts), "Plan withdrawn");
 });
 
 // ------------------------------------------------------------------

@@ -277,6 +277,9 @@ const myIncentives = async (req) => {
     const s = await M.getScheme(db, a.scheme_id);
     if (!s || s.scheme_kind !== "V2") continue;
     const card = { scheme_id: s.id, code: s.scheme_code, name: s.name, category: s.category, frequency: schemes.FREQ_LABEL[s.frequency], status: V.SCHEME_STATUS_LABEL[s.status], start_date: s.valid_from, end_date: s.valid_to, effective_from: a.effective_from, effective_to: a.effective_to };
+    // NEW (Dec 2026): the complete live scheme configuration and its readable terms (APK details)
+    card.details = await schemes.employeeScheme(db, s);
+    try { card.current_period = (({ key, label, start, end }) => ({ key, label, start, end }))(periodForScheme(s, cur)); } catch (_) { card.current_period = null; }
     if (["PUBLISHED", "DRAFT"].includes(s.status) || s.valid_from > today || a.effective_from > today) { upcoming.push(card); continue; }
     if (s.status !== "ACTIVE") continue;
     active.push(card);

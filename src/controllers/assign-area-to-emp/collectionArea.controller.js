@@ -144,11 +144,22 @@ exports.getEmployeeCollectionAreas = async (req, res) => {
       tehsil: "tehsil_name", village: "village_name"
     };
 
-    const areas = rows.map((r) => ({
-      ...r,
-      area_id: cfg ? r[`${cfg.unit}_id`] : null,
-      label: cfg ? cfg.levels.map((l) => r[nameOf[l]]).join(" / ") : null
-    }));
+    // CHANGED (Package T): a row from an Assign Area territory has source "TERRITORY" and no
+    // area_id, so the manual pickers never pre-select it (a manual save never changes it);
+    // its label is built from the levels it really has.
+    const fullLabel = (r) =>
+      [r.state_name, r.district_name, r.tehsil_name, r.village_name].filter(Boolean).join(" / ");
+    const areas = rows.map((r) => {
+      const fromTerritory = r.territory_id !== null && r.territory_id !== undefined;
+      return {
+        ...r,
+        source: fromTerritory ? "TERRITORY" : "MANUAL",
+        area_id: !fromTerritory && cfg ? r[`${cfg.unit}_id`] : null,
+        label: fromTerritory
+          ? fullLabel(r)
+          : cfg ? cfg.levels.map((l) => r[nameOf[l]]).join(" / ") : null
+      };
+    });
 
     res.status(200).json({
       success: true,
@@ -252,6 +263,17 @@ if (!empRole) {
         throw new AppError(400, `Invalid ${cfg.unit} id(s) for role ${empRole}: ${missing.join(", ")}`);
       }
 
+      // NEW (Package T): an area he already holds through a named territory is not added again
+      const held = await model.getTerritoryHeldIds(connection, employeeId, cfg.unit);
+      const twice = ids.filter((id) => held.has(id));
+      if (twice.length) {
+        const names = [...new Set(twice.map((id) => held.get(id)))].join(", ");
+        throw new AppError(409, `${twice.length} selected area(s) are already in this employee's territory (${names}). Remove them from the selection, or edit the territory.`, {
+          code: "AREA_IN_TERRITORY",
+          area_ids: twice
+        });
+      }
+
       const { outside, message } = await findOutsideCoverage(connection, employee, cfg, rows);
 
       if (outside.size && !wantsOverride) {
@@ -319,3 +341,7 @@ exports.assignCollectionAreas = (req, res) => {
   req.params.employeeId = req.body?.employee_id;
   return exports.saveEmployeeCollectionAreas(req, res);
 };
+
+// NEW (Package T): the same role rules for the named-territory save on Assign Area
+// (controllers/assign-area-to-emp/areaTerritory.controller.js). Not a route.
+exports._areaRules = { ROLE_AREA_CONFIG, roleOfEmployee, normalizeRole, findOutsideCoverage };

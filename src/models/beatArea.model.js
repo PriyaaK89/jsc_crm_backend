@@ -37,9 +37,11 @@ const hasPartyAudit = () => probe("beat_parties_audit", "SELECT added_by, added_
 
 // ------------------------------------------------------------------ name matching
 // LOWER + remove spaces, "-" and "." (MySQL and SQLite both have LOWER / REPLACE / TRIM / COALESCE)
-const NORM = (expr) =>
-  `LOWER(REPLACE(REPLACE(REPLACE(TRIM(COALESCE(${expr}, '')), ' ', ''), '-', ''), '.', ''))`;
+
 const normText = (s) => String(s || "").trim().toLowerCase().replace(/[\s.-]+/g, "");
+// force one collation so customers (unicode_ci) and geo_* tables (general_ci) can be compared
+const NORM = (expr) =>
+  `LOWER(REPLACE(REPLACE(REPLACE(TRIM(COALESCE(${expr}, '')), ' ', ''), '-', ''), '.', '')) COLLATE utf8mb4_unicode_ci`;
 
 // a customer c (with its distributor ledger dl LEFT JOINed) lies in one of the Tehsils "IN (?)"
 const AREA_MATCH = `EXISTS (
@@ -316,7 +318,79 @@ const getAllActiveUserIds = async () => {
   return rows.map((r) => Number(r.id));
 };
 
+// ------------------------------------------------------------------ NEW (Package T, 22 Dec 2026)
+// The parties that lie in a beat's area (its Tehsils), using the same AREA_MATCH rule as
+// Manage Beats. Used by attendance (list of the area's parties) and by the visit check.
+const AREA_FROM = `
+  FROM customers c
+  LEFT JOIN ledgers dl ON dl.id = c.distributor_ledger_id`;
+
+// Tehsil ids of one beat (empty before SQL C1, or for a classic beat)
+const getBeatTehsilIds = async (beatId, runner = db) => {
+  if (!beatId || !(await hasAreaSchema())) return [];
+  const [rows] = await runner.query(
+    "SELECT tehsil_id FROM beat_areas WHERE beat_id = ? ORDER BY sort_order ASC, id ASC",
+    [beatId],
+  );
+  return rows.map((r) => Number(r.tehsil_id)).filter((v) => v > 0);
+};
+
+// customers.id and distributor ledger ids of every party in these Tehsils
+const areaPartyIdSets = async (tehsilIds, runner = db) => {
+  if (!tehsilIds.length) return { customerIds: [], ledgerIds: [] };
+  const [rows] = await runner.query(
+    `SELECT c.id, c.type, c.distributor_ledger_id AS ledger_id ${AREA_FROM} WHERE ${AREA_MATCH}`,
+    [tehsilIds],
+  );
+  return {
+    customerIds: rows.map((r) => Number(r.id)),
+    ledgerIds: rows
+      .filter((r) => r.type === "distributor" && r.ledger_id !== null && r.ledger_id !== undefined)
+      .map((r) => Number(r.ledger_id)),
+  };
+};
+
+// is this one customer in these Tehsils?
+const isPartyInAreas = async (customerId, tehsilIds, runner = db) => {
+  if (!customerId || !tehsilIds.length) return false;
+  const [rows] = await runner.query(
+    `SELECT 1 ${AREA_FROM} WHERE c.id = ? AND ${AREA_MATCH} LIMIT 1`,
+    [customerId, tehsilIds],
+  );
+  return rows.length > 0;
+};
+
+// for the attendance screen: the area's parties (first `limit` by name) + counts per type
+const listAreaPartiesForAttendance = async (tehsilIds, limit = 300) => {
+  if (!tehsilIds.length) return { parties: [], total: 0, counts: { distributor: 0, retailer: 0, farmer: 0 } };
+  const [rows] = await db.query(
+    `SELECT c.id, c.type, c.distributor_ledger_id AS ledger_id, ${plan.PARTY_NAME} AS name,
+            c.area, c.town, c.district
+     ${AREA_FROM}
+     WHERE ${AREA_MATCH}
+     ORDER BY c.type ASC, name ASC`,
+    [tehsilIds],
+  );
+  const counts = { distributor: 0, retailer: 0, farmer: 0 };
+  for (const r of rows) counts[r.type] = (counts[r.type] || 0) + 1;
+  return {
+    total: rows.length,
+    counts,
+    parties: rows.slice(0, limit).map((r) => ({
+      id: Number(r.id),
+      type: r.type,
+      ledger_id: r.ledger_id === null || r.ledger_id === undefined ? null : Number(r.ledger_id),
+      name: r.name,
+      place: [r.area || r.town, r.district].filter(Boolean).join(", "),
+    })),
+  };
+};
+
 module.exports = {
+  getBeatTehsilIds,
+  areaPartyIdSets,
+  isPartyInAreas,
+  listAreaPartiesForAttendance,
   hasAreaSchema,
   hasStartEnd,
   hasPartyAudit,

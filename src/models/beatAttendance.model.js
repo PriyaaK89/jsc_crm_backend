@@ -5,6 +5,7 @@
 const db = require("../config/db");
 const { todayIST } = require("../utils/istDate"); // NEW (Dec 2026)
 const { sharedBeatPartySql } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
+const areaModel = require("./beatArea.model"); // NEW (Package T): parties of a beat's area
 
 const PARTY_NAME = `COALESCE(NULLIF(c.firm_name, ''), c.name)`;
 
@@ -98,9 +99,16 @@ const resolveAttendanceBeats = async (userId, date) => {
     });
   }
 
-  return {
-    scope,
-    beats: beats.map((b) => ({
+  // NEW (Package T, 22 Dec 2026): an area beat (Tehsils) also lists the distributors, retailers
+  // and farmers that lie in its area; visits are then allowed to those parties as well
+  const areasByBeat = await areaModel.getAreasForBeats(beats.map((b) => Number(b.id)));
+  const out = [];
+  for (const b of beats) {
+    const areas = areasByBeat.get(Number(b.id)) || [];
+    const area = b.source === "ADHOC" || !areas.length
+      ? { parties: [], total: 0, counts: { distributor: 0, retailer: 0, farmer: 0 } }
+      : await areaModel.listAreaPartiesForAttendance(areas.map((a) => a.tehsil_id));
+    out.push({
       id: b.id,
       name: b.name,
       market_area: b.market_area || "",
@@ -108,8 +116,19 @@ const resolveAttendanceBeats = async (userId, date) => {
       total_km: Number(b.total_km) || 0,
       is_new_location: b.source === "ADHOC",
       parties: byBeat.get(b.id) || [],
-    })),
-  };
+      areas: areas.map((a) => ({
+        district_id: a.district_id,
+        district_name: a.district_name,
+        tehsil_id: a.tehsil_id,
+        tehsil_name: a.tehsil_name,
+      })),
+      area_parties: area.parties,
+      area_party_total: area.total,
+      area_party_counts: area.counts,
+    });
+  }
+
+  return { scope, beats: out };
 };
 
 // ---------------------------------------------------------------------

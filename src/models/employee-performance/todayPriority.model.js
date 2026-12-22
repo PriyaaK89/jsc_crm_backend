@@ -162,8 +162,15 @@ exports.getDemoFollowUps = async (employeeId, today, lookbackDays = 30) => {
        d.status,
        d.village,
        d.district,
-       d.results_count,
-       d.results_count + 1 AS next_result_no,
+       -- CHANGED (22 Dec 2026, product-wise results): the next result still open on the demo =
+       -- the lowest progress among its customers that are not done (each customer's count is the
+       -- lowest among its products); a demo without customers keeps its own counter
+       COALESCE((SELECT MIN(dcp.results_count) FROM demo_request_customers dcp
+                  WHERE dcp.demo_id = d.id AND dcp.is_removed = 0 AND dcp.result_status <> 'COMPLETED'),
+                d.results_count) AS results_count,
+       COALESCE((SELECT MIN(dcp.results_count) FROM demo_request_customers dcp
+                  WHERE dcp.demo_id = d.id AND dcp.is_removed = 0 AND dcp.result_status <> 'COMPLETED'),
+                d.results_count) + 1 AS next_result_no,
        DATE_FORMAT(${DUE}, '%Y-%m-%d') AS due_date,
        cr.crop_name,
        (SELECT COALESCE(NULLIF(c.firm_name, ''), c.name)
@@ -187,6 +194,24 @@ exports.getDemoFollowUps = async (employeeId, today, lookbackDays = 30) => {
      ORDER BY (${DUE} = ?) DESC, ${DUE} ASC`,
     [DEMO_RESULT_ELIGIBLE_STATUSES, DEMO_MAX_RESULTS, employeeId, today, today, lookbackDays, today]
   );
+  // NEW (22 Dec 2026): a demo with products of different crops shows every product's crop
+  if (rows.length) {
+    const [crops] = await db.query(
+      `SELECT i.demo_id, c.crop_name
+         FROM demo_request_items i JOIN crops c ON c.id = i.result_crop_id
+        WHERE i.demo_id IN (?) ORDER BY i.demo_id, i.id`,
+      [rows.map((r) => r.demo_id)]
+    );
+    const byDemo = new Map();
+    for (const c of crops) {
+      if (!byDemo.has(c.demo_id)) byDemo.set(c.demo_id, []);
+      if (!byDemo.get(c.demo_id).includes(c.crop_name)) byDemo.get(c.demo_id).push(c.crop_name);
+    }
+    for (const r of rows) {
+      const list = byDemo.get(r.demo_id) || [];
+      if (list.length) r.crop_name = list.join(', ');
+    }
+  }
   return rows;
 };
 

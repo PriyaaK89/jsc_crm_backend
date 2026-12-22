@@ -379,20 +379,211 @@ function calcSingleItem(product) {
   };
 }
 
+// ---------------------------------------------- NEW (Package G): several products
+// products: [{ demo_item_id?, stock_item_id, item_name, qty, unit, rate, is_free_sample }]
+function calcProducts(products) {
+  if (!Array.isArray(products) || products.length === 0) {
+    throw new HttpError(400, 'At least one product is required');
+  }
+  const seen = new Set();
+  let total = 0;
+  const clean = products.map((p) => {
+    const { clean: c } = calcSingleItem(p);
+    const key = String(c.stock_item_id);
+    if (seen.has(key)) throw new HttpError(400, `${c.item_name || 'The same product'} is added more than once`);
+    seen.add(key);
+    total += c.amount;
+    return { ...c, demo_item_id: p && p.demo_item_id ? Number(p.demo_item_id) : null };
+  });
+  return { clean, total: +total.toFixed(2) };
+}
+
+// Sets every product's unit to its base unit and returns the demo crop.
+// CHANGED (21 Dec 2026): products of one demo may belong to different crops (or have no crop).
+// Each product keeps its own crop (its stock item's crop); the demo's crop is the FIRST product's
+// crop (used by the result forms). enforceSameCrop is kept only so older callers still work; it
+// no longer refuses anything.
+// eslint-disable-next-line no-unused-vars
+async function prepareProductStock(conn, clean, { enforceSameCrop = false } = {}) {
+  const ids = clean.map((c) => c.stock_item_id);
+  const [rows] = await conn.query(
+    `SELECT si.id, si.item_name, si.crop_id, u.symbol AS base_unit
+       FROM stock_items si LEFT JOIN units u ON u.id = si.unit_id WHERE si.id IN (?)`,
+    [ids]
+  );
+  const byId = new Map(rows.map((r) => [String(r.id), r]));
+  for (const c of clean) {
+    const s = byId.get(String(c.stock_item_id));
+    if (!s) throw new HttpError(404, 'Selected stock item was not found');
+    // CHANGED (stock-ledger): the demo quantity is always in the item's base unit
+    if (s.base_unit) c.unit = s.base_unit;
+    if (!c.item_name) c.item_name = s.item_name || null;
+    c.crop_id = s.crop_id == null ? null : Number(s.crop_id);
+  }
+  return clean[0].crop_id;
+}
+
+// CHANGED (22 Dec 2026): result_crop_id = the crop of this product's Result 2 / 3 (its stock
+// item's crop; NULL when the stock item has none — the employee then chooses it at Result 2)
+async function insertItem(conn, demoId, i) {
+  const [r] = await conn.query(
+    `INSERT INTO demo_request_items
+      (demo_id, stock_item_id, item_name, qty, unit, rate, is_free_sample, amount, result_crop_id)
+     VALUES (?,?,?,?,?,?,?,?,?)`,
+    [demoId, i.stock_item_id, i.item_name, i.qty, i.unit, i.rate, i.is_free_sample, i.amount, i.crop_id == null ? null : i.crop_id]
+  );
+  return r.insertId;
+}
+
+async function getItemRows(conn, demoId) {
+  const [rows] = await conn.query(
+    `SELECT id, stock_item_id, item_name, qty, unit, rate, is_free_sample, amount,
+            stock_godown_id, stock_batch_no, stock_issued_qty, stock_issued_at, result_crop_id
+       FROM demo_request_items WHERE demo_id = ? ORDER BY id`,
+    [demoId]
+  );
+  return rows;
+}
+
+/**
+ * Edit the demo's products IN PLACE (rows keep their id, so customer quantities and issued
+ * stock stay linked). A row is matched by demo_item_id, otherwise by stock item.
+ * opts.stockIssued: once stock is issued, products can't be added, removed or swapped.
+ * Returns { total, items, changes: [text] }
+ */
+async function syncProducts(conn, demoId, products, { stockIssued = false } = {}) {
+  const { clean, total } = calcProducts(products);
+  const existing = await getItemRows(conn, demoId);
+  const byId = new Map(existing.map((e) => [Number(e.id), e]));
+  const used = new Set();
+
+  // pair each incoming product with an existing row
+  for (const c of clean) {
+    if (c.demo_item_id) {
+      if (!byId.has(c.demo_item_id)) throw new HttpError(400, `Product row ${c.demo_item_id} is not part of this demo`);
+      if (used.has(c.demo_item_id)) throw new HttpError(400, `Product row ${c.demo_item_id} is listed more than once`);
+      used.add(c.demo_item_id);
+    }
+  }
+  for (const c of clean) {
+    if (c.demo_item_id) continue;
+    const match = existing.find((e) => !used.has(Number(e.id)) && String(e.stock_item_id) === String(c.stock_item_id));
+    if (match) { c.demo_item_id = Number(match.id); used.add(Number(match.id)); }
+  }
+  const removed = existing.filter((e) => !used.has(Number(e.id)));
+  const added = clean.filter((c) => !c.demo_item_id);
+  const swapped = clean.filter((c) => c.demo_item_id && String(byId.get(c.demo_item_id).stock_item_id) !== String(c.stock_item_id));
+
+  if (stockIssued && (removed.length || added.length || swapped.length)) {
+    throw new HttpError(400, 'Stock was already issued for this demo, so products cannot be added, removed or changed');
+  }
+  if (removed.some((e) => e.stock_issued_at)) {
+    throw new HttpError(400, 'Stock was already issued for this product, so it cannot be removed');
+  }
+  // NEW (22 Dec 2026): a product with results (or field tracks) keeps its row and its stock item,
+  // so its results can never be lost or moved to another product
+  const progress = require('./demoProgress.model');
+  for (const e of removed) {
+    if (await progress.itemHasResults(conn, e.id)) {
+      throw new HttpError(400, `Results are recorded for ${e.item_name || 'this product'}, so it cannot be removed`);
+    }
+  }
+  for (const c of swapped) {
+    if (await progress.itemHasResults(conn, c.demo_item_id)) {
+      const before = byId.get(c.demo_item_id);
+      throw new HttpError(400, `Results are recorded for ${before.item_name || 'this product'}, so it cannot be changed to another stock item`);
+    }
+  }
+
+  // CHANGED (21 Dec 2026): products never change the Demo Crop (chosen separately, see
+  // setDemoCropOnEdit); each product keeps its own crop from its stock item
+  await prepareProductStock(conn, clean);
+
+  await ensureAllocRows(conn, demoId);
+  const changes = [];
+  for (const e of removed) {
+    // demo_customer_item_allocations also cascades on this FK; deleted explicitly to be clear
+    await conn.query('DELETE FROM demo_customer_item_allocations WHERE demo_item_id = ? AND demo_id = ?', [e.id, demoId]);
+    await conn.query('DELETE FROM demo_request_items WHERE id = ? AND demo_id = ?', [e.id, demoId]);
+    changes.push(`product removed: ${e.item_name || e.stock_item_id}`);
+  }
+  for (const c of clean) {
+    if (c.demo_item_id) {
+      const before = byId.get(c.demo_item_id);
+      await conn.query(
+        `UPDATE demo_request_items
+            SET stock_item_id = ?, item_name = ?, qty = ?, unit = ?, rate = ?, is_free_sample = ?, amount = ?
+          WHERE id = ? AND demo_id = ?`,
+        [c.stock_item_id, c.item_name, c.qty, c.unit, c.rate, c.is_free_sample, c.amount, c.demo_item_id, demoId]
+      );
+      if (String(before.stock_item_id) !== String(c.stock_item_id)) {
+        // NEW (22 Dec 2026): another stock item (no results yet): its crop becomes the result crop
+        await conn.query('UPDATE demo_request_items SET result_crop_id = ? WHERE id = ? AND demo_id = ?', [c.crop_id == null ? null : c.crop_id, c.demo_item_id, demoId]);
+        changes.push(`product ${before.item_name || before.stock_item_id} -> ${c.item_name || c.stock_item_id}`);
+      }
+      if (Number(before.qty) !== Number(c.qty)) changes.push(`${c.item_name || 'product'} qty ${Number(before.qty)} -> ${c.qty}`);
+    } else {
+      c.demo_item_id = await insertItem(conn, demoId, c);
+      changes.push(`product added: ${c.item_name || c.stock_item_id} (${c.qty} ${c.unit || ''})`.replace(' )', ')'));
+    }
+  }
+  await conn.query('UPDATE demo_requests SET total_value = ? WHERE id = ?', [total, demoId]);
+  // NEW (22 Dec 2026): demo_requests.crop_id follows the first product's result crop
+  if (removed.length || added.length || swapped.length) await progress.syncDemoCrop(conn, demoId);
+  if (removed.length) await refreshCustomerTotals(conn, demoId);
+  return { total, items: await getItemRows(conn, demoId), changes };
+}
+
+// ---------------------------------------------- NEW (21 Dec 2026): the Demo Crop
+// demo_requests.crop_id = the Demo Crop: it controls the result forms (crop-growth fields of
+// Result 2 / 3). It is chosen on the form, separately from the products' own crops.
+async function requireActiveCrop(conn, raw) {
+  const id = Number(raw);
+  if (raw === undefined || raw === null || raw === '' || !Number.isInteger(id) || id <= 0) {
+    throw new HttpError(400, 'Select the Demo Crop');
+  }
+  const [[crop]] = await conn.query('SELECT id FROM crops WHERE id = ? AND is_active = 1', [id]);
+  if (!crop) throw new HttpError(400, 'The selected Demo Crop is not an active crop');
+  return id;
+}
+
+// Change of the Demo Crop on edit — the same rules as the result screen (demoResult.setDemoCrop):
+// once a crop is set only an approver may change it, and never after growth values are recorded.
+// Returns a change text, or null when nothing changed.
+async function setDemoCropOnEdit(conn, demo, raw, { approver }) {
+  if (raw === undefined) return null;
+  const cropId = await requireActiveCrop(conn, raw);
+  if (demo.crop_id && Number(demo.crop_id) === cropId) return null;
+  if (demo.crop_id && !approver) throw new HttpError(400, 'The Demo Crop is already set. Ask an approver to change it.');
+  const [[{ cnt }]] = await conn.query(
+    `SELECT COUNT(*) AS cnt FROM demo_result_growth_values v
+       JOIN demo_results r ON r.id = v.demo_result_id
+      WHERE r.demo_id = ?`,
+    [demo.id]
+  );
+  if (demo.crop_id && cnt > 0) throw new HttpError(400, 'Growth values are already recorded for the current Demo Crop, so it cannot be changed');
+  await conn.query('UPDATE demo_requests SET crop_id = ? WHERE id = ?', [cropId, demo.id]);
+  const [[names]] = await conn.query('SELECT (SELECT crop_name FROM crops WHERE id = ?) AS old_name, (SELECT crop_name FROM crops WHERE id = ?) AS new_name', [demo.crop_id || 0, cropId]);
+  return `Demo Crop ${names.old_name || 'none'} -> ${names.new_name}`;
+}
+
 // One product per demo. Customer allocation lives in demo_request_customers
 // (see demoCustomer.model.js) — party_id/party_type are no longer stored
 // directly on demo_requests.
+// CHANGED (Package G): b.products (several products); b.product still works.
+// CHANGED (21 Dec 2026): products may be of different crops. The Demo Crop is chosen by the user
+// (b.demo_crop_id, required, an active crop) and controls the result forms; it is never taken
+// from a product.
+// CHANGED (22 Dec 2026, product-wise results): there is no separate Demo Crop any more. Each
+// product keeps its own crop (demo_request_items.result_crop_id = its stock item's crop) for its
+// own results; demo_requests.crop_id = the first product's crop (older screens and list filters).
+// A demo_crop_id sent by an older app is ignored.
 async function insertDemo(conn, b, userId) {
-  const { clean, total } = calcSingleItem(b.product);
-
-  // CHANGED (stock-ledger): the demo quantity is always in the item's base unit
-  const [[stock]] = await conn.query(
-    `SELECT si.crop_id, u.symbol AS base_unit
-     FROM stock_items si LEFT JOIN units u ON u.id = si.unit_id WHERE si.id = ?`,
-    [clean.stock_item_id]
-  );
-  if (!stock) throw new HttpError(404, 'Selected stock item was not found');
-  if (stock.base_unit) clean.unit = stock.base_unit;
+  const products = Array.isArray(b.products) ? b.products : [b.product];
+  const { clean: list, total } = calcProducts(products);
+  await prepareProductStock(conn, list);
+  const clean = list[0];
+  const stock = { crop_id: clean.crop_id == null ? null : clean.crop_id };
 
   const [r] = await conn.query(
     `INSERT INTO demo_requests
@@ -416,40 +607,207 @@ async function insertDemo(conn, b, userId) {
   const demoId = r.insertId;
   const demoNo = `DEMO-${new Date().getFullYear()}-${String(demoId).padStart(2, '0')}`;
   await conn.query('UPDATE demo_requests SET demo_no = ? WHERE id = ?', [demoNo, demoId]);
-  await insertItems(conn, demoId, [clean]);
-  return { demoId, demoNo, total, productQty: clean.qty };
+  for (const it of list) it.demo_item_id = await insertItem(conn, demoId, it);
+  const items = list.map((it) => ({ id: it.demo_item_id, stock_item_id: it.stock_item_id, item_name: it.item_name, qty: it.qty, unit: it.unit }));
+  return { demoId, demoNo, total, productQty: clean.qty, items };
 }
 
 // One demo = one product row. Used by updateDemo when admin/owner changes
 // the product itself.
-async function replaceSingleItem(conn, demoId, product) {
-  const { clean, total } = calcSingleItem(product);
+// CHANGED (Package G): changes the FIRST product row in place (it no longer deletes and
+// re-inserts the rows, which would drop the customer quantities). Other products are kept.
+async function replaceSingleItem(conn, demoId, product, opts = {}) {
+  const existing = await getItemRows(conn, demoId);
+  const rest = existing.slice(1).map((e) => ({
+    demo_item_id: e.id, stock_item_id: e.stock_item_id, item_name: e.item_name, qty: e.qty,
+    unit: e.unit, rate: e.rate, is_free_sample: e.is_free_sample,
+  }));
+  const first = existing.length && !(product && product.demo_item_id) ? { ...product, demo_item_id: existing[0].id } : product;
+  const r = await syncProducts(conn, demoId, [first, ...rest], opts);
+  return { total: r.total, qty: Number(r.items[0].qty), items: r.items, changes: r.changes };
+}
 
-  // CHANGED (stock-ledger): the demo quantity is always in the item's base unit
-  const [[stock]] = await conn.query(
-    `SELECT si.crop_id, u.symbol AS base_unit
-     FROM stock_items si LEFT JOIN units u ON u.id = si.unit_id WHERE si.id = ?`,
-    [clean.stock_item_id]
-  );
-  if (!stock) throw new HttpError(404, 'Selected stock item was not found');
-  if (stock.base_unit) clean.unit = stock.base_unit;
+// ------------------------------------- NEW (Package G): customer quantity per product
+// demo_customer_item_allocations holds each customer's quantity for each product row.
+// demo_request_customers.allocated_qty is kept = the customer's total over all products
+// (older screens, results and reports read it).
 
-  const [[demo]] = await conn.query('SELECT crop_id FROM demo_requests WHERE id = ?', [demoId]);
-  const [[{ cnt }]] = await conn.query(
-    'SELECT COUNT(*) AS cnt FROM demo_results WHERE demo_id = ?', [demoId]
-  );
-  const newCrop = stock.crop_id || null;
-  if (cnt > 0 && demo.crop_id && newCrop !== demo.crop_id) {
-    throw new HttpError(400, 'Results are already recorded for another crop, so the product cannot be changed to a different crop');
+// raw: [{ demo_item_id? | stock_item_id?, allocated_qty }] -> null when not sent
+function parseItemAllocs(raw) {
+  if (raw === undefined || raw === null) return null;
+  let list = raw;
+  if (typeof list === 'string') {
+    try { list = JSON.parse(list); } catch { throw new HttpError(400, 'item_allocations must be valid JSON'); }
   }
+  if (!Array.isArray(list)) throw new HttpError(400, 'Product quantities must be a list');
+  return list.map((a) => ({
+    demo_item_id: a && a.demo_item_id ? Number(a.demo_item_id) : null,
+    stock_item_id: a && a.stock_item_id ? Number(a.stock_item_id) : null,
+    allocated_qty: toQty(a ? a.allocated_qty : null),
+  }));
+}
 
-  await conn.query('DELETE FROM demo_request_items WHERE demo_id = ?', [demoId]);
-  await insertItems(conn, demoId, [clean]);
-  await conn.query(
-    'UPDATE demo_requests SET total_value = ?, crop_id = COALESCE(?, crop_id) WHERE id = ?',
-    [total, newCrop, demoId]
+const itemLabel = (it) => it.item_name || `item ${it.stock_item_id}`;
+
+// [{demo_item_id|stock_item_id, allocated_qty}] -> Map demo_item_id -> qty
+function resolveItemAllocs(items, allocs) {
+  const out = new Map();
+  for (const a of allocs) {
+    const it = a.demo_item_id
+      ? items.find((i) => Number(i.id) === a.demo_item_id)
+      : items.find((i) => String(i.stock_item_id) === String(a.stock_item_id));
+    if (!it) throw new HttpError(400, 'A customer quantity refers to a product that is not on this demo');
+    if (out.has(Number(it.id))) throw new HttpError(400, `${itemLabel(it)} has two quantities for the same customer`);
+    out.set(Number(it.id), a.allocated_qty);
+  }
+  return out;
+}
+
+// A customer saved by the code BEFORE Package G (after the migration ran) has its quantity only
+// in demo_request_customers.allocated_qty. Reads count it on the first product (the product the
+// older code meant); edits first write it as a real row (ensureAllocRows) — the same rule the
+// migration's backfill used.
+async function getAllocRows(conn, demoId) {
+  const [rows] = await conn.query(
+    'SELECT id, demo_customer_id, demo_item_id, allocated_qty FROM demo_customer_item_allocations WHERE demo_id = ?',
+    [demoId]
   );
-  return { total, qty: clean.qty };
+  const [[first]] = await conn.query('SELECT MIN(id) AS id FROM demo_request_items WHERE demo_id = ?', [demoId]);
+  if (!first || !first.id) return rows;
+  const withRows = new Set(rows.map((r) => Number(r.demo_customer_id)));
+  const [custs] = await conn.query('SELECT id, allocated_qty FROM demo_request_customers WHERE demo_id = ?', [demoId]);
+  for (const c of custs) {
+    if (withRows.has(Number(c.id))) continue;
+    rows.push({ id: null, demo_customer_id: Number(c.id), demo_item_id: Number(first.id), allocated_qty: c.allocated_qty, virtual: true });
+  }
+  return rows;
+}
+
+// writes the rows getAllocRows only counts (customers saved by the older code). Idempotent.
+// skipCustomerIds: customers whose quantities the same request is writing now
+async function ensureAllocRows(conn, demoId, skipCustomerIds = []) {
+  const skip = new Set(skipCustomerIds.map(Number));
+  const virtualRows = (await getAllocRows(conn, demoId)).filter((r) => r.virtual && !skip.has(Number(r.demo_customer_id)));
+  for (const v of virtualRows) {
+    await conn.query(
+      `INSERT INTO demo_customer_item_allocations (demo_id, demo_customer_id, demo_item_id, allocated_qty, created_by)
+       VALUES (?,?,?,?,NULL)`,
+      [demoId, v.demo_customer_id, v.demo_item_id, v.allocated_qty == null ? null : Number(v.allocated_qty)]
+    );
+  }
+  return virtualRows.length;
+}
+
+// customer total = sum of its product quantities (NULL when nothing is allocated)
+async function refreshCustomerTotals(conn, demoId, customerIds = null) {
+  const [rows] = await conn.query(
+    `SELECT demo_customer_id, SUM(allocated_qty) AS total, COUNT(allocated_qty) AS n
+       FROM demo_customer_item_allocations WHERE demo_id = ? GROUP BY demo_customer_id`,
+    [demoId]
+  );
+  const totals = new Map(rows.map((r) => [Number(r.demo_customer_id), Number(r.n) ? +Number(r.total).toFixed(2) : null]));
+  const [custs] = await conn.query('SELECT id FROM demo_request_customers WHERE demo_id = ?', [demoId]);
+  for (const c of custs) {
+    const id = Number(c.id);
+    if (customerIds && !customerIds.includes(id)) continue;
+    await conn.query(
+      'UPDATE demo_request_customers SET allocated_qty = ? WHERE id = ? AND demo_id = ?',
+      [totals.has(id) ? totals.get(id) : null, id, demoId]
+    );
+  }
+}
+
+// write the quantities of ONE customer (only the products given; others are kept)
+// returns the number of product quantities that changed
+async function writeCustomerItems(conn, demoId, customerId, qtyByItem, existingRows, userId) {
+  let changed = 0;
+  for (const [itemId, qty] of qtyByItem) {
+    const row = existingRows.find((r) => Number(r.demo_customer_id) === Number(customerId) && Number(r.demo_item_id) === itemId);
+    if (row) {
+      const before = row.allocated_qty == null ? null : Number(row.allocated_qty);
+      if (before !== qty) {
+        await conn.query('UPDATE demo_customer_item_allocations SET allocated_qty = ? WHERE id = ?', [qty, row.id]);
+        row.allocated_qty = qty;
+        changed += 1;
+      }
+    } else if (qty !== null) {
+      // a blank quantity of a product the customer has no row for stays without a row
+      const [r] = await conn.query(
+        `INSERT INTO demo_customer_item_allocations (demo_id, demo_customer_id, demo_item_id, allocated_qty, created_by)
+         VALUES (?,?,?,?,?)`,
+        [demoId, customerId, itemId, qty, userId || null]
+      );
+      existingRows.push({ id: r.insertId, demo_customer_id: customerId, demo_item_id: itemId, allocated_qty: qty });
+      changed += 1;
+    }
+  }
+  return changed;
+}
+
+// After insertDemoCustomers / mergeDemoCustomers: rows[i] was saved as customerIds[i].
+// Each row carries item_allocs (per product) or the older allocated_qty (= first product).
+async function saveRowAllocations(conn, demoId, rows, customerIds, userId) {
+  const items = await getItemRows(conn, demoId);
+  if (!items.length) return 0;
+  await ensureAllocRows(conn, demoId, customerIds.filter(Boolean));
+  const existing = (await getAllocRows(conn, demoId)).filter((r) => !r.virtual); // stored rows only
+  let changed = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const cid = Number(customerIds[i]);
+    if (!cid) continue;
+    const qtyByItem = r.item_allocs
+      ? resolveItemAllocs(items, r.item_allocs)
+      : new Map([[Number(items[0].id), r.allocated_qty === undefined ? null : r.allocated_qty]]);
+    changed += await writeCustomerItems(conn, demoId, cid, qtyByItem, existing, userId);
+  }
+  await refreshCustomerTotals(conn, demoId, customerIds.map(Number).filter(Boolean));
+  return changed;
+}
+
+/**
+ * Per product: allocated to active customers <= requested quantity.
+ * Returns { requested_qty, allocated_qty, remaining_qty, items: [...] } (totals over all products,
+ * the same keys the screens already read). throwOnExcess=false only reports.
+ */
+async function allocationSummary(conn, demoId, { throwOnExcess = true } = {}) {
+  const items = await getItemRows(conn, demoId);
+  const [activeRows] = await conn.query('SELECT id FROM demo_request_customers WHERE demo_id = ? AND is_removed = 0', [demoId]);
+  const active = new Set(activeRows.map((r) => Number(r.id)));
+  const byItem = new Map();
+  for (const a of await getAllocRows(conn, demoId)) {
+    if (!active.has(Number(a.demo_customer_id))) continue;
+    const k = Number(a.demo_item_id);
+    byItem.set(k, (byItem.get(k) || 0) + (Number(a.allocated_qty) || 0));
+  }
+  const out = items.map((it) => {
+    const requested = Number(it.qty) || 0;
+    const allocated = +(byItem.get(Number(it.id)) || 0).toFixed(2);
+    return {
+      demo_item_id: Number(it.id), stock_item_id: Number(it.stock_item_id), item_name: it.item_name, unit: it.unit,
+      requested_qty: requested, allocated_qty: allocated, remaining_qty: +(requested - allocated).toFixed(2),
+    };
+  });
+  if (throwOnExcess) {
+    const over = out.find((o) => o.allocated_qty > o.requested_qty + 1e-9);
+    if (over) {
+      throw new HttpError(400, `Total allocated quantity of ${over.item_name || 'a product'} (${over.allocated_qty}) exceeds its requested quantity (${over.requested_qty})`);
+    }
+  }
+  const requested = +out.reduce((s, o) => s + o.requested_qty, 0).toFixed(2);
+  const allocated = +out.reduce((s, o) => s + o.allocated_qty, 0).toFixed(2);
+  return { requested_qty: requested, allocated_qty: allocated, remaining_qty: +(requested - allocated).toFixed(2), items: out };
+}
+
+// rows of demo_request_customers -> each gets item_allocations [{demo_item_id, allocated_qty}]
+function attachItemAllocations(customers, allocRows) {
+  const byCust = new Map();
+  for (const a of allocRows) {
+    const k = Number(a.demo_customer_id);
+    if (!byCust.has(k)) byCust.set(k, []);
+    byCust.get(k).push({ demo_item_id: Number(a.demo_item_id), allocated_qty: a.allocated_qty == null ? null : Number(a.allocated_qty) });
+  }
+  return customers.map((c) => ({ ...c, item_allocations: byCust.get(Number(c.id)) || [] }));
 }
 
 async function getSingleItemQty(demoId) {
@@ -570,12 +928,14 @@ async function getDemoFull(conn, id) {
   if (!rows.length) return null;
   const demo = rows[0];
 
-  // items now carry the crop of their stock item
+  // items now carry the crop of their stock item (each product its own crop)
+  // CHANGED (22 Dec 2026): result_crop_* = the crop of this product's results (Result 2 / 3)
   const [items] = await conn.query(
-    `SELECT i.*, c.crop_name
+    `SELECT i.*, s.crop_id, c.crop_name, rc.crop_name AS result_crop_name
        FROM demo_request_items i
        LEFT JOIN stock_items s ON s.id = i.stock_item_id
        LEFT JOIN crops c ON c.id = s.crop_id
+       LEFT JOIN crops rc ON rc.id = i.result_crop_id
       WHERE i.demo_id = ?
       ORDER BY i.id`,
     [id]
@@ -584,18 +944,36 @@ async function getDemoFull(conn, id) {
   // mapped customers (active ones for the allocation table, removed ones only to name old results)
   const allCustomers = await getDemoCustomers(id, { includeRemoved: true });
   const nameById = new Map(allCustomers.map((c) => [c.id, c.party_name]));
-  const customers = allCustomers
+  // NEW (Package G): each customer's quantity per product, and each product's customers
+  const allocRows = await getAllocRows(conn, id);
+  const customers = attachItemAllocations(allCustomers
     .filter((c) => !c.is_removed)
-    .map((c) => ({ ...c, parent_name: c.parent_customer_id ? nameById.get(c.parent_customer_id) || null : null }));
+    .map((c) => ({ ...c, parent_name: c.parent_customer_id ? nameById.get(c.parent_customer_id) || null : null })), allocRows);
+  const activeIds = new Set(customers.map((c) => Number(c.id)));
+  for (const it of items) {
+    const mine = allocRows.filter((a) => Number(a.demo_item_id) === Number(it.id) && activeIds.has(Number(a.demo_customer_id)));
+    it.allocations = mine.map((a) => ({ demo_customer_id: Number(a.demo_customer_id), allocated_qty: a.allocated_qty == null ? null : Number(a.allocated_qty) }));
+    it.allocated_total = +mine.reduce((s, a) => s + (Number(a.allocated_qty) || 0), 0).toFixed(2);
+  }
 
   const [proofRows] = await conn.query('SELECT * FROM demo_proofs WHERE demo_id = ?', [id]);
 
+  // NEW (22 Dec 2026): each customer's progress per product
+  const progress = require('./demoProgress.model');
+  const progItems = await progress.demoItems(conn, id);
+  for (const c of customers) {
+    c.product_progress = await progress.customerProducts(conn, id, c.id, { items: progItems, cust: c });
+  }
+
+  // CHANGED (22 Dec 2026): each result carries its product and the crop it was recorded with
   const [resultRows] = await conn.query(
-    `SELECT r.*, u.name AS submitted_by_name
+    `SELECT r.*, u.name AS submitted_by_name, ri.item_name, rcr.crop_name AS result_crop_name
        FROM demo_results r
        LEFT JOIN users u ON u.id = r.created_by
+       LEFT JOIN demo_request_items ri ON ri.id = r.demo_item_id
+       LEFT JOIN crops rcr ON rcr.id = r.crop_id
       WHERE r.demo_id = ?
-      ORDER BY r.demo_request_customer_id, r.result_no`,
+      ORDER BY r.demo_request_customer_id, r.demo_item_id, r.result_no`,
     [id]
   );
 
@@ -639,7 +1017,8 @@ async function getDemoFull(conn, id) {
       WHERE l.demo_id = ? ORDER BY l.id`,
     [id]
   );
-  return { ...demo, items, customers, proofs, results, activity, max_results: MAX_RESULTS };
+  // NEW (21 Dec 2026): demo_crop_* = the Demo Crop (result forms); items[].crop_* = each product's own crop
+  return { ...demo, demo_crop_id: demo.crop_id || null, demo_crop_name: demo.crop_name || null, items, customers, proofs, results, activity, max_results: MAX_RESULTS };
 }
 
 // async function getDemoFull(conn, id) {
@@ -753,12 +1132,15 @@ async function getMyApprovedDemos(conn, userId, { partyId = null, search = '', p
 
 // All results of one demo (with signed photo URLs)
 async function getResultsForDemo(conn, demoId) {
+  // CHANGED (22 Dec 2026): each result carries its product and crop
   const [rows] = await conn.query(
-    `SELECT r.*, u.name AS submitted_by_name
+    `SELECT r.*, u.name AS submitted_by_name, ri.item_name, rcr.crop_name AS result_crop_name
        FROM demo_results r
        LEFT JOIN users u ON u.id = r.created_by
+       LEFT JOIN demo_request_items ri ON ri.id = r.demo_item_id
+       LEFT JOIN crops rcr ON rcr.id = r.crop_id
       WHERE r.demo_id = ?
-      ORDER BY r.result_no`,
+      ORDER BY r.demo_request_customer_id, r.demo_item_id, r.result_no`,
     [demoId]
   );
   return Promise.all(rows.map(attachPhotoUrls));
@@ -797,11 +1179,13 @@ async function listAllResults(conn, filters, { page = 1, limit = 20 } = {}) {
     `SELECT r.*, d.demo_no, d.demo_type, d.status AS demo_status, d.results_count,
             COALESCE(dc.party_id, d.party_id) AS party_id, dc.party_type,
             p.${PARTY_NAME_COL} AS party_name,
-            d.crop_id, cr.crop_name,
+            COALESCE(r.crop_id, d.crop_id) AS crop_id, cr.crop_name,
+            ri.item_name,
             d.field_officer_id, fo.name AS field_officer_name,
             u.name AS submitted_by_name
        ${fromJoin}
-       LEFT JOIN crops cr ON cr.id = d.crop_id
+       LEFT JOIN crops cr ON cr.id = COALESCE(r.crop_id, d.crop_id)
+       LEFT JOIN demo_request_items ri ON ri.id = r.demo_item_id
        LEFT JOIN users u  ON u.id  = r.created_by
        LEFT JOIN users fo ON fo.id = d.field_officer_id
        ${w}
@@ -943,7 +1327,8 @@ async function resolveSelections(selections, employeeId, isAdmin) {
   const rows = [];
   const seen = new Set();
 
-  const addRow = (partyType, partyId, isPrimary, allocatedQty, parentIndex, rawDetails) => {
+  // CHANGED (Package G): rawItemAllocs = the customer's quantity per product (optional)
+  const addRow = (partyType, partyId, isPrimary, allocatedQty, parentIndex, rawDetails, rawItemAllocs) => {
     const key = `${partyType}:${partyId}`;
     if (seen.has(key)) {
       throw new HttpError(400, `${partyType.toLowerCase()} ${partyId} is selected more than once`);
@@ -953,6 +1338,7 @@ async function resolveSelections(selections, employeeId, isAdmin) {
       party_type: partyType, party_id: partyId, is_primary: isPrimary ? 1 : 0,
       allocated_qty: allocatedQty, parent_index: parentIndex,
       details: parseFieldDetails(rawDetails),
+      item_allocs: parseItemAllocs(rawItemAllocs),
     });
     return rows.length - 1;
   };
@@ -970,7 +1356,7 @@ async function resolveSelections(selections, employeeId, isAdmin) {
       // function the visit-mapping flow already uses.
       const partyId = await customerModel.findOrCreateDistributorCustomer(ledgerId, employeeId);
       // const primaryIndex = addRow('DISTRIBUTOR', partyId, true, toQty(sel.allocated_qty), null);
-      const primaryIndex = addRow('DISTRIBUTOR', partyId, true, toQty(sel.allocated_qty), null, sel.field_details);
+      const primaryIndex = addRow('DISTRIBUTOR', partyId, true, toQty(sel.allocated_qty), null, sel.field_details, sel.item_allocations);
 
       if (Array.isArray(sel.sub_customers) && sel.sub_customers.length > 0) {
         const eligible = await getEligibleUnderDistributor(ledgerId, employeeId, isAdmin);
@@ -987,7 +1373,7 @@ async function resolveSelections(selections, employeeId, isAdmin) {
             throw new HttpError(400, "A distributor's sub-customer must be RETAILER or FARMER");
           }
           // addRow(sub.party_type, subId, false, toQty(sub.allocated_qty), primaryIndex);
-          addRow(sub.party_type, subId, false, toQty(sub.allocated_qty), primaryIndex, sub.field_details);
+          addRow(sub.party_type, subId, false, toQty(sub.allocated_qty), primaryIndex, sub.field_details, sub.item_allocations);
         }
       }
 
@@ -997,7 +1383,7 @@ async function resolveSelections(selections, employeeId, isAdmin) {
 
       const eligible = await getEligibleUnderRetailer(retailerId, employeeId, isAdmin);
       // const primaryIndex = addRow('RETAILER', retailerId, true, toQty(sel.allocated_qty), null);
-      const primaryIndex = addRow('RETAILER', retailerId, true, toQty(sel.allocated_qty), null, sel.field_details);
+      const primaryIndex = addRow('RETAILER', retailerId, true, toQty(sel.allocated_qty), null, sel.field_details, sel.item_allocations);
 
       if (Array.isArray(sel.sub_customers) && sel.sub_customers.length > 0) {
         const eligibleFarmerIds = new Set((eligible.farmers || []).map((f) => f.id));
@@ -1006,7 +1392,7 @@ async function resolveSelections(selections, employeeId, isAdmin) {
           const subId = Number(sub.party_id);
           if (!eligibleFarmerIds.has(subId)) throw new HttpError(400, `Farmer ${subId} is not mapped under this retailer`);
           // addRow('FARMER', subId, false, toQty(sub.allocated_qty), primaryIndex);
-          addRow('FARMER', subId, false, toQty(sub.allocated_qty), primaryIndex, sub.field_details);
+          addRow('FARMER', subId, false, toQty(sub.allocated_qty), primaryIndex, sub.field_details, sub.item_allocations);
         }
       }
 
@@ -1015,7 +1401,7 @@ async function resolveSelections(selections, employeeId, isAdmin) {
       if (!farmerId) throw new HttpError(400, 'party_id is required for a farmer selection');
       await getEligibleForFarmer(farmerId, employeeId, isAdmin);
       // addRow('FARMER', farmerId, true, toQty(sel.allocated_qty), null);
-      addRow('FARMER', farmerId, true, toQty(sel.allocated_qty), null, sel.field_details);
+      addRow('FARMER', farmerId, true, toQty(sel.allocated_qty), null, sel.field_details, sel.item_allocations);
     }
   }
 
@@ -1270,40 +1656,49 @@ async function mergeDemoCustomers(conn, demoId, resolvedRows, employeeId) {
     [demoId]
   );
 
-  return { added, reactivated, updated, removed, rows: finalRows };
+  // CHANGED (Package G): ids[i] = the customer row id of resolvedRows[i]
+  return { added, reactivated, updated, removed, rows: finalRows, ids: insertedIds };
 }
 
 // Quantity edits for customers already on the demo. Runs inside the caller's transaction.
+// CHANGED (Package G): allocations: [{ id, items?: [{ demo_item_id, allocated_qty }],
+//   allocated_qty? (older screens: the FIRST product's quantity), field_details? }].
+// Every product is checked: its customers' total must not exceed its requested quantity.
+// (productQty is no longer used; kept so older callers still work.)
+// eslint-disable-next-line no-unused-vars
 async function applyAllocationEdits(conn, demoId, allocations, productQty) {
   if (!Array.isArray(allocations)) throw new HttpError(400, 'allocations must be an array');
 
   const [rows] = await conn.query(
-    'SELECT id, allocated_qty FROM demo_request_customers WHERE demo_id = ? AND is_removed = 0 FOR UPDATE',
+    'SELECT id FROM demo_request_customers WHERE demo_id = ? AND is_removed = 0 FOR UPDATE',
     [demoId]
   );
-  const next = new Map(rows.map((r) => [Number(r.id), r.allocated_qty == null ? null : Number(r.allocated_qty)]));
-  const changed = [];
+  const active = new Set(rows.map((r) => Number(r.id)));
+  const items = await getItemRows(conn, demoId);
+  await ensureAllocRows(conn, demoId);
+  const existing = (await getAllocRows(conn, demoId)).filter((r) => !r.virtual); // stored rows only
+  let changed = 0;
+  const touched = [];
   const detailEdits = [];
 
   for (const a of allocations) {
     const cid = Number(a.id);
-    if (!next.has(cid)) throw new HttpError(400, `Customer row ${a.id} is not part of this demo`);
-    if (a.allocated_qty !== undefined) {
-      const q = toQty(a.allocated_qty);
-      if ((next.get(cid) ?? null) !== q) changed.push([q, cid]);
-      next.set(cid, q);
+    if (!active.has(cid)) throw new HttpError(400, `Customer row ${a.id} is not part of this demo`);
+    let qtyByItem = null;
+    if (a.items !== undefined) {
+      const list = parseItemAllocs(a.items);
+      qtyByItem = resolveItemAllocs(items, list || []);
+    } else if (a.allocated_qty !== undefined && items.length) {
+      qtyByItem = new Map([[Number(items[0].id), toQty(a.allocated_qty)]]);
+    }
+    if (qtyByItem) {
+      changed += await writeCustomerItems(conn, demoId, cid, qtyByItem, existing, null);
+      touched.push(cid);
     }
     if (a.field_details !== undefined) detailEdits.push([cid, parseFieldDetails(a.field_details)]);
   }
+  if (touched.length) await refreshCustomerTotals(conn, demoId, touched);
 
-  const total = [...next.values()].reduce((s, v) => s + (v || 0), 0);
-  if (total > productQty + 1e-9) {
-    throw new HttpError(400, `Total allocated quantity (${+total.toFixed(2)}) exceeds the requested quantity (${productQty})`);
-  }
-
-  for (const [q, cid] of changed) {
-    await conn.query('UPDATE demo_request_customers SET allocated_qty = ? WHERE id = ? AND demo_id = ?', [q, cid, demoId]);
-  }
   const setDetails = DETAIL_COLS.map((c) => `${c} = ?`).join(', ');
   for (const [cid, det] of detailEdits) {
     await conn.query(
@@ -1312,12 +1707,8 @@ async function applyAllocationEdits(conn, demoId, allocations, productQty) {
     );
   }
 
-  return {
-    requested_qty: productQty,
-    allocated_qty: +total.toFixed(2),
-    remaining_qty: +(productQty - total).toFixed(2),
-    changed_count: changed.length + detailEdits.length,
-  };
+  const summary = await allocationSummary(conn, demoId, { throwOnExcess: true });
+  return { ...summary, changed_count: changed + detailEdits.length };
 }
 // total rows (read or unread) – used for pagination in the web bell
 async function notificationTotal(userId, { unreadOnly = false, types = [], pendingOnly = false } = {}) {
@@ -1364,6 +1755,11 @@ module.exports = {
   pendingApprovalCount, clearSubmittedNotifications,
   replaceSingleItem, getSingleItemQty,
   signPathSafe: signPath,
+
+  // NEW (Package G): several products per demo, customer quantity per product
+  requireActiveCrop, setDemoCropOnEdit,
+  calcProducts, syncProducts, getItemRows, parseItemAllocs, saveRowAllocations, ensureAllocRows,
+  allocationSummary, attachItemAllocations, getAllocRows, refreshCustomerTotals,
 
   // customer-mapping bridge
   getEligibleUnderDistributor,

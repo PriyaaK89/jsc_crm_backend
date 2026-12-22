@@ -84,6 +84,9 @@ const validateAttendanceBeat = async (userId, beatIdRaw) => {
 // Is this visit allowed under today's attendance beat?
 //   { allowed: true } or { allowed: false, beat_id, beat_name }
 // Manual attendance, no attendance, ADHOC beats and beats without parties never restrict.
+// CHANGED (Package T, 22 Dec 2026): a beat with areas (Tehsils) restricts visits even without a
+// party list: allowed = a party of the beat's list OR a party that lies in one of its Tehsils
+// (same AREA_MATCH rule as Manage Beats). A classic beat keeps the party-list rule.
 const checkVisitParty = async (userId, customerId) => {
   let att;
   try {
@@ -97,9 +100,11 @@ const checkVisitParty = async (userId, customerId) => {
   if (att.beat_source === "ADHOC") return { allowed: true };
 
   const sets = await ba.getBeatPartyIdSets(att.beat_id);
-  if (!sets.customerIds.length && !sets.ledgerIds.length) return { allowed: true };
+  const tehsilIds = await areaModel.getBeatTehsilIds(att.beat_id);
+  if (!sets.customerIds.length && !sets.ledgerIds.length && !tehsilIds.length) return { allowed: true };
 
   if (await ba.isPartyInBeat(att.beat_id, customerId)) return { allowed: true };
+  if (tehsilIds.length && (await areaModel.isPartyInAreas(customerId, tehsilIds))) return { allowed: true };
   return { allowed: false, beat_id: att.beat_id, beat_name: att.beat_name };
 };
 
@@ -133,10 +138,13 @@ const todayAttendanceBeat = wrap(async (req, res) => {
   }
 
   const sets = await ba.getBeatPartyIdSets(att.beat_id);
+  // NEW (Package T): the parties of the beat's area are allowed too (same rule as checkVisitParty)
+  const tehsilIds = att.beat_source === "ADHOC" ? [] : await areaModel.getBeatTehsilIds(att.beat_id);
+  const area = await areaModel.areaPartyIdSets(tehsilIds);
   const restricted =
     att.beat_scope !== "MANUAL" &&
     att.beat_source !== "ADHOC" &&
-    (sets.customerIds.length > 0 || sets.ledgerIds.length > 0);
+    (sets.customerIds.length > 0 || sets.ledgerIds.length > 0 || tehsilIds.length > 0);
 
   return ok(res, {
     marked: true,
@@ -144,8 +152,10 @@ const todayAttendanceBeat = wrap(async (req, res) => {
     mode: att.beat_scope || "PLAN",
     working_area: att.visit_location || att.beat_name || "",
     beat: { id: att.beat_id, name: att.beat_name },
-    party_ids: sets.customerIds,
-    ledger_ids: sets.ledgerIds,
+    party_ids: [...new Set([...sets.customerIds, ...area.customerIds])],
+    ledger_ids: [...new Set([...sets.ledgerIds, ...area.ledgerIds])],
+    area_restricted: tehsilIds.length > 0, // NEW (Package T)
+    area_tehsil_ids: tehsilIds,             // NEW (Package T)
   });
 });
 

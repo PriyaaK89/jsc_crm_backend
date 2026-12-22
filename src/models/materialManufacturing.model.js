@@ -37,6 +37,7 @@ const getStockItemsDropdown = async (hiddenGroupIds = []) => {
             si.crop_id, cr.crop_name,
             si.unit_id, u.symbol AS base_unit_name, si.base_unit_value,
             si.bulk_unit_id, bu.symbol AS bulk_unit_name, si.bulk_unit_value,
+            si.stock_group_id, -- NEW (Package G): the Stock Group filter of the item rows
             sg.name AS stock_group_name,
             os.rate
 

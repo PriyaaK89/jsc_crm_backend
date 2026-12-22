@@ -4,6 +4,7 @@
 const m = require('../../models/product-demo/productDemo.model');
 const demoStock = require('../../services/product-demo/demoStock'); // NEW (stock-ledger)
 const stockQuery = require('../../services/stock/stockQuery'); // NEW (stock-ledger)
+const progress = require('../../models/product-demo/demoProgress.model'); // NEW (22 Dec 2026): product-wise results
 
 const { db, HttpError, MAX_RESULTS, MAX_RESULT_PHOTOS, RESULT_ELIGIBLE_STATUSES, PARTY_TABLE, PARTY_NAME_COL } = m;
 
@@ -17,6 +18,24 @@ const parseItems = (raw) => {
   if (raw === undefined) return undefined;
   if (typeof raw !== 'string') return raw;
   try { return JSON.parse(raw); } catch { throw new HttpError(400, 'items must be valid JSON'); }
+};
+
+// NEW (Package G): products: [...] (several products of one crop). The older single
+// `product` is still accepted and means a one-product list.
+const parseJsonField = (raw, name) => {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') return raw;
+  try { return JSON.parse(raw); } catch { throw new HttpError(400, `${name} must be valid JSON`); }
+};
+const parseProducts = (body) => {
+  const list = parseJsonField(body.products, 'products');
+  if (list !== undefined && list !== null && list !== '') {
+    if (!Array.isArray(list)) throw new HttpError(400, 'products must be a list');
+    return { products: list, legacy: false };
+  }
+  const one = parseJsonField(body.product, 'product');
+  if (one !== undefined && one !== null && one !== '') return { products: [one], legacy: true };
+  return { products: undefined, legacy: false };
 };
 
 function validateBody(b, { partial = false } = {}) {
@@ -90,7 +109,12 @@ exports.createDemo = async (req, res) => {
   await run(res, conn, async () => {
     const b = { ...req.body };
     b.product = typeof req.body.product === 'string' ? JSON.parse(req.body.product) : req.body.product;
+    b.products = parseProducts(req.body).products; // NEW (Package G)
     b.selections = typeof req.body.selections === 'string' ? JSON.parse(req.body.selections) : req.body.selections;
+    if (!b.products) throw new HttpError(400, 'A product is required');
+    // CHANGED (22 Dec 2026, product-wise results): there is no separate Demo Crop; each product
+    // uses its own crop for its results. A demo_crop_id sent by the 21 Dec app is ignored.
+    delete b.demo_crop_id;
 
         let allocationsEdit = req.body.allocations;
     if (typeof allocationsEdit === 'string') {
@@ -124,11 +148,13 @@ exports.createDemo = async (req, res) => {
 
     await conn.beginTransaction();
 
-    const { demoId, demoNo, total, productQty } = await m.insertDemo(conn, b, req.user.id);
+    const { demoId, demoNo, total, items: demoItems } = await m.insertDemo(conn, b, req.user.id);
 
     const rows = await m.resolveSelections(b.selections, req.user.id, isAdminRole);
-    const allocation = m.validateAllocationTotal(rows, productQty);
-    await m.insertDemoCustomers(conn, demoId, rows, req.user.id);
+    const customerIds = await m.insertDemoCustomers(conn, demoId, rows, req.user.id);
+    // CHANGED (Package G): quantity per customer per product; each product's total is checked
+    await m.saveRowAllocations(conn, demoId, rows, customerIds, req.user.id);
+    const allocation = await m.allocationSummary(conn, demoId);
 
       const firstPrimary = rows.find((r) => r.parent_index === null);
     await m.syncHeaderFromFirstCustomer(conn, demoId, firstPrimary && firstPrimary.details);
@@ -136,7 +162,8 @@ exports.createDemo = async (req, res) => {
     await m.saveProofs(conn, demoId, uploaded, req.user.id);
     await m.log(
       conn, demoId, req.user.id, 'CREATED',
-      `Customers: ${rows.length}, allocated ${allocation.allocated_qty}/${allocation.requested_qty}`
+      `Customers: ${rows.length}, allocated ${allocation.allocated_qty}/${allocation.requested_qty}` +
+        (demoItems.length > 1 ? `, products: ${demoItems.length}` : '')
     );
 
         const notifyIds = await m.getApproverIds(conn, req.user.id);
@@ -190,7 +217,11 @@ exports.listDemos = async (req, res) => {
       const list = String(status).split(',').map((s) => s.trim()).filter(Boolean);
       if (list.length) { where.push('d.status IN (?)'); vals.push(list); }
     }
-    if (crop_id) { where.push('d.crop_id = ?'); vals.push(crop_id); }
+    // CHANGED (22 Dec 2026): a demo matches when any of its products uses the crop for its results
+    if (crop_id) {
+      where.push('(d.crop_id = ? OR EXISTS (SELECT 1 FROM demo_request_items ci WHERE ci.demo_id = d.id AND ci.result_crop_id = ?))');
+      vals.push(crop_id, crop_id);
+    }
     if (party_id) {
       where.push(`(d.party_id = ? OR EXISTS (
         SELECT 1 FROM demo_request_customers dc
@@ -243,6 +274,30 @@ exports.listDemos = async (req, res) => {
       `SELECT COUNT(*) AS total FROM demo_requests d ${w}`,
       vals
     );
+
+    // NEW (Package G): demos with several products show every product name
+    if (rows.length) {
+      const [its] = await db.query(
+        `SELECT i.demo_id, i.item_name, c.crop_name AS result_crop_name
+           FROM demo_request_items i LEFT JOIN crops c ON c.id = i.result_crop_id
+          WHERE i.demo_id IN (?) ORDER BY i.demo_id, i.id`,
+        [rows.map((r) => r.id)]
+      );
+      const names = new Map();
+      const crops = new Map(); // NEW (22 Dec 2026): every product's result crop
+      for (const it of its) {
+        if (!names.has(it.demo_id)) { names.set(it.demo_id, []); crops.set(it.demo_id, []); }
+        if (it.item_name) names.get(it.demo_id).push(it.item_name);
+        if (it.result_crop_name && !crops.get(it.demo_id).includes(it.result_crop_name)) crops.get(it.demo_id).push(it.result_crop_name);
+      }
+      for (const r of rows) {
+        const list = names.get(r.id) || [];
+        r.product_count = list.length;
+        if (list.length > 1) r.product_name = list.join(', ');
+        const cl = crops.get(r.id) || [];
+        if (cl.length > 1 || (cl.length === 1 && !r.crop_name)) r.crop_name = cl.join(', ');
+      }
+    }
 
     res.json({ success: true, data: rows, total, page: pg, limit: lim, can_approve: approver || isManager });
   });
@@ -319,26 +374,54 @@ exports.updateDemo = async (req, res) => {
 
     // NEW (stock-ledger): once stock is issued, the product cannot change and every change
     // of the allocated total posts only the difference (see services/product-demo/demoStock.js)
+    // CHANGED (Package G): the same, per product row
     const stockIssued = !!demo.stock_issued_at;
-    const productBefore = stockIssued ? await demoStock.productOf(conn, demo.id) : null;
-    const baseUnitDemo = stockIssued ? demoStock.isBaseUnit(productBefore) : true;
-    const totalBefore = stockIssued ? await demoStock.allocatedTotal(conn, demo.id) : 0;
-    if (stockIssued && b.product !== undefined && b.product) {
-      if (Number(b.product.stock_item_id) !== Number(productBefore.stock_item_id)) {
-        throw new HttpError(400, 'Stock was already issued for this demo, so the product cannot be changed');
-      }
-      if (!baseUnitDemo) {
-        throw new HttpError(400, `This demo's quantity was entered in ${productBefore.unit || 'another unit'}. Use "Adjust issued stock" to change the quantity issued in ${productBefore.base_unit || 'the base unit'}.`);
+    await m.ensureAllocRows(conn, demo.id); // customers saved by the older code get their product row
+    const itemsBefore = await demoStock.itemsOf(conn, demo.id);
+    const allocBefore = stockIssued ? await demoStock.allocatedByItem(conn, demo.id) : new Map();
+
+    // products sent: `products` (list) or the older single `product` (= the first product)
+    const { products: sentProducts, legacy: legacyProduct } = parseProducts(req.body);
+    let products = sentProducts;
+    if (products && legacyProduct && itemsBefore.length > 1) {
+      // an older screen edits only the first product; the other products stay as they are
+      products = [
+        { ...products[0], demo_item_id: itemsBefore[0].demo_item_id },
+        ...itemsBefore.slice(1).map((i) => ({
+          demo_item_id: i.demo_item_id, stock_item_id: i.stock_item_id, item_name: i.item_name,
+          qty: i.qty, unit: i.unit, rate: i.rate, is_free_sample: i.is_free_sample === undefined ? 1 : i.is_free_sample,
+        })),
+      ];
+    }
+    if (products && legacyProduct && itemsBefore.length === 1 && !products[0].demo_item_id) {
+      products = [{ ...products[0], demo_item_id: itemsBefore[0].demo_item_id }];
+    }
+    if (stockIssued && products) {
+      for (const p of products) {
+        const row = itemsBefore.find((i) => Number(i.demo_item_id) === Number(p.demo_item_id))
+          || itemsBefore.find((i) => Number(i.stock_item_id) === Number(p.stock_item_id));
+        if (!row) throw new HttpError(400, 'Stock was already issued for this demo, so products cannot be added, removed or changed');
+        if (Number(p.stock_item_id) !== Number(row.stock_item_id)) {
+          throw new HttpError(400, 'Stock was already issued for this demo, so the product cannot be changed');
+        }
+        if (!demoStock.isBaseUnit(row) && Number(p.qty) !== Number(row.qty)) {
+          throw new HttpError(400, `This demo's quantity was entered in ${row.unit || 'another unit'}. Use "Adjust issued stock" to change the quantity issued in ${row.base_unit || 'the base unit'}.`);
+        }
       }
     }
 
-    // ---- product ----
-    let productQty = await m.getSingleItemQty(demo.id);
-    if (b.product !== undefined) {
-      const before = productQty;
-      const { qty } = await m.replaceSingleItem(conn, demo.id, b.product);
-      productQty = qty;
-      changes.push(`product qty ${before} -> ${qty}`);
+    // CHANGED (22 Dec 2026, product-wise results): no separate Demo Crop. crop_id is not an
+    // ordinary field: it follows the first product's crop; each product's crop is changed only
+    // through PATCH /:id/crop (with demo_item_id) under the result rules.
+    delete b.crop_id;
+    delete b.demo_crop_id;
+
+    // ---- products (edited in place, so customer quantities and issued stock stay linked) ----
+    let productQty = itemsBefore.length ? Number(itemsBefore[0].qty) : 0;
+    if (products !== undefined) {
+      const r = await m.syncProducts(conn, demo.id, products, { stockIssued });
+      productQty = r.items.length ? Number(r.items[0].qty) : 0;
+      changes.push(...r.changes);
     }
 
     // ---- customer selections (add/remove is always soft) ----
@@ -355,36 +438,46 @@ exports.updateDemo = async (req, res) => {
     // }
 
         // ---- customer selections (add/remove is always soft) ----
+    // CHANGED (Package G): quantities are saved per customer per product, and every product's
+    // customers together may not exceed that product's requested quantity
     let allocation = null;
     if (b.selections !== undefined) {
       const rows = await m.resolveSelections(b.selections, req.user.id, isAdminRole);
       const mergeResult = await m.mergeDemoCustomers(conn, demo.id, rows, req.user.id);
-      allocation = m.validateAllocationTotal(mergeResult.rows, productQty);
+      await m.saveRowAllocations(conn, demo.id, rows, mergeResult.ids, req.user.id);
+      allocation = await m.allocationSummary(conn, demo.id);
       changes.push(`customers: +${mergeResult.added} reactivated:${mergeResult.reactivated} updated:${mergeResult.updated} removed:${mergeResult.removed}`);
     } else if (allocationsEdit !== undefined) {
       // admin edits quantities of the existing customers
       allocation = await m.applyAllocationEdits(conn, demo.id, allocationsEdit, productQty);
       if (allocation.changed_count) changes.push(`customer quantities edited (${allocation.changed_count})`);
-    } else if (b.product !== undefined) {
-      // product qty changed but selections didn't — still re-validate the total
-      const activeRows = await m.getDemoCustomers(demo.id);
-      allocation = m.validateAllocationTotal(activeRows, productQty);
+    } else if (products !== undefined) {
+      // product qty changed but selections didn't — still re-validate every product's total
+      allocation = await m.allocationSummary(conn, demo.id);
     }
 
     // NEW (stock-ledger): allocated total changed after stock issue -> post the difference
+    // CHANGED (Package G): per product, from that product's godown and batch
     let stockAdjustment = null;
     if (stockIssued) {
-      const totalAfter = await demoStock.allocatedTotal(conn, demo.id);
-      if (baseUnitDemo) {
-        stockAdjustment = await demoStock.adjustIssued(conn, demo, totalAfter, {
-          reason: (b.edit_remarks && String(b.edit_remarks).trim()) || `Allocation changed from ${totalBefore} to ${totalAfter}`,
-          userId: req.user.id,
-          confirmNegative: stockQuery.isConfirmed(req.body.confirm_negative_stock),
-        });
-        if (stockAdjustment) changes.push(`stock issued ${stockAdjustment.before} -> ${stockAdjustment.after} ${stockAdjustment.unit || ''}`.trim());
-      } else if (totalAfter !== totalBefore) {
-        throw new HttpError(400, `This demo's quantity was entered in ${productBefore.unit || 'another unit'}. Change the allocation together with "Adjust issued stock" (quantity in ${productBefore.base_unit || 'the base unit'}).`);
+      stockAdjustment = await demoStock.followAllocations(conn, demo, allocBefore, {
+        reason: (b.edit_remarks && String(b.edit_remarks).trim()) || null,
+        userId: req.user.id,
+        confirmNegative: stockQuery.isConfirmed(req.body.confirm_negative_stock),
+      });
+      if (stockAdjustment) {
+        for (const it of stockAdjustment.items) {
+          changes.push(`stock issued ${it.item_name ? `${it.item_name} ` : ''}${it.before} -> ${it.after} ${it.unit || ''}`.trim());
+        }
       }
+    }
+
+    // NEW (22 Dec 2026): products / quantities changed -> each customer's progress per product
+    // again (a customer who now has another product to report is no longer COMPLETED). The demo
+    // status itself is not changed here.
+    if (RESULT_ELIGIBLE_STATUSES.includes(demo.status)
+        && (products !== undefined || b.selections !== undefined || allocationsEdit !== undefined)) {
+      await progress.refreshAllCustomers(conn, demo.id);
     }
 
     // ---- ordinary fields ----
@@ -430,6 +523,8 @@ async function decide(req, res, action) {
     let stockIssue = null;
     if (action === 'APPROVED') {
       // NEW (stock-ledger): stock goes out only now, from the godown / batch the approver chose
+      // CHANGED (Package G): per product; customers saved by the older code get their product row
+      await m.ensureAllocRows(conn, demo.id);
       stockIssue = await demoStock.issueOnApproval(conn, demo, req.body || {}, req.user.id);
       await conn.query(
         "UPDATE demo_requests SET status = 'APPROVED', approved_by = ?, approved_at = NOW(), rejection_reason = NULL WHERE id = ?",
@@ -441,8 +536,11 @@ async function decide(req, res, action) {
         [req.user.id, remarks, demo.id]
       );
     }
+    // CHANGED (Package G): one line per product (godown, batch or "no batch")
     const stockNote = stockIssue
-      ? `Stock issued: ${stockIssue.issued_qty} ${stockIssue.unit || ''} from ${stockIssue.godown_name}${stockIssue.batch_no ? `, batch ${stockIssue.batch_no}` : ''}`
+      ? (stockIssue.items && stockIssue.items.length > 1
+        ? `Stock issued: ${stockIssue.items.map((it) => `${it.item_name || 'item'} ${it.issued_qty} ${it.unit || ''} from ${it.godown_name}${it.batch_no ? `, batch ${it.batch_no}` : ', no batch'}`.replace(/\s+/g, ' ')).join('; ')}`
+        : `Stock issued: ${stockIssue.issued_qty} ${stockIssue.unit || ''} from ${stockIssue.godown_name}${stockIssue.batch_no ? `, batch ${stockIssue.batch_no}` : ''}`)
       : null;
     await m.log(conn, demo.id, req.user.id, action, [remarks, stockNote].filter(Boolean).join(' | ') || null);
     await conn.commit();
@@ -484,15 +582,20 @@ exports.adjustDemoStock = async (req, res) => {
     if (!(await m.canApproveDemo(conn, req.user, demo))) throw new HttpError(403, 'You do not have approval access');
     if (!demo.stock_issued_at) throw new HttpError(400, 'No stock has been issued for this demo');
     if (['REJECTED', 'COMPLETED'].includes(demo.status)) throw new HttpError(400, `Demo is ${demo.status}`);
-    const product = await demoStock.productOf(conn, demo.id);
+    // CHANGED (Package G): demo_item_id chooses the product row (default: the first product)
+    const allItems = await demoStock.itemsOf(conn, demo.id);
+    const demoItemId = req.body && req.body.demo_item_id ? Number(req.body.demo_item_id) : null;
+    const product = demoItemId ? allItems.find((i) => Number(i.demo_item_id) === demoItemId) : allItems[0];
+    if (!product) throw new HttpError(400, 'Product row not found on this demo');
     if (demoStock.isBaseUnit(product)) {
       throw new HttpError(400, 'This demo is in the base unit: change the customer allocations and the stock follows automatically');
     }
 
     const result = await demoStock.adjustIssued(conn, demo, qty, {
       reason, userId: req.user.id, confirmNegative: stockQuery.isConfirmed(req.body.confirm_negative_stock),
+      demoItemId: product.demo_item_id,
     });
-    if (!result) throw new HttpError(400, `The issued quantity is already ${Number(demo.stock_issued_qty)}`);
+    if (!result) throw new HttpError(400, `The issued quantity is already ${Number(product.stock_issued_qty != null ? product.stock_issued_qty : demo.stock_issued_qty)}`);
     // logged as an approver edit (existing action value) with the details in the remarks
     await m.log(conn, demo.id, req.user.id, 'EDITED_BY_ADMIN', `Stock adjusted: issued ${result.before} -> ${result.after} ${result.unit || ''}. ${reason}`);
     await conn.commit();
@@ -796,12 +899,12 @@ exports.getDemoCustomers = async (req, res) => {
     if (!approver && !involved) throw new HttpError(403, 'Not allowed to view this demo');
 
     const includeRemoved = req.query.include_removed === '1' && approver;
-    const rows = await m.getDemoCustomers(demoId, { includeRemoved });
-    const productQty = await m.getSingleItemQty(demoId);
-    const allocation = (() => {
-      try { return m.validateAllocationTotal(rows.filter((r) => !r.is_removed), productQty); }
-      catch { return null; }
-    })();
+    // CHANGED (Package G): each row carries its quantity per product; the summary is per product
+    const rows = m.attachItemAllocations(
+      await m.getDemoCustomers(demoId, { includeRemoved }),
+      await m.getAllocRows(db, demoId)
+    );
+    const allocation = await m.allocationSummary(db, demoId, { throwOnExcess: false });
 
     res.json({ success: true, data: rows, allocation });
   });

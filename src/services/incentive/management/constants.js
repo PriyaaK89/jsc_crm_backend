@@ -13,9 +13,9 @@ const FREQUENCIES = Object.freeze([
   { label: "Daily", code: "DAILY", enabled: false, reason: "Disabled until a day cut-off rule is defined" },
   { label: "Weekly", code: "WEEKLY", enabled: false, reason: "Disabled until a week-start rule is defined" },
   { label: "Monthly", code: "MONTHLY", enabled: true },
-  { label: "Quarterly", code: "QUARTERLY", enabled: true, note: "Financial-year quarters: Q1 Apr-Jun, Q2 Jul-Sep, Q3 Oct-Dec, Q4 Jan-Mar" },
+  { label: "Quarterly", code: "QUARTERLY", enabled: true, note: "3-month periods counted from the scheme start date; the last one ends with the scheme (a scheme starting 1 Apr / 1 Jul / 1 Oct / 1 Jan follows the financial-year quarters)" },
   { label: "Seasonal", code: "SEASONAL", enabled: true, note: "Uses the scheme's own start and end dates" },
-  { label: "Yearly", code: "YEARLY", enabled: true, note: "Financial year April-March" },
+  { label: "Yearly", code: "YEARLY", enabled: true, note: "12-month periods counted from the scheme start date (a scheme starting 1 Apr follows the financial year April-March)" },
   { label: "One-Time", code: "ONE_TIME", enabled: true, note: "Custom date range: the scheme's start and end dates" },
 ]);
 

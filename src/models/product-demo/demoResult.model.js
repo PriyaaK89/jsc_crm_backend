@@ -7,6 +7,8 @@ const { HttpError } = require('./httpError');
 const m = require('./productDemo.model');       // canApproveDemo, log, notifyUsers, uploadResultPhotos
 const cropModel = require('./crop.model');       // getCropGrowthForm
 const tracking = require('./demoTracking.model');
+// NEW (22 Dec 2026): results are recorded per customer PER PRODUCT (see demoProgress.model.js)
+const progress = require('./demoProgress.model');
 
 const MAX_RESULTS = 3;
 const MAX_RESULT_PHOTOS = m.MAX_RESULT_PHOTOS;
@@ -82,8 +84,10 @@ async function checkResultAccess(conn, user, demo) {
 }
 
 // -------- crop assignment (Part 19: chosen at result stage) --------
-
-async function setDemoCrop(demoId, cropId, user) {
+// CHANGED (22 Dec 2026): the crop belongs to ONE product (demo_request_items.result_crop_id) and
+// is used only for that product's Result 2 / 3. demoItemId: the product; an older app does not
+// send it, which is accepted only when the demo has one product.
+async function setDemoCrop(demoId, cropId, user, demoItemId = null) {
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
@@ -91,26 +95,40 @@ async function setDemoCrop(demoId, cropId, user) {
     if (!demo) throw new HttpError(404, 'Demo request not found');
     const { approver } = await checkResultAccess(conn, user, demo);
 
-    if (demo.crop_id && !approver) {
-      throw new HttpError(400, 'Crop is already set for this demo. Ask an approver to change it.');
+    const items = await progress.demoItems(conn, demoId);
+    let item = null;
+    if (demoItemId !== null && demoItemId !== undefined && demoItemId !== '') {
+      item = items.find((i) => Number(i.id) === Number(demoItemId)) || null;
+      if (!item) throw new HttpError(404, 'This product is not part of this demo');
+    } else if (items.length === 1) {
+      item = items[0];
+    } else {
+      throw new HttpError(409, 'This demo has several products, and each product has its own crop. Please update the app to the latest version.');
     }
-    const [[crop]] = await conn.query('SELECT id FROM crops WHERE id = ? AND is_active = 1', [cropId]);
+    const label = item.item_name || `product ${item.id}`;
+
+    if (item.result_crop_id && !approver) {
+      throw new HttpError(400, `The crop of ${label} is already set. Ask an approver to change it.`);
+    }
+    const [[crop]] = await conn.query('SELECT id, crop_name FROM crops WHERE id = ? AND is_active = 1', [cropId]);
     if (!crop) throw new HttpError(400, 'Invalid or inactive crop');
 
     const [[{ cnt }]] = await conn.query(
       `SELECT COUNT(*) AS cnt
-     FROM demo_result_growth_values v
-     JOIN demo_results r ON r.id = v.demo_result_id
-    WHERE r.demo_id = ?`,
-      [demoId]
+         FROM demo_result_growth_values v
+         JOIN demo_results r ON r.id = v.demo_result_id
+        WHERE r.demo_item_id = ?`,
+      [item.id]
     );
-    if (demo.crop_id && Number(demo.crop_id) !== Number(cropId) && cnt > 0) {
-      throw new HttpError(400, 'Growth values are already recorded for the current crop, so it cannot be changed');
+    if (item.result_crop_id && Number(item.result_crop_id) !== Number(cropId) && Number(cnt) > 0) {
+      throw new HttpError(400, `Growth values are already recorded for the crop of ${label}, so it cannot be changed`);
     }
 
-    await conn.query('UPDATE demo_requests SET crop_id = ? WHERE id = ?', [cropId, demoId]);
-    await m.log(conn, demoId, user.id, 'CROP_SET', `Crop set to #${cropId}`);
+    await conn.query('UPDATE demo_request_items SET result_crop_id = ? WHERE id = ? AND demo_id = ?', [cropId, item.id, demoId]);
+    await progress.syncDemoCrop(conn, demoId);
+    await m.log(conn, demoId, user.id, 'CROP_SET', `Crop of ${label} set to ${crop.crop_name}`);
     await conn.commit();
+    return { demo_item_id: Number(item.id), crop_id: Number(cropId), crop_name: crop.crop_name };
   } catch (e) {
     await conn.rollback();
     throw e;
@@ -129,21 +147,27 @@ async function getFieldsForStage(cropId, stage) {
   return fields;
 }
 
-// const fields = await getFieldsForStage(demo.crop_id, stage);
-async function getStageForm(demoId, customerId, user, stage) {
-  const { demo, cust } = await loadDemoAndCustomer(db, demoId, customerId);
+// CHANGED (22 Dec 2026): the form of ONE product (demoItemId; see progress.resolveProduct), with
+// that product's crop and that product's saved values
+async function getStageForm(demoId, customerId, user, stage, demoItemId = null) {
+  const { demo } = await loadDemoAndCustomer(db, demoId, customerId);
   await checkResultAccess(db, user, demo);
+  const { product } = await progress.resolveProduct(db, demoId, customerId, demoItemId);
+  const base = {
+    demo_item_id: product.demo_item_id,
+    item_name: product.item_name,
+    customer_results_count: product.results_count,
+  };
 
-  if (!demo.crop_id) {
-    return { crop_required: true, crop: null, fields: [], saved_values: [] };
+  if (!product.crop_id) {
+    return { ...base, crop_required: true, crop: null, fields: [], saved_values: [] };
   }
-  const [[crop]] = await db.query('SELECT id, crop_name FROM crops WHERE id = ?', [demo.crop_id]);
-  const fields = await cropModel.getCropGrowthForm(demo.crop_id, { resultStage: stage });
-  // const fields = await getFieldsForStage(demo.crop_id, stage);
+  const crop = { id: product.crop_id, crop_name: product.crop_name };
+  const fields = await cropModel.getCropGrowthForm(product.crop_id, { resultStage: stage });
 
   const [[existingResult]] = await db.query(
-    'SELECT id FROM demo_results WHERE demo_request_customer_id = ? AND result_no = ?',
-    [customerId, stage]
+    'SELECT id FROM demo_results WHERE demo_request_customer_id = ? AND demo_item_id = ? AND result_no = ?',
+    [customerId, product.demo_item_id, stage]
   );
   let saved_values = [];
   if (existingResult) {
@@ -153,16 +177,15 @@ async function getStageForm(demoId, customerId, user, stage) {
     );
     saved_values = vals;
   }
-  return { crop_required: false, crop, fields, saved_values, customer_results_count: cust.results_count };
+  return { ...base, crop_required: false, crop, fields, saved_values };
 }
 
-async function getGrowthFieldsForm(demoId, customerId, user) {
-  return getStageForm(demoId, customerId, user, 2);
+async function getGrowthFieldsForm(demoId, customerId, user, demoItemId = null) {
+  return getStageForm(demoId, customerId, user, 2, demoItemId);
 }
 
-async function getFinalEvaluationForm(demoId, customerId, user) {
-  return getStageForm(demoId, customerId, user, 3);
-  
+async function getFinalEvaluationForm(demoId, customerId, user, demoItemId = null) {
+  return getStageForm(demoId, customerId, user, 3, demoItemId);
 }
 
 // -------- validate + save dynamic growth values --------
@@ -253,23 +276,34 @@ async function addResultForCustomer({ demoId, customerId, resultNo, body, files,
     if (!['APPROVED', 'IN_PROGRESS'].includes(demo.status)) {
       throw new HttpError(400, `Results can be added only after approval (current status: ${demo.status})`);
     }
-    if (cust.results_count >= MAX_RESULTS) throw new HttpError(400, `This customer already has all ${MAX_RESULTS} results`);
-    if (resultNo !== cust.results_count + 1) {
-      throw new HttpError(400, `Results must be submitted in order — next expected result is ${cust.results_count + 1}`);
+    // CHANGED (22 Dec 2026): the order is checked per PRODUCT (b.demo_item_id; an older app that
+    // does not send it is accepted only when the customer has one product)
+    const { product } = await progress.resolveProduct(conn, demoId, customerId, b.demo_item_id, { cust });
+    const label = progress.productLabel(product);
+    if (product.results_count >= MAX_RESULTS) {
+      throw new HttpError(400, `This customer already has all ${MAX_RESULTS} results for ${label}`);
+    }
+    if (resultNo !== product.results_count + 1) {
+      throw new HttpError(400, `Results must be submitted in order — next expected result for ${label} is ${product.results_count + 1}`);
     }
 
-    // ---- dynamic crop fields (Result 2 and 3) ----
+    // ---- dynamic crop fields (Result 2 and 3): the crop of THIS product ----
     let growthPrepared = [];
+    let cropIdForResult = product.crop_id;
     if (resultNo === 2 || resultNo === 3) {
-      let cropIdForResult = demo.crop_id;
       if (!cropIdForResult) {
-        if (!b.crop_id) throw new HttpError(400, `Set a crop for this demo before submitting Result ${resultNo}`);
+        // the product's stock item has no crop: the employee chooses it, for this product only
+        if (!b.crop_id) throw new HttpError(400, `Select the crop of ${label} before submitting Result ${resultNo}`);
         const [[crop]] = await conn.query('SELECT id FROM crops WHERE id = ? AND is_active = 1', [b.crop_id]);
         if (!crop) throw new HttpError(400, 'Invalid or inactive crop');
-        await conn.query('UPDATE demo_requests SET crop_id = ? WHERE id = ?', [b.crop_id, demoId]);
-        cropIdForResult = Number(b.crop_id);
+        await conn.query('UPDATE demo_request_items SET result_crop_id = ? WHERE id = ? AND demo_id = ?', [crop.id, product.demo_item_id, demoId]);
+        await progress.syncDemoCrop(conn, demoId);
+        cropIdForResult = Number(crop.id);
       }
-      const growthValues = typeof b.growth_values === 'string' ? JSON.parse(b.growth_values) : b.growth_values;
+      let growthValues = b.growth_values;
+      if (typeof growthValues === 'string') {
+        try { growthValues = JSON.parse(growthValues); } catch { throw new HttpError(400, 'growth_values must be valid JSON'); }
+      }
       growthPrepared = await validateAndPrepareGrowthValues(conn, cropIdForResult, growthValues, resultNo);
     }
 
@@ -301,10 +335,10 @@ async function addResultForCustomer({ demoId, customerId, resultNo, body, files,
             const [[d]] = await conn.query(
         `SELECT DATEDIFF(COALESCE(?, CURDATE()),
                 COALESCE((SELECT sowing_date FROM demo_results
-                           WHERE demo_request_customer_id = ? AND result_no = 1),
+                           WHERE demo_request_customer_id = ? AND demo_item_id = ? AND result_no = 1),
                          (SELECT sowing_date FROM demo_request_customers WHERE id = ?),
                          (SELECT sowing_date FROM demo_requests WHERE id = ?))) AS das`,
-        [resultDate, customerId, customerId, demoId]
+        [resultDate, customerId, product.demo_item_id, customerId, demoId]
       );
       if (d.das !== null && d.das < 0) {
         throw new HttpError(400, 'Observation date cannot be before the sowing date');
@@ -335,7 +369,7 @@ async function addResultForCustomer({ demoId, customerId, resultNo, body, files,
     }
 
      const trackToLink = await tracking.resolveTrackForResult(conn, {
-      demoId, customerId, resultNo, user, trackId: b.track_id,
+      demoId, customerId, resultNo, user, trackId: b.track_id, demoItemId: product.demo_item_id,
     });
 
     const photos = await m.uploadResultPhotos(files);
@@ -344,6 +378,8 @@ async function addResultForCustomer({ demoId, customerId, resultNo, body, files,
     const cols = {
       demo_id: demoId,
       demo_request_customer_id: customerId,
+      demo_item_id: product.demo_item_id, // NEW (22 Dec 2026)
+      crop_id: cropIdForResult || null,    // NEW (22 Dec 2026): the crop this result was recorded with
       result_no: resultNo,
       outcome: b.outcome,
       remarks,
@@ -368,11 +404,11 @@ async function addResultForCustomer({ demoId, customerId, resultNo, body, files,
     }
         if (trackToLink) await tracking.attachTrackToResult(conn, trackToLink, resultId);
 
-    const newCustomerStatus = resultNo >= MAX_RESULTS ? 'COMPLETED' : 'IN_PROGRESS';
-    await conn.query(
-      'UPDATE demo_request_customers SET results_count = ?, result_status = ? WHERE id = ?',
-      [resultNo, newCustomerStatus, customerId]
-    );
+    // CHANGED (22 Dec 2026): progress per product, then the customer summary (COMPLETED only when
+    // every product the customer received has all results)
+    const prog = await progress.refreshCustomerProgress(conn, demoId, customerId);
+    const newCustomerStatus = prog.result_status;
+    const productStatus = progress.statusFor(resultNo);
 
     const [[{ total, done }]] = await conn.query(
       `SELECT COUNT(*) AS total, SUM(result_status = 'COMPLETED') AS done
@@ -388,7 +424,7 @@ async function addResultForCustomer({ demoId, customerId, resultNo, body, files,
 
     await m.log(
       conn, demoId, user.id, 'RESULT_ADDED',
-      `Customer #${customerId}: result ${resultNo} of ${MAX_RESULTS} (${b.outcome})`
+      `Customer #${customerId}, ${label}: result ${resultNo} of ${MAX_RESULTS} (${b.outcome})`
     );
 
     const approverIds = await m.getApproverIds(conn, user.id);
@@ -407,12 +443,16 @@ async function addResultForCustomer({ demoId, customerId, resultNo, body, files,
       demoId,
       type: 'DEMO_RESULT',
       title: `Demo result ${resultNo} of ${MAX_RESULTS}`,
-      message: `${demo.demo_no}: ${customerLabel} — ${b.outcome}${newDemoStatus === 'COMPLETED' ? ' (demo closed)' : ''}`,
+      message: `${demo.demo_no}: ${customerLabel} · ${label} — ${b.outcome}${newDemoStatus === 'COMPLETED' ? ' (demo closed)' : ''}`,
     }).catch((e) => console.error('[demo notify]', e));
 
     return {
       result_id: resultId,
       result_no: resultNo,
+      demo_item_id: product.demo_item_id,
+      item_name: product.item_name,
+      product_status: productStatus,
+      customer_results_count: prog.results_count,
       customer_status: newCustomerStatus,
       demo_status: newDemoStatus,
       photo_count: photos.length,
@@ -426,14 +466,14 @@ async function addResultForCustomer({ demoId, customerId, resultNo, body, files,
 }
 
 // -------- context for the result forms --------
-async function getResultContext(demoId, customerId, user) {
+// CHANGED (22 Dec 2026): the context of ONE product (demoItemId; see progress.resolveProduct).
+// `product`, `allocated_qty`, `crop`, `results_count` and `sowing_date` are that product's;
+// `products` lists every product of the demo with this customer's quantity and progress.
+async function getResultContext(demoId, customerId, user, demoItemId = null) {
   const { demo, cust } = await loadDemoAndCustomer(db, demoId, customerId);
   await checkResultAccess(db, user, demo);
+  const { product: p, products } = await progress.resolveProduct(db, demoId, customerId, demoItemId, { cust });
 
-  const [[item]] = await db.query(
-    'SELECT item_name, qty, unit FROM demo_request_items WHERE demo_id = ? ORDER BY id LIMIT 1',
-    [demoId]
-  );
   const [[party]] = await db.query('SELECT name, firm_name FROM customers WHERE id = ?', [cust.party_id]);
 
      const [[d]] = await db.query(
@@ -452,30 +492,30 @@ async function getResultContext(demoId, customerId, user) {
   );
   const [[r1]] = await db.query(
     `SELECT DATE_FORMAT(sowing_date, '%Y-%m-%d') AS sowing_date
-       FROM demo_results WHERE demo_request_customer_id = ? AND result_no = 1`,
-    [customerId]
+       FROM demo_results WHERE demo_request_customer_id = ? AND demo_item_id = ? AND result_no = 1`,
+    [customerId, p.demo_item_id]
   );
-  let crop = null;
-  if (demo.crop_id) {
-    const [[c]] = await db.query('SELECT id, crop_name FROM crops WHERE id = ?', [demo.crop_id]);
-    crop = c || null;
-  }
 
   return {
     demo_no: demo.demo_no,
     customer_name: party ? party.name : null,
     party_type: cust.party_type,
-    product: item || null,
-    allocated_qty: cust.allocated_qty,
+    demo_item_id: p.demo_item_id,
+    product: { demo_item_id: p.demo_item_id, item_name: p.item_name, qty: p.qty, unit: p.unit },
+    products,
+    // this product's quantity for this customer (the customer total when it has only one product)
+    allocated_qty: p.allocated_qty !== null ? p.allocated_qty : cust.allocated_qty,
         sowing_date: (r1 && r1.sowing_date) || (d && d.sowing_date) || null,
     defaults: d,
-    crop,
-    crop_required: !demo.crop_id,
-    results_count: cust.results_count,
+    crop: p.crop_id ? { id: p.crop_id, crop_name: p.crop_name } : null,
+    crop_required: !p.crop_id,
+    results_count: p.results_count,
+    next_result_no: p.next_result_no,
+    result_status: p.result_status,
+    customer_results_count: cust.results_count,
+    customer_result_status: cust.result_status,
   };
 }
-
-
 
 // -------- read results for one customer --------
 
@@ -505,16 +545,29 @@ async function attachExtras(row) {
   return { ...row, photos, photo_urls, growth_values };
 }
 
-async function getResultsForCustomer(demoId, customerId, user) {
+// CHANGED (22 Dec 2026): every result carries its product and crop; demoItemId limits the list to
+// one product (an older app sends none and gets all of the customer's results, as before)
+async function getResultsForCustomer(demoId, customerId, user, demoItemId = null) {
   const { demo } = await loadDemoAndCustomer(db, demoId, customerId);
   await checkResultAccess(db, user, demo);
 
+  const where = ['r.demo_request_customer_id = ?'];
+  const vals = [customerId];
+  if (demoItemId !== null && demoItemId !== undefined && demoItemId !== '') {
+    const [[it]] = await db.query('SELECT id FROM demo_request_items WHERE id = ? AND demo_id = ?', [demoItemId, demoId]);
+    if (!it) throw new HttpError(404, 'This product is not part of this demo');
+    where.push('r.demo_item_id = ?');
+    vals.push(Number(demoItemId));
+  }
   const [rows] = await db.query(
-    `SELECT r.*, u.name AS submitted_by_name
-       FROM demo_results r LEFT JOIN users u ON u.id = r.created_by
-      WHERE r.demo_request_customer_id = ?
-      ORDER BY r.result_no`,
-    [customerId]
+    `SELECT r.*, u.name AS submitted_by_name, i.item_name, rc.crop_name AS result_crop_name
+       FROM demo_results r
+       LEFT JOIN users u ON u.id = r.created_by
+       LEFT JOIN demo_request_items i ON i.id = r.demo_item_id
+       LEFT JOIN crops rc ON rc.id = r.crop_id
+      WHERE ${where.join(' AND ')}
+      ORDER BY r.demo_item_id, r.result_no`,
+    vals
   );
   return Promise.all(rows.map(attachExtras));
 }
@@ -540,6 +593,13 @@ async function listDemoCustomersWithProgress(demoId, user) {
       ORDER BY dc.is_primary DESC, dc.id ASC`,
     [demoId]
   );
+  // NEW (22 Dec 2026): each customer's products with their own progress (`applicable` = the
+  // products the customer received, the ones the app shows result buttons for)
+  const items = await progress.demoItems(db, demoId);
+  for (const r of rows) {
+    r.products = await progress.customerProducts(db, demoId, r.id, { items, cust: r });
+    r.product_count = r.products.filter((p) => p.applicable).length;
+  }
   return rows;
 }
 // Employee-facing: every (demo, customer) pair still awaiting a result,
@@ -575,7 +635,7 @@ async function getMyPendingResultCustomers(userId, { search = '', page = 1, limi
 
 module.exports = {
   HttpError, MAX_RESULTS, MAX_RESULT_PHOTOS,
-  setDemoCrop, getGrowthFieldsForm, addResultForCustomer,
+  setDemoCrop, getGrowthFieldsForm, addResultForCustomer, getStageForm,
   getResultsForCustomer, listDemoCustomersWithProgress, getMyPendingResultCustomers, getFinalEvaluationForm, getResultContext
 };
 

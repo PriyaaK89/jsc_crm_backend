@@ -25,7 +25,15 @@ const sendChatPush = async ({ userIds, title, body, data }) => {
       data: toStringMap(data),
       android: {
         priority: "high",
-        notification: { channelId: "chat_messages", tag: `chat_${data.conversation_id}` },
+        // NEW (Package D): channel with the chat tone (the APK creates it); sound = res/raw/chat_tone
+        // for Android 7 and older. An APK without this channel shows the push on its default channel.
+        notification: {
+          channelId: "chat_messages_v2",
+          tag: `chat_${data.conversation_id}`,
+          sound: "chat_tone",
+          defaultVibrateTimings: true,
+          notificationPriority: "PRIORITY_HIGH",
+        },
       },
       apns: { payload: { aps: { sound: "default", "thread-id": `chat_${data.conversation_id}` } } },
     });

@@ -4,6 +4,16 @@
 const db = require('../../config/db');
 const { HttpError } = require('./httpError');
 const m = require('./productDemo.model'); // canApproveDemo, RESULT_ELIGIBLE_STATUSES, MAX_RESULTS
+// NEW (22 Dec 2026): one session per (customer, PRODUCT, result stage)
+const progress = require('./demoProgress.model');
+
+// a track saved before the change (demo_item_id NULL) belongs to the demo's first product
+const trackItemId = (t, firstItemId) =>
+  (t.demo_item_id === null || t.demo_item_id === undefined ? firstItemId : Number(t.demo_item_id));
+async function firstItemOf(conn, demoId) {
+  const [[r]] = await conn.query('SELECT MIN(id) AS id FROM demo_request_items WHERE demo_id = ?', [demoId]);
+  return r && r.id !== null && r.id !== undefined ? Number(r.id) : null;
+}
 
 // ---- CONFIG -----------------------------------------------------------
 const TRACKING_REQUIRED = false;          // true => a result cannot be submitted without a field track
@@ -174,6 +184,8 @@ function shapeTrack(t) {
     demo_no: t.demo_no,
     demo_request_customer_id: t.demo_request_customer_id,
     customer_name: t.customer_name || null,
+    demo_item_id: t.demo_item_id === null || t.demo_item_id === undefined ? null : Number(t.demo_item_id), // NEW (22 Dec 2026)
+    item_name: t.item_name || null,
     result_no: t.result_no,
     user_id: t.user_id,
     employee_name: t.employee_name || null,
@@ -193,11 +205,14 @@ function shapeTrack(t) {
 
 const TRACK_SELECT = `
   SELECT t.*, d.demo_no, u.name AS employee_name, c.name AS customer_name,
+         COALESCE(di.item_name, (SELECT f.item_name FROM demo_request_items f
+                                  WHERE f.demo_id = t.demo_id ORDER BY f.id LIMIT 1)) AS item_name,
          TIMESTAMPDIFF(SECOND, t.started_at, COALESCE(t.ended_at, NOW())) AS elapsed_sec
     FROM demo_field_tracks t
     JOIN demo_requests d ON d.id = t.demo_id
     JOIN demo_request_customers dc ON dc.id = t.demo_request_customer_id
     JOIN customers c ON c.id = dc.party_id
+    LEFT JOIN demo_request_items di ON di.id = t.demo_item_id
     LEFT JOIN users u ON u.id = t.user_id`;
 
 async function getTrackSummary(trackId) {
@@ -235,13 +250,18 @@ async function startTracking({ demoId, customerId, resultNo, body, user }) {
     );
     if (!cust) throw new HttpError(404, 'This customer is not part of this demo');
     if (cust.is_removed) throw new HttpError(400, 'This customer was removed from the demo');
-    if (resultNo !== Number(cust.results_count) + 1) {
-      throw new HttpError(400, `Tracking can only be started for the next result (result ${Number(cust.results_count) + 1})`);
+    // CHANGED (22 Dec 2026): the next result of THIS product (b.demo_item_id; an older app that does
+    // not send it is accepted only for a customer with one product)
+    const { product } = await progress.resolveProduct(conn, demoId, customerId, b.demo_item_id, { cust });
+    const itemId = product.demo_item_id;
+    const firstItemId = await firstItemOf(conn, demoId);
+    if (resultNo !== Number(product.results_count) + 1) {
+      throw new HttpError(400, `Tracking can only be started for the next result of ${progress.productLabel(product)} (result ${Number(product.results_count) + 1})`);
     }
 
     // one running session per user
     const [mine] = await conn.query(
-      `SELECT t.id, t.demo_request_customer_id, t.result_no, d.demo_no
+      `SELECT t.id, t.demo_id, t.demo_request_customer_id, t.demo_item_id, t.result_no, d.demo_no
          FROM demo_field_tracks t JOIN demo_requests d ON d.id = t.demo_id
         WHERE t.user_id = ? AND t.status = 'ACTIVE' FOR UPDATE`,
       [user.id]
@@ -249,6 +269,7 @@ async function startTracking({ demoId, customerId, resultNo, body, user }) {
     if (mine.length) {
       const same = mine.find(
         (t) => Number(t.demo_request_customer_id) === Number(customerId) && Number(t.result_no) === resultNo
+          && Number(t.demo_id) === Number(demoId) && trackItemId(t, firstItemId) === itemId
       );
       if (same) {
         await conn.commit();
@@ -261,20 +282,22 @@ async function startTracking({ demoId, customerId, resultNo, body, user }) {
       );
     }
 
-    const [[other]] = await conn.query(
-      `SELECT id FROM demo_field_tracks
-        WHERE demo_request_customer_id = ? AND result_no = ? AND status = 'ACTIVE' LIMIT 1`,
+    const [others] = await conn.query(
+      `SELECT id, demo_item_id FROM demo_field_tracks
+        WHERE demo_request_customer_id = ? AND result_no = ? AND status = 'ACTIVE'`,
       [customerId, resultNo]
     );
-    if (other) throw new HttpError(400, 'Field tracking is already running for this customer and result by another user');
+    if (others.some((t) => trackItemId(t, firstItemId) === itemId)) {
+      throw new HttpError(400, 'Field tracking is already running for this customer, product and result by another user');
+    }
 
     const nowMs = Date.now();
     const [ins] = await conn.query(
       `INSERT INTO demo_field_tracks
-        (demo_id, demo_request_customer_id, result_no, user_id, status,
+        (demo_id, demo_request_customer_id, demo_item_id, result_no, user_id, status,
          start_lat, start_lng, last_lat, last_lng, last_point_at_ms, point_count)
-       VALUES (?,?,?,?,'ACTIVE',?,?,?,?,?,1)`,
-      [demoId, customerId, resultNo, user.id, start.lat, start.lng, start.lat, start.lng, nowMs]
+       VALUES (?,?,?,?,?,'ACTIVE',?,?,?,?,?,1)`,
+      [demoId, customerId, itemId, resultNo, user.id, start.lat, start.lng, start.lat, start.lng, nowMs]
     );
     await conn.query(
       `INSERT INTO demo_field_track_points (track_id, latitude, longitude, accuracy_m, recorded_at_ms)
@@ -358,8 +381,11 @@ async function getMyActiveTrack(user) {
 // Called inside addResultForCustomer's transaction.
 // 1) resolveTrackForResult: before photos are uploaded (so a rejection leaves no orphan files)
 // 2) attachTrackToResult: after the result row exists
-async function resolveTrackForResult(conn, { demoId, customerId, resultNo, user, trackId }) {
+// CHANGED (22 Dec 2026): demoItemId = the product of the result; only that product's track is linked
+async function resolveTrackForResult(conn, { demoId, customerId, resultNo, user, trackId, demoItemId = null }) {
   let track = null;
+  const firstItemId = await firstItemOf(conn, demoId);
+  const sameItem = (t) => demoItemId === null || demoItemId === undefined || trackItemId(t, firstItemId) === Number(demoItemId);
 
   if (!isBlank(trackId)) {
     const id = Number(trackId);
@@ -369,18 +395,18 @@ async function resolveTrackForResult(conn, { demoId, customerId, resultNo, user,
         WHERE id = ? AND demo_id = ? AND demo_request_customer_id = ? AND result_no = ? FOR UPDATE`,
       [id, demoId, customerId, resultNo]
     );
-    if (!t) throw new HttpError(400, 'This tracking session does not belong to this customer and result');
+    if (!t || !sameItem(t)) throw new HttpError(400, 'This tracking session does not belong to this customer, product and result');
     if (Number(t.user_id) !== Number(user.id)) throw new HttpError(403, 'This tracking session belongs to another user');
     if (t.demo_result_id) throw new HttpError(400, 'This tracking session is already attached to a result');
     track = t;
   } else {
-    const [[t]] = await conn.query(
+    const [list] = await conn.query(
       `SELECT * FROM demo_field_tracks
         WHERE demo_request_customer_id = ? AND result_no = ? AND user_id = ? AND demo_result_id IS NULL
-        ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+        ORDER BY id DESC FOR UPDATE`,
       [customerId, resultNo, user.id]
     );
-    track = t || null;
+    track = list.find(sameItem) || null;
   }
 
   if (TRACKING_REQUIRED) {
@@ -406,7 +432,7 @@ async function listDemoTracks(demoId, user, { linkedOnly = false } = {}) {
   const [rows] = await db.query(
     `${TRACK_SELECT}
       WHERE t.demo_id = ? ${linkedOnly ? 'AND t.demo_result_id IS NOT NULL' : ''}
-      ORDER BY dc.id ASC, t.result_no ASC, t.id ASC`,
+      ORDER BY dc.id ASC, t.demo_item_id ASC, t.result_no ASC, t.id ASC`,
     [demoId]
   );
   return rows.map(shapeTrack);

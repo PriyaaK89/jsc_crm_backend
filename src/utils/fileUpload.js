@@ -1,6 +1,7 @@
 const  axios  = require("axios");
 const minioClient = require("../config/minio");
 const { v4: uuidv4 } = require("uuid");
+const minioPublicClient = require("../config/minioPublic");
 
 const BUCKET = process.env.MINIO_BUCKET;
 
@@ -75,14 +76,26 @@ const uploadFileToMinio = async (file, type, options = {}) => {
 };
 };
 
+// const getPresignedUrl = async (objectPath, expiry = 60 * 60) => {
+//   try {
+//     const url = await minioClient.presignedGetObject(
+//       BUCKET,
+//       objectPath,
+//       expiry // seconds (1 hour default)
+//     );
+//     return url;
+//   } catch (err) {
+//     throw err;
+//   }
+// };
+
 const getPresignedUrl = async (objectPath, expiry = 60 * 60) => {
   try {
-    const url = await minioClient.presignedGetObject(
+    return await minioPublicClient.presignedGetObject(
       BUCKET,
       objectPath,
-      expiry // seconds (1 hour default)
+      expiry
     );
-    return url;
   } catch (err) {
     throw err;
   }

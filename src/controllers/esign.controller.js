@@ -1,6 +1,8 @@
+
 const { default: axios } = require("axios");
 const db = require("../config/db");
 const minioClient = require("../config/minio");
+const minioPublicClient = require("../config/minioPublic");
 const https = require("https");
 
 const BUCKET = process.env.MINIO_BUCKET;;
@@ -37,7 +39,7 @@ exports.sendForESign = async (req, res) => {
       });
     }
 
-    // Fetch file from MinIO
+    // Fetch file from MinIO using internal client
     const stream = await minioClient.getObject(BUCKET, document.file_url);
     const chunks = [];
     for await (const chunk of stream) chunks.push(chunk);
@@ -46,28 +48,29 @@ exports.sendForESign = async (req, res) => {
 
     // Prepare payload for Leegality API
     const payload = {
-  profileId: process.env.LEEGALITY_PROFILE_ID,
-  irn: `emp_doc_${document.id}_${Date.now()}`,
-  file: {
-    name: `${document.document_type}.pdf`,
-    file: pdfBase64,
-  },
-  invitees: [
-  {
-    name: document.name,
-    email: document.email,
-    phone: document.contact_no
-      ? document.contact_no.replace(/\D/g, "").slice(-10)
-      : undefined,
-    signOrder: 1
-  },
-  {
-    name: "Authorized Signatory",
-    email: "jamidaraseedscorporation@gmail.com",
-    signOrder: 2
-  }
-],
+      profileId: process.env.LEEGALITY_PROFILE_ID,
+      irn: `emp_doc_${document.id}_${Date.now()}`,
+      file: {
+        name: `${document.document_type}.pdf`,
+        file: pdfBase64,
+      },
+      invitees: [
+        {
+          name: document.name,
+          email: document.email,
+          phone: document.contact_no
+            ? document.contact_no.replace(/\D/g, "").slice(-10)
+            : undefined,
+          signOrder: 1
+        },
+        {
+          name: "Authorized Signatory",
+          email: "jamidaraseedscorporation@gmail.com",
+          signOrder: 2
+        }
+      ],
     };
+
     console.log("Leegality Payload:", JSON.stringify(payload, null, 2));
 
     // Call Leegality
@@ -80,7 +83,7 @@ exports.sendForESign = async (req, res) => {
           "Content-Type": "application/json",
         },
         httpsAgent: new https.Agent({
-        minVersion: "TLSv1.2",
+          minVersion: "TLSv1.2",
         }),
       }
     );
@@ -97,9 +100,8 @@ exports.sendForESign = async (req, res) => {
 
     // Save Leegality document details in DB
     const documentId = respData.data.documentId;
-    // const invitee = respData.data.invitees[0];
     const invitee1 = respData.data.invitees[0];
-const invitee2 = respData.data.invitees[1];
+    const invitee2 = respData.data.invitees[1];
 
     await db.query(
       `UPDATE employee_documents
@@ -118,12 +120,13 @@ const invitee2 = respData.data.invitees[1];
       messages: [{ code: "SUCCESS", message: "Document sent for eSign successfully" }],
       data: respData.data,
     });
+
   } catch (error) {
-    // console.error("Leegality error:", error.response?.data || error.message);
-    console.error("Leegality error:", { message: error.message,
-    response: error.response?.data,
-    status: error.response?.status,
-     });
+    console.error("Leegality error:", {
+      message: error.message,
+      response: error.response?.data,
+      status: error.response?.status,
+    });
 
     return res.status(500).json({
       status: 0,
@@ -138,7 +141,7 @@ exports.checkLeegalityStatus = async (req, res) => {
 
     const { documentId } = req.params;
 
-    //  Get existing document
+    // Get existing document
     const [rows] = await db.query(
       `SELECT signing_status, signed_file_url
        FROM employee_documents
@@ -155,10 +158,11 @@ exports.checkLeegalityStatus = async (req, res) => {
 
     const existingDoc = rows[0];
 
-    //  If already signed and file stored in MinIO → return directly
+    // If already signed and file stored in MinIO → return directly
     if (existingDoc.signed_file_url) {
 
-      const previewUrl = await minioClient.presignedGetObject(
+      // Generate HTTPS preview URL
+      const previewUrl = await minioPublicClient.presignedGetObject(
         BUCKET,
         existingDoc.signed_file_url,
         60 * 5
@@ -171,7 +175,7 @@ exports.checkLeegalityStatus = async (req, res) => {
       });
     }
 
-    //  Call Leegality API
+    // Call Leegality API
     const response = await axios.get(
       process.env.LEEGALITY_DETAILS_URL,
       {
@@ -196,57 +200,60 @@ exports.checkLeegalityStatus = async (req, res) => {
 
     if (employeeSigned && !companySigned) {
       signingStatus = "employee_signed";
-    } 
+    }
     else if (employeeSigned && companySigned) {
       signingStatus = "signed";
     }
 
     let previewUrl = null;
 
-    //  Update DB if employee signed
-    // if (signingStatus === "employee_signed") {
+    // Update DB if employee signed
+    await db.query(
+      `UPDATE employee_documents
+       SET signing_status = ?
+       WHERE leegality_document_id = ?`,
+      [signingStatus, documentId]
+    );
 
+    // If fully signed → download and store PDF
+    if (signingStatus === "signed" && data?.files?.length) {
+      const objectName = `employee/signed_letters/${documentId}.pdf`;
+
+      const leegalityFileUrl = data.files[0];
+
+      const fileResponse = await axios.get(leegalityFileUrl, {
+        responseType: "arraybuffer"
+      });
+
+      const buffer = Buffer.from(fileResponse.data);
+
+      // Upload signed PDF using internal MinIO client
+      await minioClient.putObject(
+        BUCKET,
+        objectName,
+        buffer,
+        buffer.length,
+        { "Content-Type": "application/pdf" }
+      );
+
+      // Update additional fields
       await db.query(
         `UPDATE employee_documents
-         SET signing_status = ?
+         SET signed_file_url = ?,
+             signed_at = NOW()
          WHERE leegality_document_id = ?`,
-        [signingStatus, documentId]
+        [objectName, documentId]
       );
-    // }
 
-    //  If fully signed → download and store PDF
-if (signingStatus === "signed" && data?.files?.length) {
-  const objectName = `employee/signed_letters/${documentId}.pdf`;
+      // Generate HTTPS preview URL
+      previewUrl = await minioPublicClient.presignedGetObject(
+        BUCKET,
+        objectName,
+        60 * 5
+      );
+    }
 
-  const leegalityFileUrl = data.files[0];
-
-  const fileResponse = await axios.get(leegalityFileUrl, {
-    responseType: "arraybuffer"
-  });
-
-  const buffer = Buffer.from(fileResponse.data);
-
-  await minioClient.putObject(
-    BUCKET,
-    objectName,
-    buffer,
-    buffer.length,
-    { "Content-Type": "application/pdf" }
-  );
-
-  // Update additional fields
-  await db.query(
-    `UPDATE employee_documents
-     SET signed_file_url = ?, 
-         signed_at = NOW()
-     WHERE leegality_document_id = ?`,
-    [objectName, documentId]
-  );
-
-  previewUrl = await minioClient.presignedGetObject( BUCKET, objectName, 60 * 5 );
-}
-
-    //  Final response
+    // Final response
     res.json({
       status: 1,
       signing_status: signingStatus,

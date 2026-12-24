@@ -1,4 +1,6 @@
+
 const minioClient = require("../config/minio");
+const minioPublicClient = require("../config/minioPublic");
 const db = require("../config/db");
 
 const BUCKET = process.env.MINIO_BUCKET;;
@@ -6,7 +8,7 @@ const BUCKET = process.env.MINIO_BUCKET;;
 exports.uploadEmployeeLetter = async (req, res) => {
   try {
     const file = req.file;
-    const { employee_id, document_type, employee_name , reference_no,} = req.body;
+    const { employee_id, document_type, employee_name, reference_no } = req.body;
 
     if (!file) {
       return res.status(400).json({
@@ -24,6 +26,7 @@ exports.uploadEmployeeLetter = async (req, res) => {
 
     const fileName = `employee/letter/${document_type}_${cleanName}_${employee_id}.pdf`;
 
+    // Keep internal MinIO client for uploading.
     await minioClient.putObject(
       BUCKET,
       fileName,
@@ -31,45 +34,47 @@ exports.uploadEmployeeLetter = async (req, res) => {
       file.size,
       { "Content-Type": "application/pdf" }
     );
-console.log({
-  employee_id,
-  document_type,
- fileName,
- reference_no
-});
-   const [result] = await db.query(
+
+    console.log({
+      employee_id,
+      document_type,
+      fileName,
+      reference_no
+    });
+
+    const [result] = await db.query(
       `INSERT INTO employee_documents
-      (employee_id, document_type, file_url,  reference_no)
+      (employee_id, document_type, file_url, reference_no)
       VALUES (?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE file_url = VALUES(file_url),
        reference_no = IF(
         reference_no IS NULL OR reference_no = '',
         VALUES(reference_no),
         reference_no
-    )  `,
-      
-      [employee_id, document_type, fileName,  reference_no] 
+    )`,
+      [employee_id, document_type, fileName, reference_no]
     );
+
     console.log("BODY:", req.body);
-console.log("REFERENCE:", req.body.reference_no);
-console.log(result);
+    console.log("REFERENCE:", req.body.reference_no);
+    console.log(result);
 
     res.json({
       message: "Letter uploaded successfully",
       file_path: fileName
     });
 
-  }catch (error) {
-  console.log("ERROR:", error);
+  } catch (error) {
+    console.log("ERROR:", error);
 
-  res.status(500).json({
-    message: error.message,
-    code: error.code,
-    errno: error.errno,
-    sqlMessage: error.sqlMessage,
-    sql: error.sql
-  });
-}
+    res.status(500).json({
+      message: error.message,
+      code: error.code,
+      errno: error.errno,
+      sqlMessage: error.sqlMessage,
+      sql: error.sql
+    });
+  }
 };
 
 exports.getEmployeeDocumentsByEmployee = async (req, res) => {
@@ -100,16 +105,18 @@ exports.getEmployeeDocumentsByEmployee = async (req, res) => {
         let filePreview = null;
         let signedPreview = null;
 
+        // Generate HTTPS preview URL.
         if (doc.file_url) {
-          filePreview = await minioClient.presignedGetObject(
+          filePreview = await minioPublicClient.presignedGetObject(
             BUCKET,
             doc.file_url,
             60 * 5
           );
         }
 
+        // Generate HTTPS signed-document preview URL.
         if (doc.signed_file_url) {
-          signedPreview = await minioClient.presignedGetObject(
+          signedPreview = await minioPublicClient.presignedGetObject(
             BUCKET,
             doc.signed_file_url,
             60 * 5

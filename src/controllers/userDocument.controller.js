@@ -1,6 +1,7 @@
-const { uploadFileToMinio } = require("../utils/fileUpload"); //  ADD THIS
+
+const { uploadFileToMinio } = require("../utils/fileUpload");
 const UserDoc = require("../models/userDocument.model");
-const minioClient = require("../config/minio");
+const minioPublicClient = require("../config/minioPublic");
 
 const BUCKET = process.env.MINIO_BUCKET;;
 
@@ -8,7 +9,6 @@ exports.uploadUserDocument = async (req, res) => {
   try {
     const file = req.file;
     const { user_id, document_type } = req.body;
-
 
     if (!file) {
       return res.status(400).json({ message: "File is required" });
@@ -18,13 +18,13 @@ exports.uploadUserDocument = async (req, res) => {
       return res.status(400).json({ message: "user_id & document_type required" });
     }
 
-    //  Upload to MinIO (overwrite logic handled inside)
+    // Upload to MinIO (overwrite logic handled inside)
     const result = await uploadFileToMinio(file, "user_document", {
       user_id,
       document_type
     });
 
-    //  Save in DB (no duplicate row)
+    // Save in DB (no duplicate row)
     // await UserDoc.upsertDocument(user_id, document_type, result.file_url);
     await UserDoc.upsertDocument(user_id, document_type, result.object_path);
 
@@ -48,7 +48,7 @@ exports.getUserDocuments = async (req, res) => {
       return res.status(404).json({ message: "User documents not found" });
     }
 
-    //  generate presigned URLs
+    // Generate HTTPS presigned URLs
     const updatedDocs = { ...documents };
 
     for (const key in updatedDocs) {
@@ -57,10 +57,10 @@ exports.getUserDocuments = async (req, res) => {
         typeof updatedDocs[key] === "string" &&
         updatedDocs[key].includes("users/documents")
       ) {
-        const presignedUrl = await minioClient.presignedGetObject(
+        const presignedUrl = await minioPublicClient.presignedGetObject(
           BUCKET,
           updatedDocs[key],
-          60 * 60 
+          60 * 60
         );
 
         updatedDocs[key] = presignedUrl;

@@ -1,6 +1,8 @@
 const db = require("../config/db");
-const minioClient = require("../config/minio");
+// const minioClient = require("../config/minio");
 const BUCKET = process.env.MINIO_BUCKET;
+const minioPublicClient = require("../config/minioPublic");
+
 
 const getPresignedUrl = async (
   objectPath,
@@ -15,19 +17,15 @@ const getPresignedUrl = async (
     ) {
       const url = new URL(objectPath);
 
+      objectPath = decodeURIComponent(url.pathname);
 
-
-      objectPath = decodeURIComponent(
-        url.pathname
-      );
-
-      // remove bucket name
+      // Remove bucket name
       objectPath = objectPath.replace(
         `/${BUCKET}/`,
         ""
       );
 
-      // remove leading slash
+      // Remove leading slash
       objectPath = objectPath.replace(/^\/+/, "");
     }
 
@@ -36,14 +34,15 @@ const getPresignedUrl = async (
       objectPath
     );
 
-    const url =
-      await minioClient.presignedGetObject(
-        BUCKET,
-        objectPath,
-        expiry
-      );
+    // Generate HTTPS presigned URL
+    const url = await minioPublicClient.presignedGetObject(
+      BUCKET,
+      objectPath,
+      expiry
+    );
 
     return url;
+
   } catch (err) {
     console.error(
       "Presigned URL Error:",
@@ -53,6 +52,7 @@ const getPresignedUrl = async (
     return null;
   }
 };
+
 
 
 exports.getEmployeeSalaryMonths = async (req, res) => {

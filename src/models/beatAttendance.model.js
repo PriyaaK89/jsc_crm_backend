@@ -6,6 +6,7 @@ const db = require("../config/db");
 const { todayIST } = require("../utils/istDate"); // NEW (Dec 2026)
 const { sharedBeatPartySql } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
 const areaModel = require("./beatArea.model"); // NEW (Package T): parties of a beat's area
+const auth = require("./beatAuthorization.model"); // NEW (Package U): the employee's assigned areas
 
 const PARTY_NAME = `COALESCE(NULLIF(c.firm_name, ''), c.name)`;
 
@@ -102,12 +103,34 @@ const resolveAttendanceBeats = async (userId, date) => {
   // NEW (Package T, 22 Dec 2026): an area beat (Tehsils) also lists the distributors, retailers
   // and farmers that lie in its area; visits are then allowed to those parties as well
   const areasByBeat = await areaModel.getAreasForBeats(beats.map((b) => Number(b.id)));
+  // CHANGED (Package U): LEGACY rows list their parties by the old tehsil rule (unchanged);
+  // STANDARD rows list only distributors whose ledger lies in a still-assigned area
+  const v2 = await areaModel.hasAreaV2();
+  const grants = v2 ? await auth.getGrants(userId) : [];
   const out = [];
   for (const b of beats) {
     const areas = areasByBeat.get(Number(b.id)) || [];
-    const area = b.source === "ADHOC" || !areas.length
+    const legacyTehsilIds = areas.filter((a) => a.rule !== "STANDARD" && a.tehsil_id).map((a) => a.tehsil_id);
+    const stdRows = auth.effectiveStandardRows(grants, areas);
+    let area = b.source === "ADHOC" || !areas.length
       ? { parties: [], total: 0, counts: { distributor: 0, retailer: 0, farmer: 0 } }
-      : await areaModel.listAreaPartiesForAttendance(areas.map((a) => a.tehsil_id));
+      : await areaModel.listAreaPartiesForAttendance(legacyTehsilIds);
+    if (b.source !== "ADHOC" && stdRows.length) {
+      const d = await areaModel.listDistributorsInRows(stdRows, { limit: 300 });
+      const have = new Set(area.parties.map((p) => p.id));
+      const extra = d.rows.filter((r) => !have.has(Number(r.id))).map((r) => ({
+        id: Number(r.id),
+        type: "distributor",
+        ledger_id: r.ledger_id === null || r.ledger_id === undefined ? null : Number(r.ledger_id),
+        name: r.display_name,
+        place: [r.area || r.town, r.district].filter(Boolean).join(", "),
+      }));
+      area = {
+        parties: [...area.parties, ...extra].slice(0, 300),
+        total: area.total + extra.length,
+        counts: { ...area.counts, distributor: (area.counts.distributor || 0) + extra.length },
+      };
+    }
     out.push({
       id: b.id,
       name: b.name,
@@ -116,11 +139,18 @@ const resolveAttendanceBeats = async (userId, date) => {
       total_km: Number(b.total_km) || 0,
       is_new_location: b.source === "ADHOC",
       parties: byBeat.get(b.id) || [],
-      areas: areas.map((a) => ({
+      areas: auth.annotateBeatRows(grants, areas).map((a) => ({
         district_id: a.district_id,
         district_name: a.district_name,
         tehsil_id: a.tehsil_id,
         tehsil_name: a.tehsil_name,
+        // NEW (Package U)
+        level: a.level,
+        village_id: a.village_id,
+        village_name: a.village_name,
+        territory_name: a.territory_name,
+        rule: a.rule,
+        status: v2 ? a.status : "OK",
       })),
       area_parties: area.parties,
       area_party_total: area.total,

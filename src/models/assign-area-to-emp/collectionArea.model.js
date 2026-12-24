@@ -205,11 +205,13 @@ const getEmployeesByLevel = async (departmentId, level) => {
 // NEW (Package T): a named territory made from selected areas takes over the employee's own
 // (manual) rows for exactly those areas: they are ended (is_active = 0, kept as history).
 // unit = "district" | "tehsil" (from ROLE_AREA_CONFIG, never from the request)
+// CHANGED (Package U): + village (FA)
 const deactivateManualAreasByUnit = async (conn, employeeId, unit, ids) => {
   if (!ids.length) return 0;
-  const col = { district: "district_id", tehsil: "tehsil_id" }[unit];
+  const col = { district: "district_id", tehsil: "tehsil_id", village: "village_id" }[unit];
   if (!col) throw new Error(`Unknown unit: ${unit}`);
-  const levelSql = unit === "district" ? "AND tehsil_id IS NULL AND village_id IS NULL" : "AND village_id IS NULL";
+  const levelSql = unit === "district" ? "AND tehsil_id IS NULL AND village_id IS NULL"
+    : unit === "tehsil" ? "AND village_id IS NULL" : "";
   const [r] = await conn.query(
     `UPDATE employee_collection_areas SET is_active = 0
       WHERE employee_id = ? AND is_active = 1 AND territory_id IS NULL AND ${col} IN (?) ${levelSql}`,

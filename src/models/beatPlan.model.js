@@ -855,7 +855,9 @@ const clearChangeRequestNotifications = async (requestId) => {
 // `category` is optional everywhere: without it nothing changes.
 //   INC = incentives (INC_*) — NEW (Incentive Management): an additive category; no existing
 //         category changes (no INC_ row exists before Incentive Management, so BEAT returns exactly the same rows).
-const NOTIFICATION_CATEGORIES = ["ABS", "BP", "ADR", "LEAVE", "AGR", "PEN", "CAREER", "INC", "BEAT"];
+//   EBEAT = beats employees created for themselves (EBEAT_*) — NEW (Package V): additive in the same way
+//         (no EBEAT_ row exists before Package V).
+const NOTIFICATION_CATEGORIES = ["ABS", "BP", "ADR", "LEAVE", "AGR", "PEN", "CAREER", "INC", "EBEAT", "BEAT"];
 const categoryWhere = (category) => {
   switch (String(category || "").toUpperCase()) {
     case "ABS":
@@ -874,9 +876,11 @@ const categoryWhere = (category) => {
       return { sql: " AND SUBSTR(type, 1, 7) = 'CAREER_'", params: [] };
     case "INC": // NEW (Incentive Management) — incentive notifications
       return { sql: " AND SUBSTR(type, 1, 4) = 'INC_'", params: [] };
+    case "EBEAT": // NEW (Package V) — employees' own beats
+      return { sql: " AND SUBSTR(type, 1, 6) = 'EBEAT_'", params: [] };
     case "BEAT":
       return {
-        sql: " AND (type IS NULL OR (SUBSTR(type, 1, 4) <> 'ABS_' AND SUBSTR(type, 1, 3) <> 'BP_' AND SUBSTR(type, 1, 4) <> 'ADR_' AND SUBSTR(type, 1, 6) <> 'LEAVE_' AND SUBSTR(type, 1, 4) <> 'AGR_' AND SUBSTR(type, 1, 4) <> 'PEN_' AND SUBSTR(type, 1, 7) <> 'CAREER_' AND SUBSTR(type, 1, 4) <> 'INC_'))",
+        sql: " AND (type IS NULL OR (SUBSTR(type, 1, 4) <> 'ABS_' AND SUBSTR(type, 1, 3) <> 'BP_' AND SUBSTR(type, 1, 4) <> 'ADR_' AND SUBSTR(type, 1, 6) <> 'LEAVE_' AND SUBSTR(type, 1, 4) <> 'AGR_' AND SUBSTR(type, 1, 4) <> 'PEN_' AND SUBSTR(type, 1, 7) <> 'CAREER_' AND SUBSTR(type, 1, 4) <> 'INC_' AND SUBSTR(type, 1, 6) <> 'EBEAT_'))",
         params: [],
       };
     default:
@@ -902,6 +906,7 @@ const countUnreadByCategory = async (userId) => {
                  WHEN SUBSTR(type, 1, 4) = 'PEN_' THEN 'PEN'
                  WHEN SUBSTR(type, 1, 7) = 'CAREER_' THEN 'CAREER'
                  WHEN SUBSTR(type, 1, 4) = 'INC_' THEN 'INC'
+                 WHEN SUBSTR(type, 1, 6) = 'EBEAT_' THEN 'EBEAT'
                  ELSE 'BEAT' END AS category,
             COUNT(*) AS c
      FROM beat_notifications
@@ -909,6 +914,8 @@ const countUnreadByCategory = async (userId) => {
      GROUP BY category`,
     [userId],
   );
+  // NEW (Package V): EBEAT is present only when there is an unread one, so the response is exactly
+  // the same as before for everybody else (clients read a missing key as 0)
   const out = { ABS: 0, BP: 0, ADR: 0, LEAVE: 0, AGR: 0, PEN: 0, CAREER: 0, INC: 0, BEAT: 0 };
   for (const r of rows) out[r.category] = Number(r.c) || 0;
   return out;

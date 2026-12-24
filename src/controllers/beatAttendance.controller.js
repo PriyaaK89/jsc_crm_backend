@@ -4,6 +4,27 @@ const ba = require("../models/beatAttendance.model");
 const plan = require("../models/beatPlan.model");
 const D = require("../utils/beatDates");
 const areaModel = require("../models/beatArea.model"); // NEW (Package C)
+const auth = require("../models/beatAuthorization.model"); // NEW (Package U): the employee's assigned areas
+
+// NEW (Package U): the area rows of a beat split by rule.
+//   legacyTehsilIds : active LEGACY tehsil rows -> today's tehsil rule (unchanged, Package C/T)
+//   standardRows    : active STANDARD rows still authorised for the beat's employee
+//                     -> distributors by LEDGER area only (no customer text, no GPS)
+//   hasRows         : the beat has any active area row (then it restricts visits, as before)
+const beatAreaRules = async (beatId, assignedUserId) => {
+  const legacyTehsilIds = await areaModel.getBeatTehsilIds(beatId);
+  let standardRows = [];
+  let hasRows = legacyTehsilIds.length > 0;
+  if (await areaModel.hasAreaV2()) {
+    const rows = await areaModel.getBeatAreaRows(beatId);
+    hasRows = rows.length > 0;
+    const std = rows.filter((r) => r.rule === "STANDARD");
+    if (std.length && assignedUserId) {
+      standardRows = auth.effectiveStandardRows(await auth.getGrants(assignedUserId), std);
+    }
+  }
+  return { legacyTehsilIds, standardRows, hasRows };
+};
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -100,11 +121,20 @@ const checkVisitParty = async (userId, customerId) => {
   if (att.beat_source === "ADHOC") return { allowed: true };
 
   const sets = await ba.getBeatPartyIdSets(att.beat_id);
-  const tehsilIds = await areaModel.getBeatTehsilIds(att.beat_id);
-  if (!sets.customerIds.length && !sets.ledgerIds.length && !tehsilIds.length) return { allowed: true };
+  // CHANGED (Package U): LEGACY rows keep the old tehsil rule exactly; STANDARD rows allow only
+  // distributors whose ledger lies in an area that is still assigned to the beat's employee.
+  // The beat is the attendance beat of this employee (assigned beats / today's plan beat).
+  const beatRow = await ba.getBeat(att.beat_id);
+  const rules = await beatAreaRules(att.beat_id, beatRow ? beatRow.assigned_user_id : userId);
+  if (!sets.customerIds.length && !sets.ledgerIds.length && !rules.hasRows) return { allowed: true };
 
   if (await ba.isPartyInBeat(att.beat_id, customerId)) return { allowed: true };
-  if (tehsilIds.length && (await areaModel.isPartyInAreas(customerId, tehsilIds))) return { allowed: true };
+  if (rules.legacyTehsilIds.length && (await areaModel.isPartyInAreas(customerId, rules.legacyTehsilIds))) {
+    return { allowed: true };
+  }
+  if (rules.standardRows.length && (await areaModel.isDistributorInRows(customerId, rules.standardRows))) {
+    return { allowed: true };
+  }
   return { allowed: false, beat_id: att.beat_id, beat_name: att.beat_name };
 };
 
@@ -139,12 +169,18 @@ const todayAttendanceBeat = wrap(async (req, res) => {
 
   const sets = await ba.getBeatPartyIdSets(att.beat_id);
   // NEW (Package T): the parties of the beat's area are allowed too (same rule as checkVisitParty)
-  const tehsilIds = att.beat_source === "ADHOC" ? [] : await areaModel.getBeatTehsilIds(att.beat_id);
+  // CHANGED (Package U): LEGACY rows by the old tehsil rule, STANDARD rows by ledger area only
+  const beatRow = att.beat_source === "ADHOC" ? null : await ba.getBeat(att.beat_id);
+  const rules = att.beat_source === "ADHOC"
+    ? { legacyTehsilIds: [], standardRows: [], hasRows: false }
+    : await beatAreaRules(att.beat_id, beatRow ? beatRow.assigned_user_id : me);
+  const tehsilIds = rules.legacyTehsilIds;
   const area = await areaModel.areaPartyIdSets(tehsilIds);
+  const std = await areaModel.distributorSetsInRows(rules.standardRows);
   const restricted =
     att.beat_scope !== "MANUAL" &&
     att.beat_source !== "ADHOC" &&
-    (sets.customerIds.length > 0 || sets.ledgerIds.length > 0 || tehsilIds.length > 0);
+    (sets.customerIds.length > 0 || sets.ledgerIds.length > 0 || rules.hasRows);
 
   return ok(res, {
     marked: true,
@@ -152,10 +188,10 @@ const todayAttendanceBeat = wrap(async (req, res) => {
     mode: att.beat_scope || "PLAN",
     working_area: att.visit_location || att.beat_name || "",
     beat: { id: att.beat_id, name: att.beat_name },
-    party_ids: [...new Set([...sets.customerIds, ...area.customerIds])],
-    ledger_ids: [...new Set([...sets.ledgerIds, ...area.ledgerIds])],
-    area_restricted: tehsilIds.length > 0, // NEW (Package T)
-    area_tehsil_ids: tehsilIds,             // NEW (Package T)
+    party_ids: [...new Set([...sets.customerIds, ...area.customerIds, ...std.customerIds])],
+    ledger_ids: [...new Set([...sets.ledgerIds, ...area.ledgerIds, ...std.ledgerIds])],
+    area_restricted: rules.hasRows,         // NEW (Package T); CHANGED (Package U): any area row
+    area_tehsil_ids: tehsilIds,             // NEW (Package T): the LEGACY tehsils
   });
 });
 
@@ -211,9 +247,15 @@ const createPartyRequest = wrap(async (req, res) => {
   // added at once, no approval. Every other case (classic beat, party outside the tehsils, a beat
   // of somebody else) goes to the manager exactly as before.
   if (beat.source === "MASTER" && Number(beat.assigned_user_id) === Number(me)) {
-    const areas = await areaModel.getAreas(beatId);
-    const tehsilIds = areas.map((a) => a.tehsil_id);
-    if (tehsilIds.length && (await areaModel.countPartiesInAreas([customer.id], tehsilIds)) === 1) {
+    // CHANGED (Package U): LEGACY rows -> the old tehsil rule (unchanged); STANDARD rows -> only a
+    // distributor whose ledger lies in a still-assigned area is added at once. Retailers / farmers
+    // of a STANDARD beat always go to the manager (no location guess).
+    const rules = await beatAreaRules(beatId, beat.assigned_user_id);
+    const tehsilIds = rules.legacyTehsilIds;
+    const inLegacy = tehsilIds.length && (await areaModel.countPartiesInAreas([customer.id], tehsilIds)) === 1;
+    const inStandard = !inLegacy && rules.standardRows.length
+      && (await areaModel.isDistributorInRows(customer.id, rules.standardRows));
+    if (inLegacy || inStandard) {
       const conflicts = await plan.findPartyConflicts([customer.id], beatId, beat.assigned_user_id);
       if (conflicts.length) {
         throw new HttpError(409, `${customer.name} is already in beat ${conflicts[0].beat_name}`);

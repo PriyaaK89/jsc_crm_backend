@@ -34,6 +34,10 @@ const probe = async (key, sql) => {
 const hasAreaSchema = () => probe("beat_areas", "SELECT id, beat_id, district_id, tehsil_id, sort_order FROM beat_areas LIMIT 0");
 const hasStartEnd = () => probe("beats_start_end", "SELECT start_point, end_point FROM beats LIMIT 0");
 const hasPartyAudit = () => probe("beat_parties_audit", "SELECT added_by, added_at FROM beat_parties LIMIT 0");
+// NEW (Package U, SQL U1): beat_areas with levels, territory link, LEGACY / STANDARD rule and
+// soft removal. Before U1 every row is a LEGACY tehsil row and everything works as in Package T.
+const hasAreaV2 = () =>
+  probe("beat_areas_v2", "SELECT area_level, village_id, territory_id, area_rule, removed_at, removed_by FROM beat_areas LIMIT 0");
 
 // ------------------------------------------------------------------ name matching
 // LOWER + remove spaces, "-" and "." (MySQL and SQLite both have LOWER / REPLACE / TRIM / COALESCE)
@@ -90,10 +94,35 @@ const resolveAreas = async (areas) => {
 };
 
 // Map beatId -> [{ district_id, district_name, tehsil_id, tehsil_name, sort_order }]
-const getAreasForBeats = async (beatIds) => {
+// CHANGED (Package U): after SQL U1 only ACTIVE rows (removed_at IS NULL), each also with
+// { id, level, village_id, village_name, territory_id, territory_name, rule }. Before U1 the rows
+// are returned as before, marked level "tehsil" / rule "LEGACY".
+const getAreasForBeats = async (beatIds, runner = db) => {
   const map = new Map();
   if (!beatIds.length || !(await hasAreaSchema())) return map;
-  const [rows] = await db.query(
+  if (await hasAreaV2()) {
+    const [rows2] = await runner.query(
+      `SELECT ba.id, ba.beat_id, ba.area_level, ba.district_id, ba.tehsil_id, ba.village_id, ba.territory_id,
+              ba.area_rule, ba.sort_order,
+              d.district_name_english AS district_name, d.state_id, t.tehsil_name, v.village_name,
+              tr.name AS territory_name
+       FROM beat_areas ba
+       LEFT JOIN geo_districts d ON d.id = ba.district_id
+       LEFT JOIN geo_tehsils t ON t.id = ba.tehsil_id
+       LEFT JOIN geo_villages v ON v.id = ba.village_id
+       LEFT JOIN area_territories tr ON tr.id = ba.territory_id
+       WHERE ba.beat_id IN (?) AND ba.removed_at IS NULL
+       ORDER BY ba.beat_id ASC, ba.sort_order ASC, ba.id ASC`,
+      [beatIds],
+    );
+    for (const r of rows2) {
+      const id = Number(r.beat_id);
+      if (!map.has(id)) map.set(id, []);
+      map.get(id).push(shapeAreaRow(r));
+    }
+    return map;
+  }
+  const [rows] = await runner.query(
     `SELECT ba.beat_id, ba.district_id, ba.tehsil_id, ba.sort_order,
             d.district_name_english AS district_name, t.tehsil_name
      FROM beat_areas ba
@@ -112,12 +141,171 @@ const getAreasForBeats = async (beatIds) => {
       tehsil_id: Number(r.tehsil_id),
       tehsil_name: r.tehsil_name || "",
       sort_order: Number(r.sort_order) || 0,
+      // NEW (Package U): the same shape as after SQL U1
+      id: null,
+      level: "tehsil",
+      village_id: null,
+      village_name: "",
+      territory_id: null,
+      territory_name: "",
+      rule: "LEGACY",
     });
   }
   return map;
 };
 
-const getAreas = async (beatId) => (await getAreasForBeats([beatId])).get(Number(beatId)) || [];
+// NEW (Package U): one active beat_areas row (SQL U1) in the shape used everywhere
+const shapeAreaRow = (r) => ({
+  id: Number(r.id),
+  level: String(r.area_level || "TEHSIL").toLowerCase(),
+  state_id: r.state_id === null || r.state_id === undefined ? null : Number(r.state_id),
+  district_id: Number(r.district_id),
+  district_name: r.district_name || "",
+  tehsil_id: r.tehsil_id === null || r.tehsil_id === undefined ? null : Number(r.tehsil_id),
+  tehsil_name: r.tehsil_name || "",
+  village_id: r.village_id === null || r.village_id === undefined ? null : Number(r.village_id),
+  village_name: r.village_name || "",
+  territory_id: r.territory_id === null || r.territory_id === undefined ? null : Number(r.territory_id),
+  territory_name: r.territory_name || "",
+  rule: r.area_rule === "STANDARD" ? "STANDARD" : "LEGACY",
+  sort_order: Number(r.sort_order) || 0,
+});
+
+const getAreas = async (beatId, runner = db) => (await getAreasForBeats([beatId], runner)).get(Number(beatId)) || [];
+
+// NEW (Package U): save a beat's areas after SQL U1, inside the caller's transaction.
+//   standardRows  : the wanted STANDARD rows (already authorised + normalised)
+//   keepLegacyIds : ids of the beat's active LEGACY rows to keep exactly as they are
+// Active rows that are not wanted any more are SOFT-REMOVED (removed_at / removed_by): nothing is
+// deleted. A wanted row that already exists (same area, same source, STANDARD) is left untouched.
+// Returns { added, removed, kept }.
+const saveBeatAreas = async (conn, beatId, { standardRows, keepLegacyIds = [] }, userId) => {
+  const [current] = await conn.query(
+    `SELECT id, area_level, district_id, tehsil_id, village_id, territory_id, area_rule, sort_order
+       FROM beat_areas WHERE beat_id = ? AND removed_at IS NULL FOR UPDATE`,
+    [beatId],
+  );
+  const keyOf = (r) => `${Number(r.district_id)}-${Number(r.tehsil_id) || 0}-${Number(r.village_id) || 0}`;
+  const keepLegacy = new Set(keepLegacyIds.map(Number));
+  const wanted = new Map(standardRows.map((r) => [keyOf(r), r]));
+  const removeIds = [];
+  const untouched = new Set();
+  for (const c of current) {
+    if (c.area_rule !== "STANDARD") {
+      if (keepLegacy.has(Number(c.id))) untouched.add(keyOf(c));
+      else removeIds.push(Number(c.id));
+      continue;
+    }
+    const w = wanted.get(keyOf(c));
+    const sameSource = w && (Number(w.territory_id) || 0) === (Number(c.territory_id) || 0)
+      && String(w.level).toUpperCase() === String(c.area_level).toUpperCase();
+    if (sameSource) untouched.add(keyOf(c));
+    else removeIds.push(Number(c.id));
+  }
+  // remove first: frees the unique active key for a row that moves to another source
+  if (removeIds.length) {
+    await conn.query(
+      "UPDATE beat_areas SET removed_at = NOW(), removed_by = ? WHERE id IN (?) AND removed_at IS NULL",
+      [userId || null, removeIds],
+    );
+  }
+  const maxSort = current.reduce((m, r) => Math.max(m, Number(r.sort_order) || 0), 0);
+  let sort = maxSort;
+  let added = 0;
+  for (const r of standardRows) {
+    if (untouched.has(keyOf(r))) continue;
+    sort += 1;
+    await conn.query(
+      `INSERT INTO beat_areas
+         (beat_id, area_level, district_id, tehsil_id, village_id, territory_id, area_rule, sort_order, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, 'STANDARD', ?, ?)`,
+      [beatId, String(r.level).toUpperCase(), r.district_id, r.tehsil_id || null, r.village_id || null,
+        r.territory_id || null, sort, userId || null],
+    );
+    added += 1;
+  }
+  return { added, removed: removeIds.length, kept: untouched.size };
+};
+
+// NEW (Package U): distributors whose LEDGER area lies in these (STANDARD) beat rows.
+// Exact geo-master ids only (ledgers.district_id / tehsil_id / village_id); no text, no GPS.
+const ledgerInRowsSql = (rows, alias = "dl") => {
+  const d = rows.filter((r) => r.level === "district").map((r) => r.district_id);
+  const t = rows.filter((r) => r.level === "tehsil").map((r) => r.tehsil_id);
+  const v = rows.filter((r) => r.level === "village").map((r) => r.village_id);
+  const parts = [];
+  const params = [];
+  if (d.length) { parts.push(`${alias}.district_id IN (?)`); params.push(d); }
+  if (t.length) { parts.push(`${alias}.tehsil_id IN (?)`); params.push(t); }
+  if (v.length) { parts.push(`${alias}.village_id IN (?)`); params.push(v); }
+  return parts.length ? { sql: `(${parts.join(" OR ")})`, params } : { sql: "1 = 0", params: [] };
+};
+
+// customers.id + ledger ids of the distributors in these rows (ledgers without a customer row too)
+const distributorSetsInRows = async (rows, runner = db) => {
+  if (!rows.length) return { customerIds: [], ledgerIds: [] };
+  const m = ledgerInRowsSql(rows, "dl");
+  const [ls] = await runner.query(`SELECT dl.id FROM ledgers dl WHERE ${m.sql}`, m.params);
+  const ledgerIds = ls.map((r) => Number(r.id));
+  if (!ledgerIds.length) return { customerIds: [], ledgerIds: [] };
+  const [cs] = await runner.query(
+    "SELECT c.id FROM customers c WHERE c.type = 'distributor' AND c.distributor_ledger_id IN (?)",
+    [ledgerIds],
+  );
+  return { customerIds: cs.map((r) => Number(r.id)), ledgerIds };
+};
+
+const isDistributorInRows = async (customerId, rows, runner = db) => {
+  if (!customerId || !rows.length) return false;
+  const m = ledgerInRowsSql(rows, "dl");
+  const [r] = await runner.query(
+    `SELECT 1 FROM customers c JOIN ledgers dl ON dl.id = c.distributor_ledger_id
+      WHERE c.id = ? AND c.type = 'distributor' AND ${m.sql} LIMIT 1`,
+    [customerId, ...m.params],
+  );
+  return r.length > 0;
+};
+
+// distributors among partyIds whose ledger HAS an area but lies outside these rows (save check)
+const distributorsOutsideRows = async (partyIds, rows, runner = db) => {
+  if (!partyIds.length) return [];
+  const m = ledgerInRowsSql(rows, "dl");
+  const [r] = await runner.query(
+    `SELECT c.id, ${plan.PARTY_NAME} AS name
+       FROM customers c JOIN ledgers dl ON dl.id = c.distributor_ledger_id
+      WHERE c.id IN (?) AND c.type = 'distributor'
+        AND (dl.district_id IS NOT NULL OR dl.tehsil_id IS NOT NULL OR dl.village_id IS NOT NULL)
+        AND NOT ${m.sql}`,
+    [partyIds, ...m.params],
+  );
+  return r;
+};
+
+// distributors of these rows for lists (attendance screen, Manage Beats "area parties")
+const listDistributorsInRows = async (rows, { search = "", limit = 300, offset = 0 } = {}, runner = db) => {
+  if (!rows.length) return { rows: [], total: 0 };
+  const m = ledgerInRowsSql(rows, "dl");
+  const where = ["c.type = 'distributor'", m.sql];
+  const params = [...m.params];
+  if (search) {
+    where.push("(c.name LIKE ? OR c.firm_name LIKE ? OR c.contact_number LIKE ?)");
+    const s = `%${search}%`;
+    params.push(s, s, s);
+  }
+  const [list] = await runner.query(
+    `SELECT c.id, c.type, c.distributor_ledger_id AS ledger_id, ${plan.PARTY_NAME} AS display_name,
+            c.name AS person, c.area, c.town, c.district, c.contact_number AS contact
+       FROM customers c JOIN ledgers dl ON dl.id = c.distributor_ledger_id
+      WHERE ${where.join(" AND ")}
+      ORDER BY display_name ASC LIMIT ? OFFSET ?`,
+    [...params, Number(limit), Number(offset)],
+  );
+  const [[cnt]] = await runner.query(
+    `SELECT COUNT(*) AS total FROM customers c JOIN ledgers dl ON dl.id = c.distributor_ledger_id WHERE ${where.join(" AND ")}`,
+    params,
+  );
+  return { rows: list, total: Number(cnt.total) || 0 };
+};
 
 // replaces the Tehsils of a beat inside the caller's transaction (conn)
 const replaceAreas = async (conn, beatId, areas, userId) => {
@@ -211,11 +399,42 @@ const partiesOutsideAreas = async (partyIds, tehsilIds) => {
 
 // ------------------------------------------------------------------ adding parties
 // Appends parties to a beat (never removes). Skips ones already in it. Returns the ids added.
+// CHANGED (Package U): the body is appendPartiesTx(conn, ...) so a conversion can add parties in
+// its own transaction; appendParties itself works exactly as before.
 const appendParties = async (beatId, partyIds, addedBy) => {
-  const audit = await hasPartyAudit();
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
+    const added = await appendPartiesTx(conn, beatId, partyIds, addedBy);
+    await conn.commit();
+    return added;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+};
+
+// NEW (Package U): run fn(conn) in one transaction
+const withTx = async (fn) => {
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const out = await fn(conn);
+    await conn.commit();
+    return out;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+};
+
+const appendPartiesTx = async (conn, beatId, partyIds, addedBy) => {
+  const audit = await hasPartyAudit();
+  {
     const [existing] = await conn.query("SELECT customer_id FROM beat_parties WHERE beat_id = ?", [beatId]);
     const have = new Set(existing.map((r) => Number(r.customer_id)));
     const [[seq]] = await conn.query(
@@ -243,13 +462,7 @@ const appendParties = async (beatId, partyIds, addedBy) => {
       have.add(id);
       added.push(id);
     }
-    await conn.commit();
     return added;
-  } catch (err) {
-    await conn.rollback();
-    throw err;
-  } finally {
-    conn.release();
   }
 };
 
@@ -326,14 +539,28 @@ const AREA_FROM = `
   LEFT JOIN ledgers dl ON dl.id = c.distributor_ledger_id`;
 
 // Tehsil ids of one beat (empty before SQL C1, or for a classic beat)
+// CHANGED (Package U): after SQL U1 only the ACTIVE LEGACY rows: these alone keep the old
+// tehsil rule (AREA_MATCH). STANDARD rows never use it - see getBeatAreaRows().
 const getBeatTehsilIds = async (beatId, runner = db) => {
   if (!beatId || !(await hasAreaSchema())) return [];
+  if (await hasAreaV2()) {
+    const [rows2] = await runner.query(
+      `SELECT tehsil_id FROM beat_areas
+        WHERE beat_id = ? AND removed_at IS NULL AND area_rule = 'LEGACY' AND tehsil_id IS NOT NULL
+        ORDER BY sort_order ASC, id ASC`,
+      [beatId],
+    );
+    return rows2.map((r) => Number(r.tehsil_id)).filter((v) => v > 0);
+  }
   const [rows] = await runner.query(
     "SELECT tehsil_id FROM beat_areas WHERE beat_id = ? ORDER BY sort_order ASC, id ASC",
     [beatId],
   );
   return rows.map((r) => Number(r.tehsil_id)).filter((v) => v > 0);
 };
+
+// NEW (Package U): all active rows of one beat (LEGACY + STANDARD), [] for a classic beat
+const getBeatAreaRows = async (beatId, runner = db) => getAreas(beatId, runner);
 
 // customers.id and distributor ledger ids of every party in these Tehsils
 const areaPartyIdSets = async (tehsilIds, runner = db) => {
@@ -387,6 +614,18 @@ const listAreaPartiesForAttendance = async (tehsilIds, limit = 300) => {
 };
 
 module.exports = {
+  // NEW (Package U)
+  hasAreaV2,
+  withTx,
+  appendPartiesTx,
+  shapeAreaRow,
+  saveBeatAreas,
+  getBeatAreaRows,
+  ledgerInRowsSql,
+  distributorSetsInRows,
+  isDistributorInRows,
+  distributorsOutsideRows,
+  listDistributorsInRows,
   getBeatTehsilIds,
   areaPartyIdSets,
   isPartyInAreas,

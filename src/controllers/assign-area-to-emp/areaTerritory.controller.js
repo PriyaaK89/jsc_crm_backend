@@ -20,6 +20,8 @@ const model = require("../../models/assign-area-to-emp/areaTerritory.model");
 // NEW (Package T, Assign Area integration): role rules + the employee's own rows
 const areaModel = require("../../models/assign-area-to-emp/collectionArea.model");
 const { _areaRules: RULES } = require("./collectionArea.controller");
+// NEW (Package U): containment rules district > tehsil > village
+const cov = require("../../models/beatAuthorization.model");
 
 const MAX_AREAS = 500;
 
@@ -37,8 +39,20 @@ const toId = (v, label) => {
   return n;
 };
 const clean = (v, max) => String(v ?? "").trim().slice(0, max);
-const areaKey = (a) => `${a.district_id}-${a.tehsil_id || 0}`;
-const areaLabel = (a) => (a.tehsil_name ? `${a.district_name} / ${a.tehsil_name}` : `${a.district_name} (whole district)`);
+// CHANGED (Package U): + village level
+const areaKey = (a) => `${a.district_id}-${a.tehsil_id || 0}-${a.village_id || 0}`;
+const areaLabel = (a) => (a.village_id
+  ? `${a.district_name} / ${a.tehsil_name} / ${a.village_name}`
+  : a.tehsil_name ? `${a.district_name} / ${a.tehsil_name}` : `${a.district_name} (whole district)`);
+const numOrNull = (v) => (v === null || v === undefined ? null : Number(v));
+const plainArea = (a) => ({
+  id: a.id === undefined ? undefined : Number(a.id),
+  state_id: numOrNull(a.state_id),
+  district_id: Number(a.district_id),
+  tehsil_id: numOrNull(a.tehsil_id),
+  village_id: numOrNull(a.village_id),
+  state_name: a.state_name, district_name: a.district_name, tehsil_name: a.tehsil_name, village_name: a.village_name,
+});
 
 const fail = (res, error, what) => {
   if (error instanceof AppError) {
@@ -55,7 +69,8 @@ const fail = (res, error, what) => {
   return res.status(500).json({ success: false, message: `Failed to ${what}` });
 };
 
-// body.areas: [{ district_id, tehsil_id? }]  (tehsil_id empty = the whole district)
+// body.areas: [{ district_id, tehsil_id?, village_id? }]  (tehsil_id empty = the whole district;
+// village_id = one village; CHANGED Package U)
 const parseAreas = (value) => {
   if (!Array.isArray(value)) throw new AppError(400, "areas must be a list");
   if (value.length > MAX_AREAS) throw new AppError(400, `A territory can have at most ${MAX_AREAS} areas`);
@@ -64,9 +79,17 @@ const parseAreas = (value) => {
     const district_id = toId(a && a.district_id, "district_id");
     const tRaw = a && a.tehsil_id;
     const tehsil_id = tRaw === undefined || tRaw === null || tRaw === "" ? null : toId(tRaw, "tehsil_id");
-    seen.set(`${district_id}-${tehsil_id || 0}`, { district_id, tehsil_id });
+    const vRaw = a && a.village_id;
+    const village_id = vRaw === undefined || vRaw === null || vRaw === "" ? null : toId(vRaw, "village_id");
+    if (village_id && !tehsil_id) throw new AppError(400, "A village needs its tehsil_id");
+    seen.set(`${district_id}-${tehsil_id || 0}-${village_id || 0}`, { district_id, tehsil_id, village_id });
   }
   const list = [...seen.values()];
+  // NEW (Package U): a tehsil already holds all its villages
+  const wholeT = new Set(list.filter((a) => a.tehsil_id && !a.village_id).map((a) => a.tehsil_id));
+  if (list.some((a) => a.village_id && wholeT.has(a.tehsil_id))) {
+    throw new AppError(400, "A whole tehsil is selected together with one of its villages. Keep either the tehsil or its villages.");
+  }
   // a whole district already holds all its tehsils
   const whole = new Set(list.filter((a) => !a.tehsil_id).map((a) => a.district_id));
   const clash = list.find((a) => a.tehsil_id && whole.has(a.district_id));
@@ -81,15 +104,38 @@ const refuseDuplicateName = async (conn, name, exceptId = 0) => {
   if (rows.length) throw new AppError(409, "A territory with this name already exists");
 };
 
-const refuseOverlaps = async (conn, territoryId, areas) => {
-  const overlaps = await model.findOverlaps(conn, territoryId, areas);
+// CHANGED (Package U): overlaps are checked against ONE employee (the holder / the new holder):
+// the same area may belong to territories of different employees, but one employee may not hold
+// an area twice at any level - in two territories, or in a territory and his unnamed areas.
+// No employee (an unassigned territory) -> nothing to check. `ignore(conflict)` -> skip a conflict
+// (the unnamed rows that a new territory takes over).
+const refuseOverlaps = async (conn, territoryId, areas, employeeId = null, ignore = null) => {
+  if (!employeeId) return;
+  let overlaps = await model.findEmployeeConflicts(conn, employeeId, areas, territoryId || 0);
+  if (ignore) overlaps = overlaps.filter((o) => !ignore(o));
   if (overlaps.length) {
     const first = overlaps[0];
+    const where = first.territory_name ? `the territory "${first.territory_name}"` : "the unnamed assigned areas";
     throw new AppError(
       409,
-      `${first.area} already belongs to the active territory "${first.territory_name}"${overlaps.length > 1 ? ` (and ${overlaps.length - 1} more overlap)` : ""}`,
-      { code: "AREA_IN_OTHER_TERRITORY", overlaps },
+      `${first.with} overlaps ${first.area}, which this employee already holds in ${where}${overlaps.length > 1 ? ` (and ${overlaps.length - 1} more overlap)` : ""}`,
+      { code: "OVERLAP_SAME_EMPLOYEE", overlaps },
     );
+  }
+};
+
+// NEW (Package U): one territory may not hold an area twice (a district and its tehsil, a tehsil
+// and its village)
+const refuseSelfOverlap = (areas) => {
+  const list = areas.map((a) => ({ ...a, level: cov.levelOfRow(a) }));
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
+      if (cov.overlaps(list[i], list[j])) {
+        throw new AppError(400, `${cov.labelOf(list[i])} and ${cov.labelOf(list[j])} overlap. Keep the larger area or its parts, not both.`, {
+          code: "OVERLAP_IN_TERRITORY",
+        });
+      }
+    }
   }
 };
 
@@ -109,7 +155,7 @@ const detailOf = async (conn, id) => {
     updated_by_name: t.updated_by_name,
     updated_at: t.updated_at,
     areas: areas.map((a) => ({ ...a, label: areaLabel(a) })),
-    level: levelOf(areas.length, areas.filter((a) => a.tehsil_id !== null && a.tehsil_id !== undefined).length), // NEW
+    level: levelOfAreas(areas), // NEW (Package T); CHANGED (Package U): + village
     state_names: [...new Set(areas.map((a) => a.state_name))],
     holder: await model.getCurrentHolder(conn, id),
     history: {
@@ -121,8 +167,17 @@ const detailOf = async (conn, id) => {
 };
 
 // "district" = whole districts only, "tehsil" = tehsils only, "mixed" = both (made through the API)
-const levelOf = (areaCount, tehsilCount) =>
-  !areaCount ? null : tehsilCount === 0 ? "district" : tehsilCount === areaCount ? "tehsil" : "mixed";
+const levelOf = (areaCount, tehsilCount, villageCount = 0) => {
+  if (!areaCount) return null;
+  if (villageCount === areaCount) return "village"; // NEW (Package U)
+  if (villageCount) return "mixed";
+  return tehsilCount === 0 ? "district" : tehsilCount === areaCount ? "tehsil" : "mixed";
+};
+const levelOfAreas = (areas) => levelOf(
+  areas.length,
+  areas.filter((a) => a.tehsil_id !== null && a.tehsil_id !== undefined && !a.village_id).length,
+  areas.filter((a) => a.village_id).length,
+);
 
 // run fn(conn) in one transaction; withAreaLock -> also the overlap lock
 const inTx = async (fn, { withAreaLock = false } = {}) => {
@@ -160,7 +215,7 @@ exports.listTerritories = async (req, res) => {
       area_count: Number(r.area_count) || 0,
       state_count: Number(r.state_count) || 0,
       // NEW: what the areas are (Assign Area edits a territory at this level)
-      level: levelOf(Number(r.area_count) || 0, Number(r.tehsil_area_count) || 0),
+      level: levelOf(Number(r.area_count) || 0, Number(r.tehsil_area_count) || 0, Number(r.village_area_count) || 0),
       holder: r.employee_id
         ? { employee_id: r.employee_id, name: r.employee_name, job_role: r.employee_job_role, assigned_at: r.assigned_at }
         : null,
@@ -211,12 +266,13 @@ exports.createTerritory = async (req, res) => {
     const id = await inTx(async (conn) => {
       await refuseDuplicateName(conn, name);
       const areas = await model.resolveAreaInput(conn, wanted);
-      await refuseOverlaps(conn, 0, areas);
+      refuseSelfOverlap(areas);
       let employee = null;
       if (employeeId) {
         employee = await model.getActiveUser(conn, employeeId);
         if (!employee) throw new AppError(400, "The selected employee is not active");
       }
+      await refuseOverlaps(conn, 0, areas, employee ? employee.id : null);
       const tid = await model.insertTerritory(conn, { name, description, userId: me });
       await model.lockTerritory(conn, tid);
       const rows = await model.addAreas(conn, tid, areas, me);
@@ -241,16 +297,18 @@ exports.createTerritory = async (req, res) => {
 const applyAreaChanges = async (conn, id, t, wanted, me) => {
   const out = { added: [], removed: [] };
   const current = await model.getCurrentAreas(conn, id);
-  const currentByKey = new Map(current.map((a) => [areaKey({ district_id: Number(a.district_id), tehsil_id: a.tehsil_id === null ? null : Number(a.tehsil_id) }), a]));
+  const currentByKey = new Map(current.map((a) => [areaKey(plainArea(a)), a]));
   const wantedKeys = new Set(wanted.map(areaKey));
   const toAdd = wanted.filter((a) => !currentByKey.has(areaKey(a)));
-  const toRemove = current.filter((a) => !wantedKeys.has(areaKey({ district_id: Number(a.district_id), tehsil_id: a.tehsil_id === null ? null : Number(a.tehsil_id) })));
+  const toRemove = current.filter((a) => !wantedKeys.has(areaKey(plainArea(a))));
 
+  const holder = await model.getCurrentHolder(conn, id, true);
+  // CHANGED (Package U): checked against the holder's other areas (not other employees')
   if (toAdd.length && Number(t.is_active) === 1) {
     const resolved = await model.resolveAreaInput(conn, toAdd);
-    await refuseOverlaps(conn, id, resolved);
+    refuseSelfOverlap([...resolved, ...current.filter((a) => wantedKeys.has(areaKey(plainArea(a)))).map(plainArea)]);
+    await refuseOverlaps(conn, id, resolved, holder ? Number(holder.employee_id) : null);
   }
-  const holder = await model.getCurrentHolder(conn, id, true);
 
   // remove first (keeps the history rows, frees the unique keys), then add
   if (toRemove.length) {
@@ -304,10 +362,9 @@ exports.saveSelection = async (req, res) => {
         if (!t) throw new AppError(404, "Territory not found");
         if (Number(t.is_active) !== 1) throw new AppError(409, "This territory is inactive. Activate it before editing.");
         const current = await model.getCurrentAreas(conn, territoryId);
-        const tehsils = current.filter((a) => a.tehsil_id !== null && a.tehsil_id !== undefined).length;
-        unit = levelOf(current.length, tehsils);
+        unit = levelOfAreas(current);
         if (unit === "mixed") {
-          throw new AppError(409, "This territory has whole districts and tehsils together, so it cannot be edited at one level here.");
+          throw new AppError(409, "This territory has areas of different levels (districts, tehsils, villages) together, so it cannot be edited at one level here.");
         }
         if (!unit) unit = "district";
       } else {
@@ -322,8 +379,9 @@ exports.saveSelection = async (req, res) => {
         }
         const cfg = RULES.ROLE_AREA_CONFIG[role];
         unit = cfg.unit;
-        if (!["district", "tehsil"].includes(unit)) {
-          throw new AppError(400, `A named territory is made of districts or tehsils. ${role} areas are assigned by ${unit}, so save them without a territory name.`);
+        // CHANGED (Package U): villages too (FA); ZSM state areas stay unnamed
+        if (!["district", "tehsil", "village"].includes(unit)) {
+          throw new AppError(400, `A named territory is made of districts, tehsils or villages. ${role} areas are assigned by ${unit}, so save them without a territory name.`);
         }
       }
 
@@ -344,7 +402,8 @@ exports.saveSelection = async (req, res) => {
 
       const wanted = rows.map((r) => ({
         district_id: Number(r.district_id),
-        tehsil_id: unit === "tehsil" ? Number(r.tehsil_id) : null,
+        tehsil_id: unit === "tehsil" || unit === "village" ? Number(r.tehsil_id) : null,
+        village_id: unit === "village" ? Number(r.village_id) : null,
       }));
 
       if (t) {
@@ -359,7 +418,12 @@ exports.saveSelection = async (req, res) => {
 
       await refuseDuplicateName(conn, name);
       const areas = await model.resolveAreaInput(conn, wanted);
-      await refuseOverlaps(conn, 0, areas);
+      // CHANGED (Package U): his unnamed rows for exactly these areas are taken over (not a
+      // conflict); any other overlap with his areas (other territories, parents / children) is
+      const takenOver = new Set(areas.map((a) => cov.keyOf({ ...a, level: cov.levelOfRow(a) })));
+      // (exact = the same area at the same level: exactly the unnamed rows that are moved below)
+      if (!takenOver.size) throw new AppError(400, "Select at least one area for the territory");
+      await refuseOverlaps(conn, 0, areas, employee.id, (o) => !o.territory_id && o.exact);
       const tid = await model.insertTerritory(conn, { name, description: "", userId: me });
       await model.lockTerritory(conn, tid);
       const added = await model.addAreas(conn, tid, areas, me);
@@ -450,6 +514,8 @@ exports.assignTerritory = async (req, res) => {
       if (holder && reason.length < 3) throw new AppError(400, "Please give a reason for the reassignment");
 
       const areas = await model.getCurrentAreas(conn, id);
+      // NEW (Package U): the new holder must not already hold any of these areas (at any level)
+      await refuseOverlaps(conn, id, areas.map(plainArea), employeeId);
       if (holder) {
         const off = await model.deactivateHolderRows(conn, id);
         await model.endAssignment(conn, holder.id, me, reason);
@@ -458,6 +524,7 @@ exports.assignTerritory = async (req, res) => {
       await model.startAssignment(conn, id, employeeId, me);
       const n = await model.insertHolderRows(conn, id, employeeId, areas.map((a) => ({
         id: Number(a.id), state_id: Number(a.state_id), district_id: Number(a.district_id), tehsil_id: a.tehsil_id === null ? null : Number(a.tehsil_id),
+        village_id: numOrNull(a.village_id), // NEW (Package U)
       })), me);
       await model.addLog(conn, id, holder ? "REASSIGNED" : "ASSIGNED", me, {
         from_employee_id: holder ? holder.employee_id : null,
@@ -520,8 +587,8 @@ exports.setTerritoryStatus = async (req, res) => {
         throw new AppError(400, active ? "The territory is already active" : "The territory is already inactive");
       }
       if (active) {
-        const areas = await model.getCurrentAreas(conn, id);
-        await refuseOverlaps(conn, id, areas.map((a) => ({ district_id: Number(a.district_id), tehsil_id: a.tehsil_id === null ? null : Number(a.tehsil_id) })));
+        // CHANGED (Package U): overlaps are per holder; a deactivated territory has no holder, so
+        // the check happens when it is assigned again
         await model.setActive(conn, id, true, me);
         await model.addLog(conn, id, "ACTIVATED", me, null, reason || null);
       } else {

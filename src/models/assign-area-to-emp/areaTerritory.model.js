@@ -8,6 +8,8 @@
 // its row (ended_at), assigned-area rows are deactivated (is_active = 0), every change is logged.
 // Every write function takes the transaction connection `conn`.
 const db = require("../../config/db");
+// NEW (Package U): containment rules (district > tehsil > village) shared with the beat code
+const cov = require("../beatAuthorization.model");
 
 const num = (v) => (v === null || v === undefined ? null : Number(v));
 
@@ -39,9 +41,31 @@ const getActiveUser = async (conn, userId) => {
   return u && Number(u.is_active) === 1 ? u : null;
 };
 
-// [{ district_id, tehsil_id|null }] -> rows with state_id + names from the geo master.
-// Throws { status: 400 } on unknown ids or a tehsil outside its district.
+// [{ district_id, tehsil_id|null, village_id|null }] -> rows with state_id + names from the geo master.
+// Throws { status: 400 } on unknown ids or a tehsil / village outside its parent.
+// CHANGED (Package U): village level (village_id; its tehsil and district come from the master)
 const resolveAreaInput = async (conn, list) => {
+  const villageIds = [...new Set(list.filter((a) => a.village_id).map((a) => a.village_id))];
+  const [vs] = villageIds.length
+    ? await conn.query("SELECT id, tehsil_id, village_name FROM geo_villages WHERE id IN (?)", [villageIds])
+    : [[]];
+  const vById = new Map(vs.map((v) => [Number(v.id), v]));
+  list = list.map((a) => {
+    if (!a.village_id) return a;
+    const v = vById.get(a.village_id);
+    if (!v) throw Object.assign(new Error(`Village ${a.village_id} not found`), { status: 400 });
+    if (a.tehsil_id && Number(v.tehsil_id) !== a.tehsil_id) {
+      throw Object.assign(new Error(`Village "${v.village_name}" is not in the selected tehsil`), { status: 400 });
+    }
+    return { ...a, tehsil_id: Number(v.tehsil_id) };
+  });
+  const tehsilIdsAll = [...new Set(list.filter((a) => a.tehsil_id).map((a) => a.tehsil_id))];
+  if (tehsilIdsAll.length) {
+    // the district of a village / tehsil comes from the master when it was not sent
+    const [tsd] = await conn.query("SELECT id, district_id FROM geo_tehsils WHERE id IN (?)", [tehsilIdsAll]);
+    const tdist = new Map(tsd.map((t) => [Number(t.id), Number(t.district_id)]));
+    list = list.map((a) => (a.tehsil_id && !a.district_id ? { ...a, district_id: tdist.get(a.tehsil_id) || 0 } : a));
+  }
   const districtIds = [...new Set(list.map((a) => a.district_id))];
   const tehsilIds = [...new Set(list.filter((a) => a.tehsil_id).map((a) => a.tehsil_id))];
   const [ds] = districtIds.length
@@ -68,6 +92,7 @@ const resolveAreaInput = async (conn, list) => {
       }
       tehsilName = t.tehsil_name;
     }
+    const v = a.village_id ? vById.get(a.village_id) : null;
     return {
       state_id: Number(d.state_id),
       state_name: d.state_name,
@@ -75,6 +100,8 @@ const resolveAreaInput = async (conn, list) => {
       district_name: d.district_name,
       tehsil_id: a.tehsil_id || null,
       tehsil_name: tehsilName,
+      village_id: a.village_id || null, // NEW (Package U)
+      village_name: v ? v.village_name : null,
     };
   });
 };
@@ -82,18 +109,20 @@ const resolveAreaInput = async (conn, list) => {
 const AREA_SELECT = `
   SELECT a.id, a.territory_id, a.state_id, s.state_name, a.district_id,
          d.district_name_english AS district_name, a.tehsil_id, t.tehsil_name,
+         a.village_id, v.village_name,
          a.added_by, ab.name AS added_by_name, a.added_at, a.removed_by, rb.name AS removed_by_name, a.removed_at
     FROM area_territory_areas a
     LEFT JOIN geo_states s ON s.id = a.state_id
     LEFT JOIN geo_districts d ON d.id = a.district_id
     LEFT JOIN geo_tehsils t ON t.id = a.tehsil_id
+    LEFT JOIN geo_villages v ON v.id = a.village_id
     LEFT JOIN users ab ON ab.id = a.added_by
     LEFT JOIN users rb ON rb.id = a.removed_by`;
 
 const getCurrentAreas = async (conn, territoryId) => {
   const [rows] = await conn.query(
     `${AREA_SELECT} WHERE a.territory_id = ? AND a.removed_at IS NULL
-     ORDER BY s.state_name, d.district_name_english, t.tehsil_name`,
+     ORDER BY s.state_name, d.district_name_english, t.tehsil_name, v.village_name`,
     [territoryId],
   );
   return rows;
@@ -107,8 +136,44 @@ const getAllAreas = async (conn, territoryId) => {
   return rows;
 };
 
-// active areas of OTHER active territories that overlap these (same tehsil, or the same
-// district where either side is the whole district)
+// NEW (Package U): overlaps are checked PER EMPLOYEE. The same area may belong to territories of
+// different employees; one employee may not hold an area twice at any level (district > tehsil >
+// village): not in two of his territories, not in a territory and his unnamed rows.
+// Returns the employee's active rows (other than territory `excludeTerritoryId`) that overlap.
+const findEmployeeConflicts = async (conn, employeeId, areas, excludeTerritoryId = 0) => {
+  if (!employeeId || !areas.length) return [];
+  const [rows] = await conn.query(
+    `SELECT e.id, e.state_id, e.district_id, e.tehsil_id, e.village_id, e.territory_id, tr.name AS territory_name,
+            s.state_name, d.district_name_english AS district_name, t.tehsil_name, v.village_name
+       FROM employee_collection_areas e
+       LEFT JOIN area_territories tr ON tr.id = e.territory_id
+       LEFT JOIN geo_states s ON s.id = e.state_id
+       LEFT JOIN geo_districts d ON d.id = e.district_id
+       LEFT JOIN geo_tehsils t ON t.id = e.tehsil_id
+       LEFT JOIN geo_villages v ON v.id = e.village_id
+      WHERE e.employee_id = ? AND e.is_active = 1 AND (e.territory_id IS NULL OR e.territory_id <> ?)`,
+    [employeeId, excludeTerritoryId || 0],
+  );
+  const out = [];
+  for (const want of areas) {
+    for (const r of rows) {
+      if (cov.overlaps(want, r)) {
+        out.push({
+          row_id: Number(r.id),
+          territory_id: num(r.territory_id),
+          territory_name: r.territory_name || null,
+          area: cov.labelOf(r),
+          with: cov.labelOf(want),
+          exact: cov.keyOf(want) === cov.keyOf(r),
+        });
+      }
+    }
+  }
+  return out;
+};
+
+// (Package T) active areas of OTHER active territories that overlap these. Not used for checks
+// any more since Package U (the same area may be in territories of different employees).
 const findOverlaps = async (conn, territoryId, areas) => {
   if (!areas.length) return [];
   const districtIds = [...new Set(areas.map((a) => a.district_id))];
@@ -181,9 +246,9 @@ const addAreas = async (conn, territoryId, areas, userId) => {
   const out = [];
   for (const a of areas) {
     const [r] = await conn.query(
-      `INSERT INTO area_territory_areas (territory_id, state_id, district_id, tehsil_id, added_by)
-       VALUES (?, ?, ?, ?, ?)`,
-      [territoryId, a.state_id, a.district_id, a.tehsil_id || null, userId],
+      `INSERT INTO area_territory_areas (territory_id, state_id, district_id, tehsil_id, village_id, added_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [territoryId, a.state_id, a.district_id, a.tehsil_id || null, a.village_id || null, userId],
     );
     out.push({ ...a, id: r.insertId });
   }
@@ -221,7 +286,7 @@ const endAssignment = async (conn, assignmentId, userId, reason) => {
 const insertHolderRows = async (conn, territoryId, employeeId, areas, userId) => {
   if (!areas.length) return 0;
   const values = areas.map((a) => [
-    employeeId, a.state_id, a.district_id, a.tehsil_id || null, null, userId, 1, 0, null, territoryId, a.id,
+    employeeId, a.state_id, a.district_id, a.tehsil_id || null, a.village_id || null, userId, 1, 0, null, territoryId, a.id,
   ]);
   await conn.query(
     `INSERT INTO employee_collection_areas
@@ -272,7 +337,8 @@ const listTerritories = async ({ status = "active", search = "" } = {}) => {
             cb.name AS created_by_name,
             (SELECT COUNT(*) FROM area_territory_areas a WHERE a.territory_id = tr.id AND a.removed_at IS NULL) AS area_count,
             (SELECT COUNT(DISTINCT a.state_id) FROM area_territory_areas a WHERE a.territory_id = tr.id AND a.removed_at IS NULL) AS state_count,
-            (SELECT COUNT(*) FROM area_territory_areas a WHERE a.territory_id = tr.id AND a.removed_at IS NULL AND a.tehsil_id IS NOT NULL) AS tehsil_area_count,
+            (SELECT COUNT(*) FROM area_territory_areas a WHERE a.territory_id = tr.id AND a.removed_at IS NULL AND a.tehsil_id IS NOT NULL AND a.village_id IS NULL) AS tehsil_area_count,
+            (SELECT COUNT(*) FROM area_territory_areas a WHERE a.territory_id = tr.id AND a.removed_at IS NULL AND a.village_id IS NOT NULL) AS village_area_count,
             x.employee_id, u.name AS employee_name, jr.name AS employee_job_role, x.assigned_at
        FROM area_territories tr
        LEFT JOIN users cb ON cb.id = tr.created_by
@@ -364,7 +430,7 @@ const listAssignableEmployees = async (search = "") => {
 
 module.exports = {
   lockTerritory, getAreaLock, releaseAreaLock, getActiveUser, resolveAreaInput,
-  getCurrentAreas, getAllAreas, findOverlaps, getCurrentHolder,
+  getCurrentAreas, getAllAreas, findOverlaps, findEmployeeConflicts, getCurrentHolder,
   insertTerritory, updateTerritory, setActive, addAreas, removeAreas,
   startAssignment, endAssignment, insertHolderRows, deactivateHolderRowsForAreas, deactivateHolderRows,
   addLog, listTerritories, getTerritory, getAssignmentHistory, getLog, getTerritoriesOfEmployee,

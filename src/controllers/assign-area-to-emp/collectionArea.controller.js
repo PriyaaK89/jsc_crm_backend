@@ -1,5 +1,8 @@
 const db = require("../../config/db");
 const model = require("../../models/assign-area-to-emp/collectionArea.model");
+// NEW (Package U): per-employee overlap with his named territories (any level)
+const territoryModel = require("../../models/assign-area-to-emp/areaTerritory.model");
+const cov = require("../../models/beatAuthorization.model");
 const { getHierarchyIds } = require("../rollingUser.controller");
 const { canViewAllAreas } = require("../../services/areaAssignment/areaPermissions"); // NEW (Area Assignment permissions)
 
@@ -264,13 +267,17 @@ if (!empRole) {
       }
 
       // NEW (Package T): an area he already holds through a named territory is not added again
-      const held = await model.getTerritoryHeldIds(connection, employeeId, cfg.unit);
-      const twice = ids.filter((id) => held.has(id));
-      if (twice.length) {
-        const names = [...new Set(twice.map((id) => held.get(id)))].join(", ");
-        throw new AppError(409, `${twice.length} selected area(s) are already in this employee's territory (${names}). Remove them from the selection, or edit the territory.`, {
+      // CHANGED (Package U): at any level - the area itself, a parent or a child of it
+      const conflicts = (await territoryModel.findEmployeeConflicts(connection, employeeId, rows, 0))
+        .filter((c) => c.territory_id);
+      if (conflicts.length) {
+        const twiceIds = [...new Set(rows
+          .filter((r) => conflicts.some((c) => c.with === cov.labelOf(r)))
+          .map((r) => Number(r[unitKey])))];
+        const names = [...new Set(conflicts.map((c) => c.territory_name))].join(", ");
+        throw new AppError(409, `${twiceIds.length || conflicts.length} selected area(s) are already in this employee's territory (${names}), as the area itself or as a part / parent of it. Remove them from the selection, or edit the territory.`, {
           code: "AREA_IN_TERRITORY",
-          area_ids: twice
+          area_ids: twiceIds
         });
       }
 

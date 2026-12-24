@@ -26,10 +26,20 @@ router.post("/beats/location", PM.requireFeature(APK.BEAT_PLAN), c.addLocation);
 router.get("/team", c.getTeam); //                   is_manager + team members + beat permissions
 router.get("/parties", c.searchParties); //          party picker (tehsil_ids= for area beats)
 router.get("/beats/managed", c.listManagedBeats); // beats of my team (Admin: all)
+// NEW (Package U): Create / Edit Beat areas from the employee's Assign Area rows (CRM + APK);
+// the controller checks the beat permissions and the team scope on every call
+router.get("/areas/sources", c.areaSources); //      the employee's named territories + unnamed areas
+router.get("/areas/tree", c.areaTree); //            District -> Tehsil (authorised parts only)
+router.get("/areas/villages", c.areaVillages); //    authorised villages of one tehsil (paged)
+router.get("/beats/legacy", c.listLegacyBeats); //   beats with LEGACY (pre-U1) area rows
+router.get("/beats/activity", c.listBeatActivity); // NEW (Package V): employees' own beats - created / edited / (de)activated
 router.post("/beats", PM.requireFeature(APK.BEAT_PLAN, [BC.CREATE, BC.MANAGE]), c.createBeat); //              create + assign
 router.get("/beats/:id", c.getManagedBeat); //       one beat with parties
 router.put("/beats/:id", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.updateBeat); //           edit / reassign
 router.post("/beats/:id/status", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.setBeatStatus); // activate / deactivate
+// NEW (Package U): explicit conversion of a legacy beat to the new rules
+router.get("/beats/:id/convert-preview", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.convertPreview);
+router.post("/beats/:id/convert", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.convertBeat);
 // NEW (Package C): area beat — the assigned employee adds parties of the beat's tehsils directly
 router.get("/beats/:id/area-parties", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.getAreaParties);
 router.post("/beats/:id/parties", PM.requireFeature(APK.BEAT_PLAN, [BC.EDIT, BC.MANAGE]), c.addAreaParties);

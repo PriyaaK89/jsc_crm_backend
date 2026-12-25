@@ -25,6 +25,7 @@ require("../src/jobs/visitTargetSheduler");
 require("../src/jobs/reminderCron");
 require("../src/jobs/attendanceReminder.cron");
 require("../src/jobs/adrExpiry.cron");
+require("../src/jobs/holidayReminder.cron"); // NEW (Package X): "holiday tomorrow" notification, 10:00 IST
 // require("../src/jobs/ledgerOutstandingReminder.cron");
 const db = require('./config/db');
 

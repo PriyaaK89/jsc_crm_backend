@@ -1,5 +1,13 @@
 const reportModel = require("../models/partyLedgerReport.model");
 
+// NEW (Package X): ?transaction_type=SALES,RECEIPT (comma list) shows only those types. The
+// running balance stays the TRUE ledger balance after each shown row (it is computed over every
+// transaction of the period); totals are the shown rows' totals; the closing balance is the
+// ledger's real closing balance. Without the parameter nothing changes.
+const LEDGER_TYPES = ["OPENING", "SALES", "PURCHASE", "CREDIT_NOTE", "DEBIT_NOTE", "RECEIPT", "PAYMENT", "JOURNAL", "CONTRA", "ADJUSTMENT"];
+const parseTypes = (value) => [...new Set(String(value || "").split(",").map((s) => s.trim().toUpperCase()).filter((s) => LEDGER_TYPES.includes(s)))];
+const ALL_ROWS = 1000000; // "every row" for the type filter (one party's ledger)
+
 exports.getPartyLedgerReport = async (req, res) => {
   try {
     let { ledger_id, from_date, to_date, search = "", page = 1, limit = 200, } = req.query;
@@ -20,6 +28,7 @@ exports.getPartyLedgerReport = async (req, res) => {
 
     page = Number(page);
     limit = Number(limit);
+    const types = parseTypes(req.query.transaction_type); // NEW (Package X)
 
     // ==========================================
     // GET LEDGER DETAILS
@@ -30,7 +39,12 @@ exports.getPartyLedgerReport = async (req, res) => {
     let runningBalance = openingBalance;
 
     const result =
-      await reportModel.getPartyLedgerReport({ ledger_id, from_date, to_date, search, page, limit, });
+      await reportModel.getPartyLedgerReport({
+        ledger_id, from_date, to_date, search,
+        // NEW (Package X): with a type filter every row of the period is read (true running balance)
+        page: types.length ? 1 : page,
+        limit: types.length ? ALL_ROWS : limit,
+      });
     const rows = result.rows;
     const formattedRows = [];
 
@@ -80,13 +94,26 @@ exports.getPartyLedgerReport = async (req, res) => {
     }
 
     // ==========================================
+    // NEW (Package X): TRANSACTION TYPE FILTER
+    // ==========================================
+
+    let shownRows = formattedRows;
+    let totalRecords = result.totalRecords;
+    if (types.length) {
+      shownRows = formattedRows.filter((r) => types.includes(String(r.transaction_type || "").toUpperCase()));
+      totalRecords = shownRows.length;
+      totalDebit = shownRows.reduce((s, r) => s + r.debit, 0);
+      totalCredit = shownRows.reduce((s, r) => s + r.credit, 0);
+    }
+
+    // ==========================================
     // APPLY PAGINATION
     // ==========================================
 
     const startIndex = (page - 1) * limit;
 
     const paginatedRows =
-      formattedRows.slice(
+      shownRows.slice(
         startIndex,
         startIndex + limit
       );
@@ -125,11 +152,12 @@ exports.getPartyLedgerReport = async (req, res) => {
       pagination: {
         current_page: page,
         per_page: limit,
-        total_records: result.totalRecords,
-        total_pages: Math.ceil( result.totalRecords / limit ),
+        total_records: totalRecords,
+        total_pages: Math.ceil( totalRecords / limit ),
       },
 
       data: paginatedRows,
+      ...(types.length ? { transaction_types: types } : {}), // NEW (Package X)
     });
 
   } catch (error) {

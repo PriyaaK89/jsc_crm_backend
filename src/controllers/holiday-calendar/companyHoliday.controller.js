@@ -1,4 +1,6 @@
 const Holiday = require("../../models/companyHoliday.model");
+// NEW (Package X): a holiday saved for TOMORROW is announced to employees right away
+const { remindIfTomorrow } = require("../../services/holidayReminder");
 
 exports.getHolidays = async (req, res) => {
   try {
@@ -43,6 +45,7 @@ exports.addHolidays = async (req, res) => {
 
     const createdBy = req.user?.id || null;
     const insertedCount = await Holiday.bulkCreateHolidays(holidays, createdBy);
+    await remindIfTomorrow(holidays.map((h) => h.date)); // NEW (Package X); never throws
 
     return res.json({
       message: `${insertedCount} holiday(s) added. ${holidays.length - insertedCount} skipped (already existed).`,
@@ -72,6 +75,7 @@ exports.updateHoliday = async (req, res) => {
     }
 
     await Holiday.updateHoliday(id, { date, name });
+    await remindIfTomorrow([date]); // NEW (Package X); never throws
 
     return res.json({ message: "Holiday updated successfully" });
   } catch (error) {

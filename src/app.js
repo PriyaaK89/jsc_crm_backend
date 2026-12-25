@@ -109,6 +109,7 @@ const advanceBookingRoute = require("../src/routes/abs/abs.routes");
 const cropCatalogRoute = require("../src/routes/crop-catalog/cropCatalog.routes");
 const additionalDiscountRoute = require("../src/routes/additional-discount/adr.routes");
 const leaveRequestRoute = require("../src/routes/leaveRequest.routes");
+const holidayAttendanceRoute = require("../src/routes/holidayAttendance.routes"); // NEW (Package X)
 const accountSubGroupRoute = require("../src/routes/accountSubGroup.routes");
 const myHistoryRoute = require("../src/routes/myHistory.routes"); // NEW — My Order History
 const agreementRequestRoute = require("../src/routes/agreementRequest.routes"); // NEW — agreement requests
@@ -207,6 +208,7 @@ app.use("/abs", advanceBookingRoute);
 app.use("/crop-catalog", cropCatalogRoute);
 app.use("/additional-discount", additionalDiscountRoute);
 app.use(leaveRequestRoute);
+app.use(holidayAttendanceRoute); // NEW (Package X): holiday attendance permission
 app.use(accountSubGroupRoute);
 app.use(myHistoryRoute); // NEW
 app.use(agreementRequestRoute); // NEW

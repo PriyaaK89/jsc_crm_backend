@@ -11,6 +11,7 @@ const REV = require("../../models/business-plan/bpRevision.model");
 const SP = require("../../models/business-plan/bpSheetPlan.model");
 const ABS = require("../../models/business-plan/bpAbs.model");
 const TER = require("../../models/business-plan/bpTerritory.model");
+const PA = require("../../models/business-plan/bpPlanArea.model"); // NEW (Package W)
 
 const { HttpError, wrap, ok } = H;
 
@@ -89,6 +90,44 @@ const allowedActions = async (req, p, approval) => {
 // ---------------------------------------------------------------------
 //  HEADER VALIDATION
 // ---------------------------------------------------------------------
+// ---------------------------------------------------------------------
+//  NEW (Package W): the plan's assigned area
+// ---------------------------------------------------------------------
+// Returns null = State + Territory as before; { keep: true } = keep the plan's current area;
+// { option } = the chosen assigned area. body.area_key = an option key from GET /employee-areas.
+const readPlanArea = async (body, existing) => {
+  if (!(await PA.installed())) return null;
+  const raw = body.assigned_user_id ?? body.employee_id;
+  const employeeId = raw !== undefined && raw !== null && raw !== ""
+    ? H.toId(raw, "assigned employee")
+    : existing ? Number(existing.assigned_user_id) : null;
+  if (!employeeId) return null; // the employee check below refuses it
+  const key = body.area_key === undefined || body.area_key === null ? "" : String(body.area_key).trim();
+  const options = await PA.optionsFor(employeeId);
+  if (!options.length) {
+    if (key) {
+      throw new HttpError(400, "This employee has no assigned areas. Select the state and territory instead.", { code: "NO_ASSIGNED_AREA" });
+    }
+    return null;
+  }
+  const employeeChanged = !!existing && Number(existing.assigned_user_id) !== employeeId;
+  const current = existing && existing.area_key ? existing.area_key : null;
+  if (!key) {
+    if (!existing || employeeChanged) {
+      throw new HttpError(400, "This employee has assigned areas. Select one of them for the plan.", { code: "ASSIGNED_AREA_REQUIRED" });
+    }
+    return current ? { keep: true } : null; // a plan saved before keeps its state / territory
+  }
+  const option = options.find((o) => o.key === key);
+  if (!option) {
+    if (current === key && !employeeChanged) return { keep: true }; // no longer held: may be kept, not newly chosen
+    throw new HttpError(400, "That area is not assigned to this employee", { code: "AREA_NOT_ASSIGNED" });
+  }
+  if (!option.state_id) throw new HttpError(400, "The state of this area could not be found");
+  if (!(await s.getState(option.state_id))) throw new HttpError(400, "State not found");
+  return { option };
+};
+
 const readHeader = async (req, body, existing) => {
   const out = {};
   const required = !existing;
@@ -139,39 +178,54 @@ const readHeader = async (req, body, existing) => {
     }
   }
 
-  if (body.state_id !== undefined || required) {
-    out.state_id = H.toId(body.state_id, "state");
-    if (!(await s.getState(out.state_id))) throw new HttpError(400, "State not found");
-  }
-  const stateId = out.state_id || (existing && existing.state_id);
-
-  // Territory (one per plan, of the plan's state):
-  //   - a NEW selection must be active and cover at least one district
-  //   - the plan's current territory may be kept even if it was deactivated / emptied later
-  //   - required when the state has at least one selectable territory, except that a plan
-  //     saved without a territory (legacy) keeps working while its state is unchanged
-  const stateChanged = !!(existing && out.state_id && out.state_id !== existing.state_id);
-  if (body.territory_id !== undefined) {
-    out.territory_id = H.optId(body.territory_id, "territory");
-    if (out.territory_id) {
-      const t = await TER.getTerritory(out.territory_id);
-      if (!t) throw new HttpError(400, "Territory not found");
-      if (t.state_id !== stateId) throw new HttpError(400, "Territory does not belong to the selected state");
-      const keeping = existing && Number(existing.territory_id) === t.id && !stateChanged;
-      if (!keeping && !t.selectable) {
-        throw new HttpError(400, t.is_active
-          ? "This territory has no districts yet and cannot be selected"
-          : "This territory is inactive and cannot be selected");
-      }
+  // NEW (Package W): when the plan's employee has assigned areas (Assign Area), the plan is made for
+  // ONE of them; the state comes from that area and no State / Business Plan territory is chosen.
+  // Otherwise (no assigned areas, or a plan saved earlier and kept as it is) the rules below are
+  // exactly as before.
+  const areaPick = await readPlanArea(body, existing);
+  if (areaPick && areaPick.option) {
+    const stateId = areaPick.option.state_id;
+    if (!existing || Number(existing.state_id) !== stateId) out.state_id = stateId;
+    if (!existing || existing.territory_id) out.territory_id = null;
+    out.__area = PA.toColumns(areaPick.option);
+  } else if (!(areaPick && areaPick.keep)) {
+    // a plan that had an assigned area and now goes back to State + Territory (e.g. moved to an
+    // employee without assigned areas): its area is cleared
+    if (existing && existing.area_key) out.__area = PA.toColumns(null);
+    if (body.state_id !== undefined || required) {
+      out.state_id = H.toId(body.state_id, "state");
+      if (!(await s.getState(out.state_id))) throw new HttpError(400, "State not found");
     }
-  } else if (stateChanged && existing.territory_id) {
-    out.territory_id = null; // state changed: old territory no longer fits
-  }
-  const finalTerritory = out.territory_id !== undefined ? out.territory_id : existing ? existing.territory_id : null;
-  const mustCheck = !existing || stateChanged || (out.territory_id === null && existing && existing.territory_id);
-  if (!finalTerritory && mustCheck && stateId) {
-    const eligible = await TER.listTerritories({ stateId, selectableOnly: true });
-    if (eligible.length) throw new HttpError(400, "Select a territory for this state");
+    const stateId = out.state_id || (existing && existing.state_id);
+
+    // Territory (one per plan, of the plan's state):
+    //   - a NEW selection must be active and cover at least one district
+    //   - the plan's current territory may be kept even if it was deactivated / emptied later
+    //   - required when the state has at least one selectable territory, except that a plan
+    //     saved without a territory (legacy) keeps working while its state is unchanged
+    const stateChanged = !!(existing && out.state_id && out.state_id !== existing.state_id);
+    if (body.territory_id !== undefined) {
+      out.territory_id = H.optId(body.territory_id, "territory");
+      if (out.territory_id) {
+        const t = await TER.getTerritory(out.territory_id);
+        if (!t) throw new HttpError(400, "Territory not found");
+        if (t.state_id !== stateId) throw new HttpError(400, "Territory does not belong to the selected state");
+        const keeping = existing && Number(existing.territory_id) === t.id && !stateChanged;
+        if (!keeping && !t.selectable) {
+          throw new HttpError(400, t.is_active
+            ? "This territory has no districts yet and cannot be selected"
+            : "This territory is inactive and cannot be selected");
+        }
+      }
+    } else if (stateChanged && existing.territory_id) {
+      out.territory_id = null; // state changed: old territory no longer fits
+    }
+    const finalTerritory = out.territory_id !== undefined ? out.territory_id : existing ? existing.territory_id : null;
+    const mustCheck = !existing || stateChanged || (out.territory_id === null && existing && existing.territory_id);
+    if (!finalTerritory && mustCheck && stateId) {
+      const eligible = await TER.listTerritories({ stateId, selectableOnly: true });
+      if (eligible.length) throw new HttpError(400, "Select a territory for this state");
+    }
   }
 
   // ABS targets: only when the Advance Booking module is installed (D4)
@@ -1093,7 +1147,25 @@ const getAuditLog = wrap(async (req, res) => {
   return ok(res, await plan.listActivity(p.id, { page: req.query.page, limit: req.query.limit }));
 });
 
+// ---------------------------------------------------------------------
+//  NEW (Package W): GET /employee-areas?employee_id=  -> the dropdown of the plan form
+//  { installed, employee_id, has_areas, options: [{ key, kind: TERRITORY | AREA, label, level,
+//    state_id, state_name, areas, area_count }] }. has_areas = true -> State / Territory are not
+//  used for a new plan of this employee (the server refuses them).
+// ---------------------------------------------------------------------
+const employeeAreas = wrap(async (req, res) => {
+  const employeeId = req.query.employee_id ? H.toId(req.query.employee_id, "employee") : req.user.id;
+  const visible = await H.visibleIds(req);
+  if (!H.canSeeUser(visible, employeeId)) {
+    throw new HttpError(403, "You can see the areas of yourself or your reporting team only");
+  }
+  if (!(await PA.installed())) return ok(res, { installed: false, employee_id: employeeId, has_areas: false, options: [] });
+  const options = await PA.optionsFor(employeeId);
+  return ok(res, { installed: true, employee_id: employeeId, has_areas: options.length > 0, options });
+});
+
 module.exports = {
+  employeeAreas, // NEW (Package W)
   listPlans,
   createPlan,
   getPlan,

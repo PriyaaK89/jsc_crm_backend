@@ -1054,6 +1054,8 @@ exports.updateBeat = wrap(async (req, res) => {
     ? ((await areaModel.hasAreaV2()) ? areaContextOfRows(currentRows) : { legacyTehsilIds: currentRows.map((a) => a.tehsil_id), standardRows: [] })
     : areaContextOf(resolved);
   const base = areaText(areas, parseBeatBody(req.body));
+  // NEW (Package W): the forms no longer have Total KM - not sent = keep the saved value
+  if (req.body.total_km === undefined) base.totalKm = Number(beat.total_km) || 0;
   // NEW (Package V): a self-service beat keeps at least one area
   if (self && !areas.length) {
     throw new HttpError(400, "Keep at least one of the employee's assigned areas", { code: "SELF_BEAT_NEEDS_AREA" });

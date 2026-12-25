@@ -118,6 +118,7 @@ router.post("/target-revision-requests/:requestId/decide", activeUser, sheets.de
 router.post("/target-revision-requests/:requestId/cancel", activeUser, sheets.cancelRevisionRequest);
 
 // ---------- plans ----------
+router.get("/employee-areas", canView, plans.employeeAreas); // NEW (Package W): assigned areas for the plan form
 router.get("/plans", canView, plans.listPlans);
 router.post("/plans", canCreate, plans.createPlan);
 router.get("/plans/:id", canView, plans.getPlan);

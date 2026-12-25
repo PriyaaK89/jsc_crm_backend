@@ -256,8 +256,10 @@ const findOtherMasterBeat = async (customerId, excludeBeatId, runner = db, assig
 const REQUEST_SELECT = `
   SELECT r.id, r.user_id, r.beat_id, r.customer_id, r.approver_id, r.remarks,
          r.status, r.decision_remark, r.decided_by, r.request_date,
-         DATE_FORMAT(r.created_at, '%Y-%m-%d %H:%i:%s') AS created_at,
-         DATE_FORMAT(r.decided_at, '%Y-%m-%d %H:%i:%s') AS decided_at,
+         -- CHANGED (Package X): shown in IST (the server stores in its own time zone, UTC on live),
+         -- the same conversion visits use
+         DATE_FORMAT(CONVERT_TZ(r.created_at, @@session.time_zone, '+05:30'), '%Y-%m-%d %H:%i:%s') AS created_at,
+         DATE_FORMAT(CONVERT_TZ(r.decided_at, @@session.time_zone, '+05:30'), '%Y-%m-%d %H:%i:%s') AS decided_at,
          u.name AS user_name, jr.name AS job_role,
          b.name AS beat_name,
          ${PARTY_NAME} AS party_name, c.type AS party_type,

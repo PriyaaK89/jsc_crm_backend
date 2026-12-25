@@ -7,6 +7,8 @@ const { getHierarchyIds } = require("../controllers/rollingUser.controller");
 const { uploadFileToMinio, getPresignedUrl } = require("../utils/fileUpload");
 const userModal = require("../models/user.model")
 const Holiday = require("../models/companyHoliday.model");
+// NEW (Package X): on a declared non-Sunday holiday, attendance needs an approved permission request
+const { holidayAttendanceBlock } = require("./holidayAttendance.controller");
 const beatAttendance = require("./beatAttendance.controller");
 const { parsePoint, isTruthyFlag } = require("../utils/geo");
 const LeavePay = require("../services/leavePay"); // NEW — one paid leave day per month
@@ -436,6 +438,10 @@ exports.markAttendance = async (req, res) => {
         return res.status(400).json({ message: "You are on approved leave today, so attendance cannot be marked." });
       }
       if (todayAttendance) { return res.status(400).json({ message: "Attendance already marked" }); }
+
+      // NEW (Package X): company holiday (not a Sunday) -> only with an approved request
+      const holidayBlock = await holidayAttendanceBlock(employee_id);
+      if (holidayBlock) { return res.status(holidayBlock.status).json(holidayBlock.body); }
 
       const loginTime = await userModal.getEmployeeLoginTime(employee_id);
 

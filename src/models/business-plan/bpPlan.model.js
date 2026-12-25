@@ -17,6 +17,8 @@ const num = (v) => Number(v) || 0;
 // bpTargets.model requires this file: load it lazily (no circular import at start-up)
 const targets = () => require("./bpTargets.model");
 const territories = () => require("./bpTerritory.model");
+// NEW (Package W): the plan's assigned area (business_plans.area_*, SQL BPA1)
+const planArea = () => require("./bpPlanArea.model");
 
 // statuses whose territory coverage is frozen (the snapshot taken at approval)
 const TERRITORY_FROZEN = ["ACTIVE", "CLOSED", "REJECTED"];
@@ -214,7 +216,8 @@ const listPlans = async (filters, { page = 1, limit = 20, sortBy = "created_at",
     w.params,
   );
   const total = num(countRows[0] && countRows[0].c);
-  return { items: rows.map(shapePlan), total, page: pg, limit: lim, totalPages: Math.max(Math.ceil(total / lim), 1) };
+  const items = await planArea().attach(rows.map(shapePlan)); // NEW (Package W)
+  return { items, total, page: pg, limit: lim, totalPages: Math.max(Math.ceil(total / lim), 1) };
 };
 
 // every matching plan (analytics); capped for safety
@@ -224,12 +227,14 @@ const listAllPlans = async (filters, cap = 2000) => {
     `${PLAN_SELECT} WHERE ${w.sql} ORDER BY p.start_date DESC, p.id DESC LIMIT ?`,
     [...w.params, cap],
   );
-  return rows.map(shapePlan);
+  return planArea().attach(rows.map(shapePlan)); // CHANGED (Package W): + assigned_area
 };
 
 const getPlan = async (id) => {
   const [rows] = await db.query(`${PLAN_SELECT} WHERE p.id = ? AND p.is_deleted = 0`, [id]);
-  return rows[0] ? shapePlan(rows[0]) : null;
+  if (!rows[0]) return null;
+  const [p] = await planArea().attach([shapePlan(rows[0])]); // CHANGED (Package W): + assigned_area
+  return p;
 };
 
 // lock the row and return its current status (inside a transaction)
@@ -288,6 +293,8 @@ const createPlan = async (data, userId, codePrefix) => {
           data.abs_booking_target || 0, data.abs_advance_target || 0,
         ],
       );
+      // NEW (Package W): the employee's assigned area (state already taken from it)
+      if (data.__area) await planArea().saveColumns(conn, res.insertId, data.__area);
       // territory coverage of the draft = the territory's latest version
       await territories().refreshPlanTerritory(conn, res.insertId);
       await addActivity(conn, {
@@ -318,20 +325,24 @@ const HEADER_FIELDS = [
 
 const updatePlanHeader = async (id, data, userId) => {
   const keys = HEADER_FIELDS.filter((k) => data[k] !== undefined);
-  if (!keys.length) return;
+  // NEW (Package W): data.__area = the assigned-area columns to write (null values clear them)
+  if (!keys.length && data.__area === undefined) return;
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
-    await conn.query(
-      `UPDATE business_plans SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`,
-      [...keys.map((k) => data[k]), id],
-    );
+    if (keys.length) {
+      await conn.query(
+        `UPDATE business_plans SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`,
+        [...keys.map((k) => data[k]), id],
+      );
+    }
+    if (data.__area !== undefined) await planArea().saveColumns(conn, id, data.__area);
     // the dates decide the season targets (D1)
     if (keys.includes("start_date") || keys.includes("end_date")) await targets().recalcTotals(conn, id);
     // open plans follow the territory's latest version; a revision keeps its approved coverage
     // while the territory is unchanged; frozen plans are never touched (bpTerritory.model)
     await territories().refreshPlanTerritory(conn, id);
-    await addActivity(conn, { planId: id, action: "PLAN_UPDATED", detail: keys.join(", "), userId });
+    await addActivity(conn, { planId: id, action: "PLAN_UPDATED", detail: [...keys, ...(data.__area !== undefined ? ["assigned area"] : [])].join(", "), userId });
     await conn.commit();
   } catch (err) {
     await conn.rollback();

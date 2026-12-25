@@ -78,7 +78,7 @@ exports.getLedgerTransactionsCount = async (ledgerId) => {
 // elsewhere), aging should ideally use that instead of this FIFO
 // approximation — let me know and I'll rewrite it against that table.
 // ==========================================
-exports.getAgingAnalysis = async (ledgerId, asOfDate = new Date()) => {
+exports.getAgingAnalysis = async (ledgerId, asOfDate = new Date(), opening = {}) => {
     const [txnRows] = await db.query(
         `
         SELECT entry_type, amount, transaction_date
@@ -91,60 +91,52 @@ exports.getAgingAnalysis = async (ledgerId, asOfDate = new Date()) => {
         [ledgerId, asOfDate]
     );
 
-    // FIFO queue of still-unpaid debit (Dr) entries
     const openDebits = [];
+    let advance = 0; // credit not yet used against any bill
+
+    const openingAmount = Number(opening.amount) || 0;
+    if (opening.type === "Cr") {
+        advance = openingAmount;
+    } else if (openingAmount > 0) {
+        openDebits.push({ amount: openingAmount, date: null }); // oldest due
+    }
 
     for (const row of txnRows) {
-        const amount = Number(row.amount);
+        let amount = Number(row.amount);
 
         if (row.entry_type === "Dr") {
-            openDebits.push({
-                amount,
-                date: row.transaction_date,
-            });
+            const used = Math.min(advance, amount);
+            advance -= used;
+            amount -= used;
+            if (amount > 0) openDebits.push({ amount, date: row.transaction_date });
         } else {
-            // Credit knocks off the oldest open debits first
-            let remainingCredit = amount;
-
-            while (remainingCredit > 0 && openDebits.length > 0) {
-                const oldest = openDebits[0];
-
-                if (oldest.amount <= remainingCredit) {
-                    remainingCredit -= oldest.amount;
-                    openDebits.shift();
-                } else {
-                    oldest.amount -= remainingCredit;
-                    remainingCredit = 0;
-                }
+            while (amount > 0 && openDebits.length > 0) {
+                const used = Math.min(openDebits[0].amount, amount);
+                openDebits[0].amount -= used;
+                amount -= used;
+                if (openDebits[0].amount <= 0) openDebits.shift();
             }
+            advance += amount;
         }
     }
 
-    const buckets = {
-        "0-30": 0,
-        "31-60": 0,
-        "61+": 0,
-    };
-
+    const buckets = { "0-30": 0, "31-60": 0, "61+": 0 };
     const MS_PER_DAY = 1000 * 60 * 60 * 24;
     const today = new Date(asOfDate);
 
     for (const debit of openDebits) {
-        const ageDays = Math.floor(
-            (today - new Date(debit.date)) / MS_PER_DAY
-        );
+        const ageDays = debit.date
+            ? Math.floor((today - new Date(debit.date)) / MS_PER_DAY)
+            : Infinity; // opening balance counts as 61+
 
-        if (ageDays <= 30) {
-            buckets["0-30"] += debit.amount;
-        } else if (ageDays <= 60) {
-            buckets["31-60"] += debit.amount;
-        } else {
-            buckets["61+"] += debit.amount;
-        }
+        if (ageDays <= 30) buckets["0-30"] += debit.amount;
+        else if (ageDays <= 60) buckets["31-60"] += debit.amount;
+        else buckets["61+"] += debit.amount;
     }
 
-    const totalOutstanding =
-        buckets["0-30"] + buckets["31-60"] + buckets["61+"];
+    const totalOutstanding = round2(
+        buckets["0-30"] + buckets["31-60"] + buckets["61+"]
+    );
 
     return { buckets, totalOutstanding };
 };
@@ -160,7 +152,11 @@ exports.getPartyLedgerSummary = async (ledgerId) => {
     if (!ledger) return null;
 
     const [agingResult, transactionsCount, figures] = await Promise.all([
-        exports.getAgingAnalysis(ledgerId),
+        // exports.getAgingAnalysis(ledgerId),
+        exports.getAgingAnalysis(ledgerId, new Date(), {
+    amount: ledger.opening_balance,
+    type: ledger.balance_type,
+}),
         exports.getLedgerTransactionsCount(ledgerId),
         exports.getPartyBalanceFigures(ledgerId), // NEW
     ]);

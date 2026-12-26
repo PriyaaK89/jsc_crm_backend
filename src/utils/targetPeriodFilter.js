@@ -124,4 +124,37 @@ const visitSummary = async (employeeIds, period, runner = db) => {
   };
 };
 
-module.exports = { DURATIONS, RANK, LABEL, parsePeriod, pickAssigned, spanOf, describe, visitSummary };
+/**
+ * NEW (Package Z): the filter periods that have a target running today for these employees,
+ * in filter order, e.g. ["MONTHLY", "YEARLY"]. Sales / Collection / New Distributor targets
+ * (employee_targets.duration_type) plus "MONTHLY" when a Monthly visit target is running
+ * (the Monthly filter shows it). Used by the APK filter to mark periods with / without a target.
+ */
+const assignedDurations = async (employeeIds, runner = db) => {
+  if (!Array.isArray(employeeIds) || !employeeIds.length) return [];
+  const [rows] = await runner.query(
+    `SELECT DISTINCT et.duration_type
+       FROM employee_targets et
+      WHERE et.user_id IN (?)
+        AND et.start_date <= CURDATE() AND et.end_date >= CURDATE()`,
+    [employeeIds],
+  );
+  const found = new Set(rows.map((r) => String(r.duration_type || "").toUpperCase()));
+  if (!found.has("MONTHLY")) {
+    const [visits] = await runner.query(
+      `SELECT a.id
+         FROM visit_target_assignments a
+         LEFT JOIN visit_target_templates t ON t.id = a.template_id
+        WHERE a.employee_id IN (?)
+          AND a.status = 'ACTIVE'
+          AND UPPER(t.frequency) = 'MONTHLY'
+          AND a.period_start <= CURDATE() AND a.period_end >= CURDATE()
+        LIMIT 1`,
+      [employeeIds],
+    );
+    if (visits.length) found.add("MONTHLY");
+  }
+  return DURATIONS.filter((d) => found.has(d));
+};
+
+module.exports = { DURATIONS, RANK, LABEL, parsePeriod, pickAssigned, spanOf, describe, visitSummary, assignedDurations };

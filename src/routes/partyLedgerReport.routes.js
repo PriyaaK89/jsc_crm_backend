@@ -12,6 +12,7 @@ const reportController = require("../controllers/partyLedgerReport.controller");
 const partyLedgerSummaryController = require("../controllers/partyLedgerSummary.controller")
 const dealerListController = require("../controllers/dealerList.controller");
 const dealerReminderController = require("../controllers/dealerReminder.controller");
+const agingReportController = require("../controllers/agingReport.controller"); // NEW (Package Z)
 
 router.get( "/get-party-ledger-report", auth, allowOwnLedgerOr("VIEW_FINANCIAL_REPORT"), reportController.getPartyLedgerReport );
 router.get("/get-party-ledger/summary", auth, allowOwnLedgerOr("VIEW_FINANCIAL_REPORT"), partyLedgerSummaryController.getPartyLedgerSummary);
@@ -30,5 +31,8 @@ router.post("/dealer-reminders", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW
 router.get("/dealer-reminders", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), allowOwnLedgerOr([]), dealerReminderController.listReminders);
 // only the creator (or Admin / Super Admin) can change a reminder, checked in the controller
 router.patch("/dealer-reminders/:id/status", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), dealerReminderController.updateStatus);
+
+// NEW (Package Z): APK Aging Report - same feature permission and party scope as Dealer List
+router.get("/aging-report", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), agingReportController.getAgingReport);
 
 module.exports = router;

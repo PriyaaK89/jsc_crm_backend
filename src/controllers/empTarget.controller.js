@@ -345,6 +345,8 @@ exports.getMyTargets = async (req, res) => {
     // NEW (Dec 2026): period shown + the visit target for the same filter (additive fields)
     if (duration_type && !period.error && !start_date && !end_date) {
       body.period = TP.describe(period, rows);
+      // NEW (Package Z): periods that have a target running today (APK marks the filter chips)
+      body.period.assigned_durations = await TP.assignedDurations([req.user.id]);
       body.visit = await TP.visitSummary([req.user.id], period);
     }
     return res.status(200).json(body);

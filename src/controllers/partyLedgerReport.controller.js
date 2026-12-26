@@ -29,6 +29,9 @@ exports.getPartyLedgerReport = async (req, res) => {
     page = Number(page);
     limit = Number(limit);
     const types = parseTypes(req.query.transaction_type); // NEW (Package X)
+    // NEW (Package Y): ?include_details=1 (statement export) adds the party's contact details and,
+    // per row, the voucher's item lines and narration. Without it the response is unchanged.
+    const includeDetails = ["1", "true", "yes"].includes(String(req.query.include_details || "").toLowerCase());
 
     // ==========================================
     // GET LEDGER DETAILS
@@ -119,6 +122,21 @@ exports.getPartyLedgerReport = async (req, res) => {
       );
 
     // ==========================================
+    // NEW (Package Y): STATEMENT DETAILS
+    // ==========================================
+
+    let party = null;
+    let dataRows = paginatedRows;
+    if (includeDetails) {
+      party = await reportModel.getPartyContact(ledger_id);
+      const { items, narrations } = await reportModel.getVoucherDetails(paginatedRows);
+      dataRows = paginatedRows.map((r) => {
+        const key = `${String(r.transaction_type || "").toUpperCase()}:${r.reference_id}`;
+        return { ...r, items: items[key] || [], narration: narrations[key] || null };
+      });
+    }
+
+    // ==========================================
     // CLOSING BALANCE
     // ==========================================
 
@@ -156,8 +174,9 @@ exports.getPartyLedgerReport = async (req, res) => {
         total_pages: Math.ceil( totalRecords / limit ),
       },
 
-      data: paginatedRows,
+      data: dataRows, // CHANGED (Package Y): = paginatedRows unless include_details=1
       ...(types.length ? { transaction_types: types } : {}), // NEW (Package X)
+      ...(includeDetails ? { party } : {}), // NEW (Package Y)
     });
 
   } catch (error) {

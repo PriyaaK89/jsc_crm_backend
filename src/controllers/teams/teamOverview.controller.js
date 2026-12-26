@@ -258,6 +258,8 @@ exports.getMemberDashboard = async (req, res) => {
       safeSummary(member.id),
       TP.visitSummary([member.id], period),
     ]);
+    // NEW (Package Z): the member's periods that have a target running today (filter chips)
+    const assignedDurations = await TP.assignedDurations([member.id]);
     const targets = period.mode === "ASSIGNED" ? TP.pickAssigned(targetRows) : targetRows;
 
     const m = toMember(member);
@@ -279,7 +281,7 @@ exports.getMemberDashboard = async (req, res) => {
         visits: visitCard(visit), // NEW (Dec 2026)
       },
       // NEW (Dec 2026): the period the cards show
-      target_period: TP.describe(period, targets),
+      target_period: { ...TP.describe(period, targets), assigned_durations: assignedDurations }, // CHANGED (Package Z): + assigned_durations
       today_plan: plan, // { planned, completed, pending }
       performance: perf && {
         score: perf.score,

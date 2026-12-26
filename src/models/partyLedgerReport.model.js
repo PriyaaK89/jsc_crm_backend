@@ -214,3 +214,107 @@ exports.getPartyLedgerReport = async ({
         limit
     };
 };
+
+// =====================================================================================
+// NEW (Package Y): details for the Tally-style statement (PDF / Excel export).
+// Read only. Used by the report only when ?include_details=1 is sent.
+// =====================================================================================
+
+// the party's contact details (address / mobile / firm) - null when none are saved
+exports.getPartyContact = async (ledgerId) => {
+    const [rows] = await db.query(
+        `SELECT lod.address, lod.contact, lod.firm_name
+           FROM ledger_other_details lod
+          WHERE lod.ledger_id = ?
+          ORDER BY lod.id ASC
+          LIMIT 1`,
+        [ledgerId]
+    );
+    return rows[0] || null;
+};
+
+// inventory lines of the vouchers (by voucher type), same columns the voucher screens read:
+//   SALES -> sales_items (billed qty), PURCHASE -> purchase_items (billed qty),
+//   CREDIT_NOTE -> credit_note_items (return qty), DEBIT_NOTE -> debit_note_items (return qty)
+const ITEM_SOURCES = {
+    SALES: { table: "sales_items", key: "sale_id", qty: "billed_qty" },
+    PURCHASE: { table: "purchase_items", key: "purchase_id", qty: "billed_qty" },
+    CREDIT_NOTE: { table: "credit_note_items", key: "credit_note_id", qty: "return_qty" },
+    DEBIT_NOTE: { table: "debit_note_items", key: "debit_note_id", qty: "return_qty" },
+};
+// voucher narration where the voucher table has one
+const NARRATION_SOURCES = {
+    PURCHASE: "purchases",
+    PAYMENT: "payments",
+    RECEIPT: "receipts",
+};
+const CHUNK = 500;
+const chunks = (ids) => {
+    const out = [];
+    for (let i = 0; i < ids.length; i += CHUNK) out.push(ids.slice(i, i + CHUNK));
+    return out;
+};
+
+// refs = [{ transaction_type, reference_id }]
+// -> { items: { "SALES:12": [line, ...] }, narrations: { "PAYMENT:5": "text" } }
+exports.getVoucherDetails = async (refs) => {
+    const byType = {};
+    for (const r of refs || []) {
+        const type = String(r.transaction_type || "").toUpperCase();
+        const id = Number(r.reference_id);
+        if (!id) continue;
+        (byType[type] = byType[type] || new Set()).add(id);
+    }
+
+    const items = {};
+    for (const [type, src] of Object.entries(ITEM_SOURCES)) {
+        const ids = [...(byType[type] || [])];
+        for (const part of chunks(ids)) {
+            const [rows] = await db.query(
+                `SELECT x.${src.key} AS voucher_id,
+                        x.id,
+                        st.item_name,
+                        x.batch_no,
+                        x.${src.qty} AS qty,
+                        u.symbol AS unit_name,
+                        x.rate,
+                        x.amount,
+                        x.total_amount
+                   FROM ${src.table} x
+                   LEFT JOIN stock_items st ON st.id = x.stock_item_id
+                   LEFT JOIN units u ON u.id = x.unit_id
+                  WHERE x.${src.key} IN (?)
+                  ORDER BY x.${src.key} ASC, x.id ASC`,
+                [part]
+            );
+            for (const row of rows) {
+                const k = `${type}:${row.voucher_id}`;
+                (items[k] = items[k] || []).push({
+                    item_name: row.item_name,
+                    batch_no: row.batch_no || null,
+                    qty: Number(row.qty || 0),
+                    unit: row.unit_name || "",
+                    rate: Number(row.rate || 0),
+                    amount: Number(row.amount || 0),
+                    total_amount: Number(row.total_amount || row.amount || 0),
+                });
+            }
+        }
+    }
+
+    const narrations = {};
+    for (const [type, table] of Object.entries(NARRATION_SOURCES)) {
+        const ids = [...(byType[type] || [])];
+        for (const part of chunks(ids)) {
+            const [rows] = await db.query(
+                `SELECT id, narration FROM ${table} WHERE id IN (?)`,
+                [part]
+            );
+            for (const row of rows) {
+                const text = String(row.narration || "").trim();
+                if (text) narrations[`${type}:${row.id}`] = text;
+            }
+        }
+    }
+    return { items, narrations };
+};

@@ -22,6 +22,13 @@ exports.createCreditNote = async (req, res) => {
       bill_references: JSON.parse(
         req.body.bill_references || "[]"
       ),
+      // CHANGED: original invoice is optional, store NULL when not selected
+      original_sale_id:
+        req.body.original_sale_id &&
+          req.body.original_sale_id !== "null"
+          ? Number(req.body.original_sale_id)
+          : null,
+
       assign_employee_id:
         req.body.assign_employee_id &&
           req.body.assign_employee_id !== "null"
@@ -34,6 +41,9 @@ exports.createCreditNote = async (req, res) => {
           ? Number(req.body.employee_under_id)
           : null,
     };
+
+    // CHANGED: bill adjustment is only possible against an invoice
+    if (!data.original_sale_id) data.bill_references = [];
 
     let bill_t_image = null;
 
@@ -73,34 +83,42 @@ exports.createCreditNote = async (req, res) => {
 
     /* RETURN QTY VALIDATION */
 
-    for (const item of data.items) {
-      const soldQty = await creditNoteModel.getSoldQtyByInvoice(
-        connection,
-        data.original_sale_id,
-        item.stock_item_id,
-        item.godown_id,
-        item.batch_no || null,
-      );
-
-      const alreadyReturnedQty = await creditNoteModel.getReturnedQtyByInvoice(
-        connection,
-        data.original_sale_id,
-        item.stock_item_id,
-        item.godown_id,
-        item.batch_no || null,
-      );
-
-      const availableToReturn = soldQty - alreadyReturnedQty;
-
-      if (Number(item.return_qty) > Number(availableToReturn)) {
-        throw new Error(
-          `Return Qty exceeds sold qty for Item ID ${item.stock_item_id}.
-            Sold Qty: ${soldQty},
-            Already Returned: ${alreadyReturnedQty},
-            Available To Return: ${availableToReturn},
-            Trying To Return: ${item.return_qty}`,
+    // CHANGED: compare with sold quantity only when an invoice is selected
+    if (data.original_sale_id) {
+      for (const item of data.items) {
+        const soldQty = await creditNoteModel.getSoldQtyByInvoice(
+          connection,
+          data.original_sale_id,
+          item.stock_item_id,
+          item.godown_id,
+          item.batch_no || null,
         );
+
+        const alreadyReturnedQty = await creditNoteModel.getReturnedQtyByInvoice(
+          connection,
+          data.original_sale_id,
+          item.stock_item_id,
+          item.godown_id,
+          item.batch_no || null,
+        );
+
+        const availableToReturn = soldQty - alreadyReturnedQty;
+
+        if (Number(item.return_qty) > Number(availableToReturn)) {
+          throw new Error(
+            `Return Qty exceeds sold qty for Item ID ${item.stock_item_id}.
+              Sold Qty: ${soldQty},
+              Already Returned: ${alreadyReturnedQty},
+              Available To Return: ${availableToReturn},
+              Trying To Return: ${item.return_qty}`,
+          );
+        }
       }
+    } else if (
+      !data.items.length ||
+      data.items.some((i) => !(Number(i.return_qty) > 0))
+    ) {
+      throw new Error("Please add items with a valid return quantity");
     }
 
     const creditNoteId = await creditNoteModel.createCreditNote(connection, {

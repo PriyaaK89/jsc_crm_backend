@@ -248,32 +248,9 @@ const VOUCHER_CONFIG = {
   },
 };
 
-exports.getPartyTransactionReport = async ({
-  transaction_type,
-  employee_id,
-  ledger_id,
-  voucher_no,
-  bill_id,
-  from_date,
-  to_date,
-  page = 1,
-  limit = 20,
-}) => {
-  const config = VOUCHER_CONFIG[transaction_type];
-
-  if (!config) {
-    return {
-      rows: [],
-      totalRecords: 0,
-      grandTotal: 0,
-      currentPage: Number(page),
-      totalPages: 0,
-    };
-  }
-
-  const offset = (page - 1) * limit;
-
-  // Hide vouchers cancelled from this report (is_cancelled in ledger_transactions)
+// WHERE clause and params for one voucher type
+const buildWhere = (type, config, f) => {
+  // Hide cancelled vouchers
   let where = `
     WHERE EXISTS (
       SELECT 1
@@ -283,70 +260,58 @@ exports.getPartyTransactionReport = async ({
         AND lt.is_cancelled = 0
     )
   `;
-  const params = [transaction_type];
+  const params = [type];
 
   if (config.hasStatus) {
     where += ` AND v.status = 'ACTIVE' `;
   }
 
-  if (ledger_id) {
+  if (f.ledger_id) {
     where += ` AND ${config.partyFilter} `;
-    const placeholders = config.partyFilter.match(/\?/g).length;
-    params.push(...Array(placeholders).fill(ledger_id));
+    const count = config.partyFilter.match(/\?/g).length;
+    params.push(...Array(count).fill(f.ledger_id));
   }
 
-  if (voucher_no) {
+  if (f.voucher_no) {
     where += ` AND v.voucher_no LIKE ? `;
-    params.push(`%${voucher_no}%`);
+    params.push(`%${f.voucher_no}%`);
   }
 
-  if (from_date) {
+  if (f.from_date) {
     where += ` AND v.${config.dateColumn} >= ? `;
-    params.push(from_date);
+    params.push(f.from_date);
   }
 
-  if (to_date) {
+  if (f.to_date) {
     where += ` AND v.${config.dateColumn} <= ? `;
-    params.push(to_date);
+    params.push(f.to_date);
   }
 
-  if (employee_id) {
+  if (f.employee_id) {
     where += ` AND v.employee_under_id = ? `;
-    params.push(employee_id);
+    params.push(f.employee_id);
   }
 
-  if (bill_id) {
+  if (f.bill_id) {
     if (config.billTable) {
       where += `
         AND EXISTS (
-          SELECT 1
-          FROM ${config.billTable} b
+          SELECT 1 FROM ${config.billTable} b
           WHERE b.${config.billKey} = v.id AND b.id = ?
         )
       `;
-      params.push(bill_id);
+      params.push(f.bill_id);
     } else {
       // Bill filter is only linked for Sales and Purchase
       where += ` AND 1 = 0 `;
     }
   }
 
-  const [summaryRows] = await db.query(
-    `
-    SELECT
-      COUNT(*) AS total,
-      COALESCE(SUM(v.${config.amountColumn}), 0) AS grandTotal
-    FROM ${config.table} v
-    ${where}
-    `,
-    params,
-  );
+  return { where, params };
+};
 
-  const totalRecords = Number(summaryRows[0]?.total || 0);
-  const grandTotal = Number(summaryRows[0]?.grandTotal || 0);
-
-  // Bill reference columns (Sales and Purchase only).
-  // Subqueries are used so that one voucher always stays one row.
+// Row query for one voucher type (same columns for every type, so UNION works)
+const buildSelect = (config, where) => {
   const billColumn = (expression) =>
     config.billTable
       ? `(SELECT ${expression} FROM ${config.billTable} b WHERE b.${config.billKey} = v.id)`
@@ -356,8 +321,7 @@ exports.getPartyTransactionReport = async ({
     ? `CASE WHEN COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) = 0 THEN 'Yes' ELSE 'No' END`
     : "'-'";
 
-  const [rows] = await db.query(
-    `
+  return `
     SELECT
       v.id,
       v.id AS reference_id,
@@ -377,13 +341,63 @@ exports.getPartyTransactionReport = async ({
     LEFT JOIN users u
       ON u.id = v.employee_under_id
     ${where}
-    ORDER BY
-      v.${config.dateColumn} DESC,
-      v.id DESC
-    LIMIT ?
-    OFFSET ?
-    `,
-    [transaction_type, ...params, Number(limit), Number(offset)],
+  `;
+};
+
+exports.getPartyTransactionReport = async ({
+  transaction_type,
+  page = 1,
+  limit = 20,
+  ...filters
+}) => {
+  const types =
+    transaction_type === "ALL"
+      ? Object.keys(VOUCHER_CONFIG)
+      : VOUCHER_CONFIG[transaction_type]
+        ? [transaction_type]
+        : [];
+
+  if (!types.length) {
+    return {
+      rows: [],
+      totalRecords: 0,
+      grandTotal: 0,
+      currentPage: Number(page),
+      totalPages: 0,
+    };
+  }
+
+  const parts = types.map((type) => {
+    const config = VOUCHER_CONFIG[type];
+    return { type, config, ...buildWhere(type, config, filters) };
+  });
+
+  const summaries = await Promise.all(
+    parts.map(async ({ config, where, params }) => {
+      const [result] = await db.query(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(v.${config.amountColumn}), 0) AS grandTotal
+         FROM ${config.table} v
+         ${where}`,
+        params,
+      );
+      return result[0];
+    }),
+  );
+
+  const totalRecords = summaries.reduce((sum, s) => sum + Number(s.total || 0), 0);
+  const grandTotal = summaries.reduce((sum, s) => sum + Number(s.grandTotal || 0), 0);
+
+  // Sorting and pagination apply to the combined result
+  const [rows] = await db.query(
+    `${parts.map((p) => buildSelect(p.config, p.where)).join(" UNION ALL ")}
+     ORDER BY bill_date DESC, id DESC, transaction_type
+     LIMIT ? OFFSET ?`,
+    [
+      ...parts.flatMap((p) => [p.type, ...p.params]),
+      Number(limit),
+      Number((page - 1) * limit),
+    ],
   );
 
   return {

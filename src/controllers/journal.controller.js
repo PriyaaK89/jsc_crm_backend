@@ -110,35 +110,58 @@ exports.createJournal = async (req, res) => {
                 entry
             );
 
-            if (entry.bill_references && entry.bill_references.length > 0) {
-                for (const bill of entry.bill_references) {
-                    await journalModel.insertJournalBillReference(
-                        connection,
-                        journalEntryId,
-                        entry.ledger_id,
-                        bill
-                    );
+           if (entry.bill_references && entry.bill_references.length > 0) {
+    for (const bill of entry.bill_references) {
 
-                    if (
-                        bill.reference_type === "AGST REF" ||
-                        bill.reference_type === "AGST REF"
-                    ) {
-                        if (bill.source === "PURCHASE") {
-                            await journalModel.updatePurchaseBillPendingAmount(
-                                connection,
-                                bill.reference_no,
-                                bill.amount
-                            );
-                        } else if (bill.source === "SALES") {
-                            await journalModel.updateSalesBillPendingAmount(
-                                connection,
-                                bill.reference_no,
-                                bill.amount
-                            );
-                        }
-                    }
-                }
+        // Normalize the old abbreviated value
+        const referenceType =
+            bill.reference_type === "AGST REF"
+                ? "AGAINST REF"
+                : bill.reference_type;
+
+        const allowedReferenceTypes = [
+            "NEW REF",
+            "AGAINST REF",
+            "ADVANCE",
+            "ON ACCOUNT"
+        ];
+
+        if (!allowedReferenceTypes.includes(referenceType)) {
+            throw new Error(
+                `Invalid journal reference type: ${bill.reference_type}`
+            );
+        }
+
+        const normalizedBill = {
+            ...bill,
+            reference_type: referenceType
+        };
+
+        await journalModel.insertJournalBillReference(
+            connection,
+            journalEntryId,
+            entry.ledger_id,
+            normalizedBill
+        );
+
+        if (referenceType === "AGAINST REF") {
+
+            if (bill.source === "PURCHASE") {
+                await journalModel.updatePurchaseBillPendingAmount(
+                    connection,
+                    bill.reference_no,
+                    bill.amount
+                );
+            } else if (bill.source === "SALES") {
+                await journalModel.updateSalesBillPendingAmount(
+                    connection,
+                    bill.reference_no,
+                    bill.amount
+                );
             }
+        }
+    }
+}
 
             await journalModel.insertLedgerTransaction(connection, {
                 transaction_type: "JOURNAL",

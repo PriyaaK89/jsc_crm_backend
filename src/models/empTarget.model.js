@@ -509,6 +509,7 @@ const buildAreaLabel = (r) =>
     .join(" / ");
 
 // for the edit screen / detail view
+// for the edit screen / detail view
 const getTargetAreasWithLabels = async (targetId) => {
   const [rows] = await db.query(
     `
@@ -516,7 +517,19 @@ const getTargetAreasWithLabels = async (targetId) => {
            s.state_name,
            d.district_name_english AS district_name,
            t.tehsil_name,
-           v.village_name
+           v.village_name,
+           (
+             SELECT ca.id
+             FROM employee_targets et
+             INNER JOIN employee_collection_areas ca ON ca.employee_id = et.user_id
+             WHERE et.id = a.employee_target_id
+               AND ca.is_active = 1
+               AND ca.state_id    <=> a.state_id
+               AND ca.district_id <=> a.district_id
+               AND ca.tehsil_id   <=> a.tehsil_id
+               AND ca.village_id  <=> a.village_id
+             LIMIT 1
+           ) AS assigned_area_id
     FROM employee_target_areas a
     LEFT JOIN geo_states s ON s.id = a.state_id
     LEFT JOIN geo_districts d ON d.id = a.district_id

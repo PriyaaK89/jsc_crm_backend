@@ -45,7 +45,10 @@ exports.getDealerList = async (req, res) => {
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
 
-    const result = await dealers.listDealers({ userIds: scope.userIds, search, page, limit });
+     const requested = String(req.query.balance_type || "").toLowerCase();
+    const balanceType = ["debit", "credit"].includes(requested) ? requested : "";
+
+    const result = await dealers.listDealers({ userIds: scope.userIds, search, balanceType, page, limit });
     const me = Number(req.user.id);
 
     return res.status(200).json({

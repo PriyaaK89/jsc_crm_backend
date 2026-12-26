@@ -128,7 +128,8 @@ const coord = (v, max) => {
  * @param {{ userIds: number[]|null, search?: string, page?: number, limit?: number }} f
  * @returns {{ items, summary, pagination }}
  */
-const listDealers = async ({ userIds, search = "", page = 1, limit = 20 }) => {
+
+  const listDealers = async ({ userIds, search = "", balanceType = "", page = 1, limit = 20 }) => {
   const lim = Math.min(Math.max(Number(limit) || 20, 1), MAX_LIMIT);
   const pg = Math.max(Number(page) || 1, 1);
   const w = buildWhere({ userIds, search: String(search || "").trim() });
@@ -138,6 +139,11 @@ const listDealers = async ({ userIds, search = "", page = 1, limit = 20 }) => {
     pagination: { page: pg, limit: lim, total: 0, total_pages: 1, has_more: false },
   };
   if (!w) return empty;
+
+    // applies to the list only, not to the summary tiles
+  let listWhere = w.sql;
+  if (balanceType === "debit") listWhere += ` AND ROUND(${BALANCE_SQL}, 2) > 0`;
+  if (balanceType === "credit") listWhere += ` AND ROUND(${BALANCE_SQL}, 2) < 0`;
 
   const [rows] = await db.query(
     `SELECT l.id, l.ledger_name, l.ledger_status, l.location, l.state, l.pincode, l.gst_no, l.credit_limit, l.employee_under,
@@ -162,7 +168,8 @@ const listDealers = async ({ userIds, search = "", page = 1, limit = 20 }) => {
               ORDER BY v.id DESC LIMIT 1) AS last_visit_lng,
             ${BALANCE_SQL} AS balance
      ${FROM_SQL}
-     WHERE ${w.sql}
+    
+          WHERE ${listWhere}
      ORDER BY l.ledger_name ASC, l.id ASC
      LIMIT ? OFFSET ?`,
     [...w.params, lim, (pg - 1) * lim],
@@ -171,6 +178,8 @@ const listDealers = async ({ userIds, search = "", page = 1, limit = 20 }) => {
   // summary of the whole filtered set (all pages)
   const [[s]] = await db.query(
     `SELECT COUNT(*) AS total_dealers,
+            COALESCE(SUM(CASE WHEN ROUND(x.balance, 2) > 0 THEN 1 ELSE 0 END), 0) AS debit_count,
+            COALESCE(SUM(CASE WHEN ROUND(x.balance, 2) < 0 THEN 1 ELSE 0 END), 0) AS credit_count,
             COALESCE(SUM(CASE WHEN x.balance > 0 THEN x.balance ELSE 0 END), 0) AS total_debit,
             COALESCE(SUM(CASE WHEN x.balance < 0 THEN -x.balance ELSE 0 END), 0) AS total_credit
      FROM (
@@ -181,14 +190,18 @@ const listDealers = async ({ userIds, search = "", page = 1, limit = 20 }) => {
     w.params,
   );
 
-  const total = num(s && s.total_dealers);
+  const total = num(
+    balanceType === "debit" ? s.debit_count
+      : balanceType === "credit" ? s.credit_count
+        : s.total_dealers,
+  );
   const totalPages = Math.max(Math.ceil(total / lim), 1);
-  const totalDebit = round2(s && s.total_debit);
-  const totalCredit = round2(s && s.total_credit);
+  const totalDebit = round2(s.total_debit);
+  const totalCredit = round2(s.total_credit);
   return {
     items: rows.map(shapeDealer),
     summary: {
-      total_dealers: total,
+      total_dealers: num(s.total_dealers),
       total_debit: totalDebit,
       total_credit: totalCredit,
       net_balance: round2(totalDebit - totalCredit),

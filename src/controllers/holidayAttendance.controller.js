@@ -16,11 +16,19 @@
 //   PATCH /holiday-attendance-requests/:id/reject    APPROVE_HOLIDAY_ATTENDANCE  { reason } (required)
 //
 // Notifications (beat_notifications, category HOL, the same bell the CRM and APK already read):
-//   HOL_ATT_SUBMITTED  -> approvers (to decide)
-//   HOL_ATT_INFO       -> the employee's reporting manager, for information only (he decides only
-//                         when he also holds APPROVE_HOLIDAY_ATTENDANCE; then he gets SUBMITTED instead)
+//   CHANGED (Dec 2026), like the Leave workflow:
+//   HOL_ATT_SUBMITTED  -> the employee's DIRECT reporting manager (he may approve / reject his
+//                         team's requests), and - one each, the manager excluded - every Admin,
+//                         Super Admin and APPROVE_HOLIDAY_ATTENDANCE holder
 //   HOL_ATT_APPROVED / HOL_ATT_REJECTED -> the employee
+//   (HOL_ATT_INFO is no longer sent; old ones stay readable)
+// Who decides: Admin / Super Admin / APPROVE_HOLIDAY_ATTENDANCE (every request) or the employee's
+// direct reporting manager (his team's requests). Nobody decides his own request. The first
+// decision wins; everybody's "please decide" notification is then cleared.
 // Approval writes no attendance: it only allows the employee to mark attendance on that date.
+// CHANGED (Sunday approval, Dec 2026): every Sunday also needs an approved request (the model
+// returns a Sunday that is not in the Holiday Calendar as a holiday named "Sunday").
+// Working days and festival holidays are unchanged.
 const db = require("../config/db");
 const HA = require("../models/holidayAttendance.model");
 const Permission = require("../models/permission.model");
@@ -56,13 +64,21 @@ const bad = (res, status, message, extra = {}) => res.status(status).json({ succ
 const notInstalled = (res) =>
   bad(res, 409, "Holiday attendance requests are not installed yet. Please run SQL X1 first.", { code: "NOT_INSTALLED" });
 
+// CHANGED (Dec 2026): + reporting managers. teamOnly = sees / decides only his direct reports
 const accessOf = async (userId) => {
   const access = await Permission.getUserAccess(userId);
-  if (!access || !access.isActive) return { canView: false, canApprove: false };
-  const canApprove = !!access.isAdmin || access.codes.has(APPROVE_CODE);
-  const canView = canApprove || VIEW_CODES.some((c) => access.codes.has(c));
-  return { canView, canApprove };
+  if (!access || !access.isActive) return { canView: false, canApprove: false, teamOnly: false, isManager: false };
+  const canApproveAll = !!access.isAdmin || access.codes.has(APPROVE_CODE);
+  const canViewAll = canApproveAll || VIEW_CODES.some((c) => access.codes.has(c));
+  const isManager = (await HA.countDirectReports(userId)) > 0;
+  if (canViewAll) return { canView: true, canApprove: canApproveAll || isManager, canApproveAll, teamOnly: false, isManager };
+  return { canView: isManager, canApprove: isManager, canApproveAll: false, teamOnly: isManager, isManager };
 };
+
+// may this user decide this request? (the request row has reporting_manager_id)
+const canDecideRow = (a, row, me) =>
+  Number(row.employee_id) !== me &&
+  (a.canApproveAll || (a.isManager && Number(row.reporting_manager_id) === me));
 
 // --------------------------------------------------------------- employee ----
 exports.listHolidays = async (req, res) => {
@@ -83,6 +99,7 @@ exports.listHolidays = async (req, res) => {
           const r = byDate.get(h.d);
           return {
             holiday_id: h.id,
+            is_sunday: Boolean(h.is_sunday), // NEW (Sunday approval)
             holiday_date: h.d,
             holiday_name: h.holiday_name,
             request: r ? { id: r.id, status: r.status, reason: r.reason, decision_remark: r.decision_remark } : null,
@@ -116,7 +133,7 @@ exports.createRequest = async (req, res) => {
     const holiday = await HA.getHoliday(date, conn);
     if (!holiday) {
       await conn.rollback();
-      return bad(res, 400, `${fmt(date)} is not a declared company holiday`, { code: "NOT_A_HOLIDAY" });
+      return bad(res, 400, `${fmt(date)} is not a Sunday or a declared company holiday`, { code: "NOT_A_HOLIDAY" });
     }
     const live = await HA.findLive(me, date, conn);
     if (live) {
@@ -129,23 +146,26 @@ exports.createRequest = async (req, res) => {
     const id = await HA.insertRequest(conn, { employeeId: me, holidayDate: date, holidayName: holiday.holiday_name, reason });
 
     const who = (employee && employee.name) || "An employee";
-    const approvers = await HA.getApproverIds(conn, me);
+    // CHANGED (Dec 2026): the direct reporting manager decides too; he gets the approval
+    // notification, the other approvers (Admin / Super Admin / APPROVE_HOLIDAY_ATTENDANCE)
+    // get theirs - one notification per person, the manager not repeated
+    const managerId = employee && employee.reporting_under && Number(employee.manager_active) === 1
+      ? Number(employee.reporting_under) : null;
+    if (managerId && managerId !== me) {
+      await notify(conn, [managerId], {
+        type: "HOL_ATT_SUBMITTED",
+        requestId: id,
+        title: `Holiday attendance request from ${who} (your team)`,
+        message: `${who} asks to work on ${fmt(date)} (${holiday.holiday_name}). Please approve or reject. Reason: ${reason}`,
+      });
+    }
+    const approvers = (await HA.getApproverIds(conn, me)).filter((uid) => uid !== managerId);
     await notify(conn, approvers, {
       type: "HOL_ATT_SUBMITTED",
       requestId: id,
       title: `Holiday attendance request from ${who}`,
       message: `${who} asks to work on ${fmt(date)} (${holiday.holiday_name}). Reason: ${reason}`,
     });
-    // the reporting manager is informed; he only decides if he is also an approver
-    const managerId = employee && employee.reporting_under ? Number(employee.reporting_under) : null;
-    if (managerId && Number(employee.manager_active) === 1 && !approvers.includes(managerId)) {
-      await notify(conn, [managerId], {
-        type: "HOL_ATT_INFO",
-        requestId: id,
-        title: `For information: ${who} asked to work on a holiday`,
-        message: `${who} asked to work on ${fmt(date)} (${holiday.holiday_name}). HR will approve or reject it. Reason: ${reason}`,
-      });
-    }
     await conn.commit();
     committed = true;
     return res.status(201).json({ success: true, message: "Request sent for approval", data: await HA.getById(id) });
@@ -208,7 +228,8 @@ exports.access = async (req, res) => {
         installed,
         can_view: a.canView,
         can_approve: a.canApprove,
-        pending: installed && a.canView ? await HA.countPending() : 0,
+        pending: installed && a.canView ? await HA.countPending(a.teamOnly ? Number(req.user.id) : null) : 0,
+        team_only: a.teamOnly, // NEW (Dec 2026): a reporting manager sees only his team
       },
     });
   } catch (err) {
@@ -226,10 +247,15 @@ exports.listRequests = async (req, res) => {
     const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
     const status = String(req.query.status || "").trim().toUpperCase();
     const search = String(req.query.search || "").trim().slice(0, 100);
-    const out = await HA.list({ status, search, page, limit });
+    const me = Number(req.user.id);
+    const out = await HA.list({ status, search, page, limit, managerOf: a.teamOnly ? me : null });
     return res.json({
       success: true,
-      data: { items: out.rows, total: out.total, page, limit, can_approve: a.canApprove },
+      data: {
+        // NEW (Dec 2026): can_approve per request (a manager decides only his team's requests)
+        items: out.rows.map((r) => ({ ...r, can_approve: canDecideRow(a, r, me) })),
+        total: out.total, page, limit, can_approve: a.canApprove, team_only: a.teamOnly,
+      },
     });
   } catch (err) {
     console.error("List holiday attendance requests error:", err);
@@ -246,8 +272,9 @@ exports.getRequest = async (req, res) => {
     if (!row) return bad(res, 404, "Request not found");
     const me = Number(req.user.id);
     const a = await accessOf(me);
-    if (Number(row.employee_id) !== me && !a.canView) return bad(res, 403, "You do not have permission to perform this action");
-    return res.json({ success: true, data: { ...row, can_approve: a.canApprove && Number(row.employee_id) !== me } });
+    const mayView = a.canView && (!a.teamOnly || Number(row.reporting_manager_id) === me);
+    if (Number(row.employee_id) !== me && !mayView) return bad(res, 403, "You do not have permission to perform this action");
+    return res.json({ success: true, data: { ...row, can_approve: canDecideRow(a, row, me) } });
   } catch (err) {
     console.error("Get holiday attendance request error:", err);
     return bad(res, 500, "Could not load the request");
@@ -273,6 +300,7 @@ const decideRequest = (status) => async (req, res) => {
 
   const a = await accessOf(me);
   if (!a.canApprove) return bad(res, 403, "You do not have permission to perform this action");
+  // CHANGED (Dec 2026): a reporting manager (without the permission) decides only his team's requests
 
   const conn = await db.getConnection();
   let committed = false;
@@ -286,6 +314,10 @@ const decideRequest = (status) => async (req, res) => {
     if (Number(row.employee_id) === me) {
       await conn.rollback();
       return bad(res, 403, "You cannot decide your own request", { code: "OWN_REQUEST" });
+    }
+    if (!canDecideRow(a, row, me)) {
+      await conn.rollback();
+      return bad(res, 403, "Only the employee's reporting manager or an authorised approver can decide this request", { code: "NOT_YOUR_TEAM" });
     }
     if (row.status !== "PENDING") {
       await conn.rollback();
@@ -347,9 +379,14 @@ exports.holidayAttendanceBlock = async (employeeId) => {
       body: {
         success: false,
         code: "HOLIDAY_PERMISSION_REQUIRED",
-        message: live
-          ? `Today is a company holiday (${holiday.holiday_name}). Your request to work today is waiting for approval.`
-          : `Today is a company holiday (${holiday.holiday_name}). Please request permission to work today first.`,
+        message: holiday.is_sunday
+          ? (live
+            ? "Today is Sunday. Your request to work today is waiting for approval."
+            : "Today is Sunday. Please request permission to work today first.")
+          : live
+            ? `Today is a company holiday (${holiday.holiday_name}). Your request to work today is waiting for approval.`
+            : `Today is a company holiday (${holiday.holiday_name}). Please request permission to work today first.`,
+        is_sunday: Boolean(holiday.is_sunday), // NEW (Sunday approval)
         holiday_date: today,
         holiday_name: holiday.holiday_name,
         request_status: live ? live.status : null,

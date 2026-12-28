@@ -26,13 +26,25 @@ const installed = async () => {
 
 // ------------------------------------------------------------------ holidays
 // the declared holiday of a date (null = no holiday)
+// NEW (Sunday approval, Dec 2026): every Sunday needs the same permission as a holiday.
+// A Sunday that is not in the Holiday Calendar is returned as { id: null, holiday_name: "Sunday" };
+// a festival declared on a Sunday keeps its own name. Used ONLY by the holiday-attendance workflow.
+const SUNDAY_NAME = "Sunday";
+const SUNDAYS_AHEAD_DAYS = 35; // upcoming Sundays offered in the APK list (about 5)
+const isSunday = (ymd) => {
+  const [y, m, d] = String(ymd).slice(0, 10).split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 0;
+};
+const sundayRow = (ymd) => ({ id: null, d: String(ymd).slice(0, 10), holiday_name: SUNDAY_NAME, is_sunday: true });
+
 const getHoliday = async (ymd, runner = db) => {
   const [rows] = await runner.query(
     `SELECT id, DATE_FORMAT(holiday_date, '%Y-%m-%d') AS d, holiday_name
        FROM company_holidays WHERE holiday_date = ? ORDER BY id LIMIT 1`,
     [ymd],
   );
-  return rows[0] || null;
+  if (rows[0]) return rows[0];
+  return isSunday(ymd) ? sundayRow(ymd) : null; // NEW (Sunday approval)
 };
 
 // every declared holiday from..to (CHANGED 25 Dec: Sunday festivals included; the name is kept)
@@ -44,7 +56,16 @@ const listWorkdayHolidays = async (from, to) => {
       ORDER BY holiday_date, id`,
     [from, to],
   );
-  return rows;
+  // NEW (Sunday approval): upcoming Sundays without a declared holiday, for the next ~5 weeks
+  const declared = new Set(rows.map((r) => r.d));
+  const [y, m, d] = String(from).slice(0, 10).split("-").map(Number);
+  const out = [...rows];
+  for (let i = 0; i <= SUNDAYS_AHEAD_DAYS; i += 1) {
+    const day = new Date(Date.UTC(y, m - 1, d + i)).toISOString().slice(0, 10);
+    if (day > String(to).slice(0, 10)) break;
+    if (isSunday(day) && !declared.has(day)) out.push(sundayRow(day));
+  }
+  return out.sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : 0));
 };
 
 // ------------------------------------------------------------------ requests
@@ -115,9 +136,15 @@ const listMine = async (employeeId, { limit = 50 } = {}) => {
 };
 
 // approver / viewer list (every employee: the approvers are company-wide, like leave)
-const list = async ({ status = "", search = "", page = 1, limit = 20 }) => {
+// CHANGED (Dec 2026): managerOf = a reporting manager without the approve / view permission
+// sees only the requests of his DIRECT reports (users.reporting_under = managerOf)
+const list = async ({ status = "", search = "", page = 1, limit = 20, managerOf = null }) => {
   const where = [];
   const params = [];
+  if (managerOf) {
+    where.push("e.reporting_under = ?");
+    params.push(managerOf);
+  }
   if (["PENDING", "APPROVED", "REJECTED", "CANCELLED"].includes(status)) {
     where.push("r.status = ?");
     params.push(status);
@@ -140,8 +167,23 @@ const list = async ({ status = "", search = "", page = 1, limit = 20 }) => {
   return { rows, total: Number(cnt.n) || 0 };
 };
 
-const countPending = async () => {
-  const [[r]] = await db.query("SELECT COUNT(*) AS n FROM holiday_attendance_requests WHERE status = 'PENDING'");
+const countPending = async (managerOf = null) => {
+  const [[r]] = managerOf
+    ? await db.query(
+      `SELECT COUNT(*) AS n FROM holiday_attendance_requests r JOIN users e ON e.id = r.employee_id
+        WHERE r.status = 'PENDING' AND e.reporting_under = ?`,
+      [managerOf],
+    )
+    : await db.query("SELECT COUNT(*) AS n FROM holiday_attendance_requests WHERE status = 'PENDING'");
+  return Number(r.n) || 0;
+};
+
+// NEW (Dec 2026): number of active direct reports (a user with reports is a reporting manager)
+const countDirectReports = async (managerId) => {
+  const [[r]] = await db.query(
+    "SELECT COUNT(*) AS n FROM users WHERE reporting_under = ? AND is_active = 1",
+    [managerId],
+  );
   return Number(r.n) || 0;
 };
 
@@ -186,6 +228,7 @@ module.exports = {
   installed,
   getHoliday,
   listWorkdayHolidays,
+  isSunday, // NEW (Sunday approval)
   getById,
   findLive,
   insertRequest,
@@ -196,5 +239,6 @@ module.exports = {
   countPending,
   getApproverIds,
   getEmployee,
+  countDirectReports, // NEW (Dec 2026)
   hasApproved,
 };

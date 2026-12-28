@@ -13,9 +13,11 @@ router.get("/holiday-attendance-requests/access", auth, c.access);
 router.patch("/holiday-attendance-requests/:id/cancel", auth, c.cancelRequest);
 
 // approver (Admin / Super Admin pass automatically)
-router.get("/holiday-attendance-requests", auth, checkAnyPermission(["VIEW_HOLIDAY_ATTENDANCE", "APPROVE_HOLIDAY_ATTENDANCE"]), c.listRequests);
+// CHANGED (Dec 2026): reporting managers may also list / decide their team's requests, so the
+// permission is checked in the controller (permission holders: every request; managers: their team)
+router.get("/holiday-attendance-requests", auth, c.listRequests);
 router.get("/holiday-attendance-requests/:id", auth, c.getRequest); // own request, or a viewer (checked in the controller)
-router.patch("/holiday-attendance-requests/:id/approve", auth, checkPermission("APPROVE_HOLIDAY_ATTENDANCE"), c.approveRequest);
-router.patch("/holiday-attendance-requests/:id/reject", auth, checkPermission("APPROVE_HOLIDAY_ATTENDANCE"), c.rejectRequest);
+router.patch("/holiday-attendance-requests/:id/approve", auth, c.approveRequest);
+router.patch("/holiday-attendance-requests/:id/reject", auth, c.rejectRequest);
 
 module.exports = router;

@@ -103,17 +103,78 @@ const getCollectionAchievement = async ({ id, user_id, start_date, end_date }) =
   };
 };
 
-// ================= ACHIEVEMENT CALCULATION =================
-const calculateAchievement = async (target) => {
-  const { user_id, target_type, start_date, end_date } = target;
+// ================= NEW (Dec 2026): SALES RETURNS (credit notes) =================
+// Same rules as Incentives (models/incentive/incentiveSource.model.js, decisions B1 / B1a):
+//  - only ACTIVE credit notes (an APK / CRM credit note request counts once it is posted)
+//  - counted on the credit note's OWN date
+//  - employee: the credit note's assigned employee -> its employee-under -> the original
+//    invoice's assigned employee -> the invoice's employee-under
+//  - pre-tax: with categories, only returned items of those categories (item amount);
+//    without categories, the credit note subtotal
+const CN_EMPLOYEE = "COALESCE(cn.assign_employee_id, cn.employee_under_id, os.assign_employee_id, os.employee_under_id)";
 
+const getSaleReturns = async ({ user_id, start_date, end_date }, categoryIds) => {
+  let rows;
+  if (categoryIds.length) {
+    [rows] = await db.query(
+      `
+      SELECT COALESCE(SUM(ci.amount), 0) AS returned
+      FROM credit_notes cn
+      LEFT JOIN sales os ON os.id = cn.original_sale_id
+      INNER JOIN credit_note_items ci ON ci.credit_note_id = cn.id
+      INNER JOIN stock_items st ON st.id = ci.stock_item_id
+      WHERE cn.status = 'ACTIVE'
+        AND ${CN_EMPLOYEE} = ?
+        AND cn.credit_note_date >= ?
+        AND cn.credit_note_date < DATE_ADD(?, INTERVAL 1 DAY)
+        AND st.stock_category_id IN (?)
+      `,
+      [user_id, start_date, end_date, categoryIds]
+    );
+  } else {
+    [rows] = await db.query(
+      `
+      SELECT COALESCE(SUM(cn.subtotal), 0) AS returned
+      FROM credit_notes cn
+      LEFT JOIN sales os ON os.id = cn.original_sale_id
+      WHERE cn.status = 'ACTIVE'
+        AND ${CN_EMPLOYEE} = ?
+        AND cn.credit_note_date >= ?
+        AND cn.credit_note_date < DATE_ADD(?, INTERVAL 1 DAY)
+      `,
+      [user_id, start_date, end_date]
+    );
+  }
+  return Number(rows[0].returned) || 0;
+};
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+// SALE target: { gross (sales), returns (credit notes), net = gross - returns }
+// net can be below 0 in a period where returns are larger than sales (kept as is, so that the
+// months always add up to the whole period)
+const getSaleDetail = async (target) => {
   const categoryIds = target.category_ids
     ? String(target.category_ids).split(",").map(Number)
     : [];
+  const gross = await getGrossSales(target, categoryIds);
+  const returns = await getSaleReturns(target, categoryIds);
+  return { gross, returns, net: round2(gross - returns) };
+};
 
-  // ---------- SALE: subtotal (pre-tax), selected categories only ----------
-  if (target_type === "SALE") {
-    let rows;
+// ================= ACHIEVEMENT CALCULATION =================
+// CHANGED (Dec 2026): SALE = sales - sales returns (credit notes); see getSaleDetail
+const calculateAchievement = async (target) => {
+  if (target.target_type === "SALE") {
+    return (await getSaleDetail(target)).net;
+  }
+  return calculateOtherAchievement(target);
+};
+
+// sales (unchanged rule): subtotal (pre-tax), selected categories only
+const getGrossSales = async (target, categoryIds) => {
+  const { user_id, start_date, end_date } = target;
+  let rows;
 
     if (categoryIds.length) {
       [rows] = await db.query(
@@ -142,8 +203,12 @@ const calculateAchievement = async (target) => {
       );
     }
 
-    return Number(rows[0].achieved);
-  }
+  return Number(rows[0].achieved);
+};
+
+// COLLECTION / NEW_DISTRIBUTOR (unchanged)
+const calculateOtherAchievement = async (target) => {
+  const { user_id, target_type, start_date, end_date } = target;
 
   // ---------- COLLECTION: receipts total ----------
  if (target_type === "COLLECTION") {
@@ -187,6 +252,11 @@ const attachAchievement = async (row) => {
       collection_area_count: detail.areaCount,
       unmapped_amount: detail.unmapped
     };
+  } else if (row.target_type === "SALE") {
+    // NEW (Dec 2026): sales and returns shown separately; achieved = net
+    const sale = await getSaleDetail(row);
+    achieved = sale.net;
+    extra = { sale_gross_amount: sale.gross, sale_return_amount: sale.returns };
   } else {
     achieved = await calculateAchievement(row);
   }
@@ -544,6 +614,149 @@ const getTargetAreasWithLabels = async (targetId) => {
   return rows.map((r) => ({ ...r, label: buildAreaLabel(r) }));
 };
 
+// ================= NEW (Target Management, Dec 2026): monthly plan + carry forward =================
+// Adds fields to targets that already have their achievement (attachAchievement). Nothing that
+// exists is changed: target_amount / achieved_amount / pending_amount keep their meaning.
+//  multi-month (QUARTERLY / HALF_YEARLY / YEARLY): plan, current_month, carried_forward,
+//    effective_target, effective_pending, period_state, status (+ months when withMonths)
+//  MONTHLY: carried_forward from the employee's previous consecutive MONTHLY target of the
+//    same type, effective_target, effective_pending, period_state, status
+const CF = require("../utils/targetCarryForward");
+const monthsModel = require("./empTargetMonths.model");
+
+// today's date on the database server (same clock as CURDATE() in the queries above)
+const getToday = async () => {
+  const [[r]] = await db.query(`SELECT DATE_FORMAT(CURDATE(), '%Y-%m-%d') AS d`);
+  return String(r.d).slice(0, 10);
+};
+
+// achievement of a target for a part of its period (same rules as the whole period)
+const achievementFor = (row, start_date, end_date) =>
+  calculateAchievement({ ...row, start_date, end_date });
+
+// earlier consecutive MONTHLY targets of the same employee and type, oldest first (max 12)
+const getMonthlyChain = async (row) => {
+  const [rows] = await db.query(
+    `
+    SELECT et.id, et.user_id, et.target_type, et.duration_type,
+           DATE_FORMAT(et.start_date, '%Y-%m-%d') AS start_date,
+           DATE_FORMAT(et.end_date, '%Y-%m-%d') AS end_date,
+           et.target_amount,
+           (SELECT GROUP_CONCAT(etc.category_id) FROM employee_target_categories etc
+             WHERE etc.employee_target_id = et.id) AS category_ids
+    FROM employee_targets et
+    WHERE et.user_id = ? AND et.target_type = ? AND et.duration_type = 'MONTHLY'
+      AND et.id <> ? AND et.end_date < ?
+    ORDER BY et.end_date DESC, et.id DESC
+    LIMIT 24
+    `,
+    [row.user_id, row.target_type, row.id, row.start_date]
+  );
+  const chain = [];
+  let expectedEnd = CF.addDays(row.start_date, -1);
+  for (const r of rows) {
+    if (String(r.end_date).slice(0, 10) !== expectedEnd) {
+      if (String(r.end_date).slice(0, 10) < expectedEnd) break;
+      continue; // a second target ending the same day: the first one (latest id) is used
+    }
+    if (chain.length && chain[0].end_date === r.end_date) continue;
+    chain.unshift(r);
+    expectedEnd = CF.addDays(r.start_date, -1);
+    if (chain.length >= 12) break;
+  }
+  for (const c of chain) c.achieved_amount = await calculateAchievement(c);
+  return chain;
+};
+
+// month table of one multi-month target (row must have achieved_amount)
+const buildMonths = async (row, overrides, today) => {
+  const isCount = CF.isCountType(row.target_type);
+  const slices = CF.buildSlices(row.start_date, row.end_date, row.duration_type);
+  const plan = CF.buildPlan(slices, Number(row.target_amount), overrides, isCount);
+  const achieved = new Map();
+  const saleParts = new Map(); // NEW (Dec 2026): SALE month -> { gross, returns }
+  await Promise.all(
+    plan
+      .filter((p) => CF.periodState(p.start_date, p.end_date, today) !== "UPCOMING")
+      .map(async (p) => {
+        if (row.target_type === "SALE") {
+          const s = await getSaleDetail({ ...row, start_date: p.start_date, end_date: p.end_date });
+          saleParts.set(p.month_no, s);
+          achieved.set(p.month_no, s.net);
+        } else {
+          achieved.set(p.month_no, await achievementFor(row, p.start_date, p.end_date));
+        }
+      })
+  );
+  const computed = CF.computeMonths(plan, achieved, today, isCount);
+  if (row.target_type === "SALE") {
+    computed.months.forEach((m) => {
+      const s = saleParts.get(m.month_no);
+      m.sale_gross_amount = s ? s.gross : 0;
+      m.sale_return_amount = s ? s.returns : 0;
+    });
+  }
+  return computed;
+};
+
+// rows (with achievement) -> same rows + plan / carry fields
+const attachPlans = async (rows, { withMonths = false, today } = {}) => {
+  if (!rows || !rows.length) return rows || [];
+  const day = today || (await getToday());
+  const multi = rows.filter((r) => CF.isMultiMonth(r.duration_type));
+  const overrides = await monthsModel.getOverrides(multi.map((r) => r.id));
+
+  return Promise.all(rows.map(async (row) => {
+    if (CF.isMultiMonth(row.duration_type)) {
+      const computed = await buildMonths(row, overrides.get(Number(row.id)) || new Map(), day);
+      const extra = CF.planSummary(computed, row.target_amount, Number(row.achieved_amount) || 0,
+        day, row.start_date, row.end_date);
+      return withMonths ? { ...row, ...extra, months: computed.months } : { ...row, ...extra };
+    }
+    const chain = await getMonthlyChain(row);
+    const extra = CF.monthlySummary(row, CF.carryFromChain(chain, day), day);
+    return withMonths
+      ? { ...row, ...extra, previous_months: chain.map((c) => ({
+          id: c.id, start_date: c.start_date, end_date: c.end_date,
+          target_amount: Number(c.target_amount), achieved_amount: c.achieved_amount })) }
+      : { ...row, ...extra };
+  }));
+};
+
+// one target with its full month table (GET /employee-targets/:id/months)
+const getTargetMonths = async (id) => {
+  const target = await getEmployeeTargetById(id);
+  if (!target) return null;
+  const [withPlan] = await attachPlans([target], { withMonths: true });
+  return withPlan;
+};
+
+// a target's own row, for checks before saving month edits
+const getTargetCore = async (connection, id) => {
+  const [rows] = await connection.query(
+    `SELECT id, user_id, target_type, duration_type,
+            DATE_FORMAT(start_date, '%Y-%m-%d') AS start_date,
+            DATE_FORMAT(end_date, '%Y-%m-%d') AS end_date, target_amount
+       FROM employee_targets WHERE id = ?`,
+    [id]
+  );
+  return rows[0] || null;
+};
+
+// NEW: an identical target already exists (combined assignment: no double save)
+const findSameTarget = async (connection, { user_id, target_type, duration_type, start_date }) => {
+  const [rows] = await connection.query(
+    `SELECT id FROM employee_targets
+      WHERE user_id = ? AND target_type = ? AND duration_type = ? AND start_date = ?
+      LIMIT 1`,
+    [user_id, target_type, duration_type, start_date]
+  );
+  return rows[0] ? rows[0].id : null;
+};
+
 module.exports = { createEmployeeTarget, insertTargetCategories, getEmployeeTargets, 
   getEmployeeTargetById, updateEmployeeTarget, deleteTargetCategories, deleteEmployeeTarget,
-  calculateAchievement, getTargetsByFilters, countActiveAreas, getActiveAreasByIds, insertTargetAreas, deleteTargetAreas };
+  calculateAchievement, getTargetsByFilters, countActiveAreas, getActiveAreasByIds, insertTargetAreas, deleteTargetAreas,
+  // NEW (Target Management, Dec 2026)
+  getToday, attachPlans, getTargetMonths, getTargetCore, findSameTarget,
+  getSaleDetail };

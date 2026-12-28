@@ -30,6 +30,19 @@ const resolveScope = async (req) => {
   return { access, seesAll, userIds };
 };
 
+// NEW (Dec 2026)
+const positiveId = (v) => {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : null;
+};
+const istToday = () => {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date());
+  const get = (t) => parts.find((p) => p.type === t).value;
+  return `${get("year")}-${get("month")}-${get("day")}`;
+};
+
 const inactive = (res) =>
   res.status(403).json({
     success: false,
@@ -46,9 +59,15 @@ exports.getDealerList = async (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
 
      const requested = String(req.query.balance_type || "").toLowerCase();
-    const balanceType = ["debit", "credit"].includes(requested) ? requested : "";
+    // CHANGED (Dec 2026): + "overdue" (dealers with overdue bills, highest first)
+    const balanceType = ["debit", "credit", "overdue"].includes(requested) ? requested : "";
+    // NEW (Dec 2026): State / District filters (ledgers.state_id / district_id)
+    const stateId = positiveId(req.query.state_id);
+    const districtId = positiveId(req.query.district_id);
 
-    const result = await dealers.listDealers({ userIds: scope.userIds, search, balanceType, page, limit });
+    const result = await dealers.listDealers({
+      userIds: scope.userIds, search, balanceType, page, limit, stateId, districtId, today: istToday(),
+    });
     const me = Number(req.user.id);
 
     return res.status(200).json({
@@ -71,6 +90,20 @@ exports.getDealerList = async (req, res) => {
       message: "Failed to fetch dealer list",
       error: error.message,
     });
+  }
+};
+
+// NEW (Dec 2026): GET /dealer-list/filters?state_id=  -> State / District options (with counts)
+// of the dealers this user may see (same scope as the list)
+exports.getDealerFilters = async (req, res) => {
+  try {
+    const scope = await resolveScope(req);
+    if (!scope) return inactive(res);
+    const data = await dealers.listLocationFilters({ userIds: scope.userIds, stateId: positiveId(req.query.state_id) });
+    return res.status(200).json({ success: true, message: "Dealer filters fetched successfully", data });
+  } catch (error) {
+    console.error("getDealerFilters Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch dealer filters" });
   }
 };
 

@@ -20,6 +20,7 @@ router.get("/get-party-ledger/summary", auth, allowOwnLedgerOr("VIEW_FINANCIAL_R
 // Dealer List (APK): the server decides the scope (all dealers / own + team), see the controller.
 // Kept in this router so app.js does not change (this router is already mounted at the root).
 router.get("/dealer-list", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), dealerListController.getDealerList);
+router.get("/dealer-list/filters", auth, PM.requireFeature(APK.DEALER_LIST, ["VIEW_ALL_DISTRIBUTORS"]), dealerListController.getDealerFilters); // NEW (Dec 2026): State / District options
 
 // Dealer List three-dot menu
 // History: visits made to this dealer (own / team dealer, any dealer for VIEW_ALL_DISTRIBUTORS, admin)

@@ -25,10 +25,39 @@ const BALANCE_SQL = `
       WHERE lt.ledger_id = l.id AND lt.is_cancelled = 0
     ), 0)`;
 
-// filters: { userIds: [ids] | null (null = every dealer), search }
-const buildWhere = ({ userIds, search }) => {
+// NEW (Dec 2026): overdue of a dealer = pending sales bills past their due date, the SAME rule as
+// the Aging Report (models/agingReport.model.js): due = sale date + the party's credit days
+// (ledgers.default_credit_period), or sbr.due_date when the bill has no sale date; overdue when
+// the due date is before today (IST). today is made by the server (YYYY-MM-DD), never user input.
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const overdueSql = (today, what = "SUM(sbr.pending_amount)") => {
+  if (!DATE_RE.test(String(today))) throw new Error("bad date");
+  return `COALESCE((
+      SELECT ${what}
+      FROM sales_bill_references sbr
+      LEFT JOIN sales s ON s.id = sbr.sale_id
+      WHERE sbr.ledger_id = l.id
+        AND sbr.pending_amount > 0
+        AND sbr.status IN ('PENDING', 'PARTIAL')
+        AND (CASE WHEN s.sales_date IS NOT NULL
+                  THEN DATE_ADD(s.sales_date, INTERVAL IFNULL(l.default_credit_period,0) DAY)
+                  ELSE sbr.due_date END) < '${today}'
+    ), 0)`;
+};
+
+// filters: { userIds: [ids] | null (null = every dealer), search, stateId, districtId }
+// CHANGED (Dec 2026): + state / district of the ledger (ledgers.state_id / district_id)
+const buildWhere = ({ userIds, search, stateId, districtId }) => {
   const where = ["ag.group_name = ?"];
   const params = [DEBTOR_GROUP];
+  if (stateId) {
+    where.push("l.state_id = ?");
+    params.push(stateId);
+  }
+  if (districtId) {
+    where.push("l.district_id = ?");
+    params.push(districtId);
+  }
   if (userIds) {
     if (!userIds.length) return null;
     // primary employee or an additional employee is one of these users
@@ -115,6 +144,11 @@ const shapeDealer = (r) => {
     // null when the dealer was never visited with GPS. Find Location falls back to the address.
     latitude: coord(r.last_visit_lat, 90),
     longitude: coord(r.last_visit_lng, 180),
+    // NEW (Dec 2026)
+    overdue_amount: round2(r.overdue_amount),
+    overdue_bills: num(r.overdue_bills),
+    state_id: r.state_id || null,
+    district_id: r.district_id || null,
   };
 };
 
@@ -129,13 +163,16 @@ const coord = (v, max) => {
  * @returns {{ items, summary, pagination }}
  */
 
-  const listDealers = async ({ userIds, search = "", balanceType = "", page = 1, limit = 20 }) => {
+  // CHANGED (Dec 2026): + balanceType "overdue" (highest overdue first), stateId, districtId, today
+  const listDealers = async ({ userIds, search = "", balanceType = "", page = 1, limit = 20, stateId = null, districtId = null, today }) => {
   const lim = Math.min(Math.max(Number(limit) || 20, 1), MAX_LIMIT);
   const pg = Math.max(Number(page) || 1, 1);
-  const w = buildWhere({ userIds, search: String(search || "").trim() });
+  const w = buildWhere({ userIds, search: String(search || "").trim(), stateId, districtId });
+  const day = today || new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10); // IST
+  const OVERDUE = overdueSql(day);
   const empty = {
     items: [],
-    summary: { total_dealers: 0, total_debit: 0, total_credit: 0, net_balance: 0 },
+    summary: { total_dealers: 0, total_debit: 0, total_credit: 0, net_balance: 0, total_overdue: 0, overdue_count: 0 },
     pagination: { page: pg, limit: lim, total: 0, total_pages: 1, has_more: false },
   };
   if (!w) return empty;
@@ -144,9 +181,14 @@ const coord = (v, max) => {
   let listWhere = w.sql;
   if (balanceType === "debit") listWhere += ` AND ROUND(${BALANCE_SQL}, 2) > 0`;
   if (balanceType === "credit") listWhere += ` AND ROUND(${BALANCE_SQL}, 2) < 0`;
+  if (balanceType === "overdue") listWhere += ` AND ROUND(${OVERDUE}, 2) > 0`; // NEW (Dec 2026)
+  const orderBy = balanceType === "overdue" ? "overdue_amount DESC, l.ledger_name ASC, l.id ASC" : "l.ledger_name ASC, l.id ASC";
 
   const [rows] = await db.query(
     `SELECT l.id, l.ledger_name, l.ledger_status, l.location, l.state, l.pincode, l.gst_no, l.credit_limit, l.employee_under,
+            l.state_id, l.district_id,
+            ${OVERDUE} AS overdue_amount,
+            ${overdueSql(day, "COUNT(*)")} AS overdue_bills,
             u.name AS officer_name,
             (SELECT GROUP_CONCAT(lea2.user_id) FROM ${ASSIGN_TABLE} lea2
               WHERE lea2.ledger_id = l.id AND lea2.is_active = 1) AS additional_employee_ids,
@@ -170,7 +212,7 @@ const coord = (v, max) => {
      ${FROM_SQL}
     
           WHERE ${listWhere}
-     ORDER BY l.ledger_name ASC, l.id ASC
+     ORDER BY ${orderBy}
      LIMIT ? OFFSET ?`,
     [...w.params, lim, (pg - 1) * lim],
   );
@@ -181,9 +223,11 @@ const coord = (v, max) => {
             COALESCE(SUM(CASE WHEN ROUND(x.balance, 2) > 0 THEN 1 ELSE 0 END), 0) AS debit_count,
             COALESCE(SUM(CASE WHEN ROUND(x.balance, 2) < 0 THEN 1 ELSE 0 END), 0) AS credit_count,
             COALESCE(SUM(CASE WHEN x.balance > 0 THEN x.balance ELSE 0 END), 0) AS total_debit,
-            COALESCE(SUM(CASE WHEN x.balance < 0 THEN -x.balance ELSE 0 END), 0) AS total_credit
+            COALESCE(SUM(CASE WHEN x.balance < 0 THEN -x.balance ELSE 0 END), 0) AS total_credit,
+            COALESCE(SUM(CASE WHEN ROUND(x.overdue, 2) > 0 THEN 1 ELSE 0 END), 0) AS overdue_count,
+            COALESCE(SUM(x.overdue), 0) AS total_overdue
      FROM (
-       SELECT ${BALANCE_SQL} AS balance
+       SELECT ${BALANCE_SQL} AS balance, ${OVERDUE} AS overdue
        ${FROM_SQL}
        WHERE ${w.sql}
      ) x`,
@@ -193,7 +237,8 @@ const coord = (v, max) => {
   const total = num(
     balanceType === "debit" ? s.debit_count
       : balanceType === "credit" ? s.credit_count
-        : s.total_dealers,
+        : balanceType === "overdue" ? s.overdue_count
+          : s.total_dealers,
   );
   const totalPages = Math.max(Math.ceil(total / lim), 1);
   const totalDebit = round2(s.total_debit);
@@ -205,6 +250,8 @@ const coord = (v, max) => {
       total_debit: totalDebit,
       total_credit: totalCredit,
       net_balance: round2(totalDebit - totalCredit),
+      total_overdue: round2(s.total_overdue), // NEW (Dec 2026)
+      overdue_count: num(s.overdue_count),
     },
     pagination: { page: pg, limit: lim, total, total_pages: totalPages, has_more: pg < totalPages },
   };
@@ -297,4 +344,47 @@ const listDealerVisits = async ({ ledgerId, userIds, page = 1, limit = 20 }) => 
   };
 };
 
-module.exports = { DEBTOR_GROUP, listDealers, listDealerVisits, getLedgerOwner, _splitPhones: splitPhones };
+// NEW (Dec 2026): State / District filter options of the dealers the user may see (with counts).
+// districts are those of stateId (all districts when no state is chosen).
+const listLocationFilters = async ({ userIds, stateId = null }) => {
+  const w = buildWhere({ userIds, search: "" });
+  if (!w) return { states: [], districts: [], without_state: 0, without_district: 0, total: 0 };
+  const [states] = await db.query(
+    `SELECT l.state_id AS id, gs.state_name AS name, COUNT(*) AS count
+       ${FROM_SQL}
+       LEFT JOIN geo_states gs ON gs.id = l.state_id
+      WHERE ${w.sql} AND l.state_id IS NOT NULL
+      GROUP BY l.state_id, gs.state_name
+      ORDER BY gs.state_name ASC`,
+    w.params,
+  );
+  const dw = stateId ? `${w.sql} AND l.state_id = ?` : w.sql;
+  const dp = stateId ? [...w.params, stateId] : w.params;
+  const [districts] = await db.query(
+    `SELECT l.district_id AS id, gd.district_name_english AS name, l.state_id, COUNT(*) AS count
+       ${FROM_SQL}
+       LEFT JOIN geo_districts gd ON gd.id = l.district_id
+      WHERE ${dw} AND l.district_id IS NOT NULL
+      GROUP BY l.district_id, gd.district_name_english, l.state_id
+      ORDER BY gd.district_name_english ASC`,
+    dp,
+  );
+  const [[c]] = await db.query(
+    `SELECT COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN l.state_id IS NULL THEN 1 ELSE 0 END), 0) AS without_state,
+            COALESCE(SUM(CASE WHEN l.district_id IS NULL THEN 1 ELSE 0 END), 0) AS without_district
+       ${FROM_SQL}
+      WHERE ${w.sql}`,
+    w.params,
+  );
+  const shape = (r) => ({ id: Number(r.id), name: r.name || `#${r.id}`, count: num(r.count), ...(r.state_id ? { state_id: Number(r.state_id) } : {}) });
+  return {
+    states: states.map(shape),
+    districts: districts.map(shape),
+    without_state: num(c.without_state),
+    without_district: num(c.without_district),
+    total: num(c.total),
+  };
+};
+
+module.exports = { DEBTOR_GROUP, listDealers, listDealerVisits, getLedgerOwner, listLocationFilters, _splitPhones: splitPhones };

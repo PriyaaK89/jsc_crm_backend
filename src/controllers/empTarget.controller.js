@@ -6,6 +6,9 @@ const { getUserWithRole } = require("../models/rollingUser.model");
 const { getSubordinates } = require("./rollingUser.controller");
 // NEW (Dec 2026): APK target period filter (Monthly / Quarterly / Half-Yearly / Yearly / assigned)
 const TP = require("../utils/targetPeriodFilter");
+// NEW (Target Management, Dec 2026): month edits of multi-month targets + carry forward
+const monthsModel = require("../models/empTargetMonths.model");
+const CF = require("../utils/targetCarryForward");
 const TARGET_TYPES = ["SALE", "COLLECTION", "NEW_DISTRIBUTOR"];
 const DURATION_MONTHS = { MONTHLY: 1, QUARTERLY: 3, HALF_YEARLY: 6, YEARLY: 12 };
 const ADMIN_ROLES = ["SUPER_ADMIN", "ADMIN"];
@@ -193,7 +196,16 @@ exports.updateEmployeeTarget = async (req, res) => {
 
     const end_date = calculateEndDate(start_date, duration_type);
 
+    // NEW (Target Management): the months of the old period no longer apply when the start
+    // date or duration changes, so edited months go back to the equal split. A new amount
+    // alone keeps the edited months (unedited months follow the new amount).
+    const before = await empTargetModel.getTargetCore(connection, id);
+
     await connection.beginTransaction();
+
+    if (before && (before.start_date !== String(start_date).slice(0, 10) || before.duration_type !== duration_type)) {
+      await monthsModel.clearOverrides(connection, id);
+    }
 
     const affected = await empTargetModel.updateEmployeeTarget(connection, id, {
       user_id, role, target_type,
@@ -239,6 +251,7 @@ exports.deleteEmployeeTarget = async (req, res) => {
 
      await empTargetModel.deleteTargetCategories(connection, id);
     await empTargetModel.deleteTargetAreas(connection, id);
+    await monthsModel.clearOverrides(connection, id); // NEW (Target Management)
     await empTargetModel.deleteEmployeeTarget(connection, id);
 
     await connection.commit();
@@ -276,7 +289,19 @@ const toTargetItem = (t) => ({
    collection_scope: t.collection_scope,   // "ALL" | "AREAS" (collection targets only)
    collection_area_count: t.collection_area_count,
   unmapped_amount: t.unmapped_amount,
-  category_ids: t.category_ids ? String(t.category_ids).split(",").map(Number) : []
+  // NEW (Dec 2026): SALE targets — sales and sales returns (credit notes); achieved = net
+  ...(t.sale_gross_amount !== undefined ? { sale_gross_amount: t.sale_gross_amount, sale_return_amount: t.sale_return_amount } : {}),
+  category_ids: t.category_ids ? String(t.category_ids).split(",").map(Number) : [],
+  // NEW (Target Management, Dec 2026): only present when plans were attached (additive)
+  ...(t.status !== undefined ? {
+    carried_forward: t.carried_forward,
+    effective_target: t.effective_target,
+    effective_pending: t.effective_pending,
+    period_state: t.period_state,
+    status: t.status,
+    plan: t.plan || null,
+    current_month: t.current_month || null
+  } : {})
 });
 
 // One row per target_type + duration_type (e.g. SALE MONTHLY) -> used by the donut cards
@@ -334,6 +359,8 @@ exports.getMyTargets = async (req, res) => {
       endDate: end_date || undefined
     });
     if (assigned) rows = TP.pickAssigned(rows);
+    // NEW (Target Management): carry forward + this month of yearly targets (additive fields)
+    rows = await empTargetModel.attachPlans(rows);
 
     const targets = rows.map(toTargetItem);
 
@@ -372,7 +399,7 @@ exports.getTeamTargets = async (req, res) => {
 
           const userIds = await getHierarchyIds(req.user.id);
 
-    const rows = await empTargetModel.getTargetsByFilters({
+    let rows = await empTargetModel.getTargetsByFilters({
       userIds,
       userId: user_id ? Number(user_id) : undefined,
       level: level ? Number(level) : undefined,
@@ -381,6 +408,8 @@ exports.getTeamTargets = async (req, res) => {
       startDate: start_date || undefined,
       endDate: end_date || undefined
     });
+    // NEW (Target Management): ?with_plan=1 adds carry forward / month plan fields
+    if (String(req.query.with_plan) === "1") rows = await empTargetModel.attachPlans(rows);
 
     const userMap = new Map();
 
@@ -424,7 +453,7 @@ exports.getAllTargets = async (req, res) => {
       return res.status(400).json({ success: false, message: rangeError });
     }
 
-    const rows = await empTargetModel.getTargetsByFilters({
+    let rows = await empTargetModel.getTargetsByFilters({
       userIds: null, // admin: no restriction
       userId: user_id ? Number(user_id) : undefined,
       level: level ? Number(level) : undefined,
@@ -435,6 +464,8 @@ exports.getAllTargets = async (req, res) => {
       endDate: end_date || undefined,
       allPeriods: period === "all"
     });
+    // NEW (Target Management): ?with_plan=1 adds carry forward / month plan fields
+    if (String(req.query.with_plan) === "1") rows = await empTargetModel.attachPlans(rows);
 
     // flat list: one row per target, with employee info (table friendly)
     const data = rows.map((r) => ({
@@ -674,5 +705,190 @@ exports.getMyGroupSummary = async (req, res) => {
   } catch (error) {
     console.error("getMyGroupSummary error:", error);
     return res.status(500).json({ success: false, message: "Failed to fetch group summary" });
+  }
+};
+// =====================================================================================
+// NEW (Target Management, Dec 2026)
+// =====================================================================================
+
+// ================= COMBINED ASSIGN: Sale + Collection + New Distributor in one save =================
+// POST /assign-employee-targets-combined
+// { user_id, role, duration_type, start_date,
+//   targets: [ { target_type: "SALE", target_amount, categories: [..] },
+//              { target_type: "COLLECTION", target_amount, collection_area_ids: [..] },
+//              { target_type: "NEW_DISTRIBUTOR", target_amount } ] }   (1 to 3 entries)
+// Each entry becomes a normal employee_targets row (exactly like /assign-employee-target),
+// all in one transaction: either every target is saved or none.
+exports.createCombinedTargets = async (req, res) => {
+  const connection = await db.getConnection();
+  try {
+    const { user_id, role, duration_type, start_date } = req.body;
+    const list = Array.isArray(req.body.targets) ? req.body.targets : [];
+
+    if (!list.length) {
+      return res.status(400).json({ message: "Fill in at least one target (Sale, Collection or New Distributor)" });
+    }
+    const types = list.map((t) => t && t.target_type);
+    if (new Set(types).size !== types.length) {
+      return res.status(400).json({ message: "Each target type can be given only once" });
+    }
+
+    const day = String(start_date || "").slice(0, 10);
+    const prepared = [];
+    for (const item of list) {
+      const body = { ...item, user_id, role, duration_type, start_date };
+      const error = validateTargetBody(body);
+      if (error) return res.status(400).json({ message: `${item.target_type || "Target"}: ${error}`, target_type: item.target_type });
+      if (item.target_type === "NEW_DISTRIBUTOR" && !Number.isInteger(Number(item.target_amount))) {
+        return res.status(400).json({ message: "NEW_DISTRIBUTOR: Number of distributors must be a whole number", target_type: item.target_type });
+      }
+      const { rows: areaRows, error: areaError } = await resolveCollectionAreas(connection, body);
+      if (areaError) return res.status(400).json({ message: `${item.target_type}: ${areaError}`, target_type: item.target_type });
+      prepared.push({ body, areaRows });
+    }
+
+    // the same employee + type + duration + start date already has a target
+    const existing = [];
+    for (const p of prepared) {
+      const id = await empTargetModel.findSameTarget(connection, {
+        user_id, target_type: p.body.target_type, duration_type, start_date: day
+      });
+      if (id) existing.push(p.body.target_type);
+    }
+    if (existing.length) {
+      return res.status(409).json({
+        message: `Already assigned for this period: ${existing.map((t) => t.replace("_", " ")).join(", ")}. Edit the existing target instead.`,
+        existing_types: existing
+      });
+    }
+
+    const end_date = calculateEndDate(start_date, duration_type);
+    const created_by = req.user.id;
+    const created = [];
+
+    await connection.beginTransaction();
+    for (const { body, areaRows } of prepared) {
+      const id = await empTargetModel.createEmployeeTarget(connection, {
+        user_id, role, target_type: body.target_type, duration_type,
+        start_date: day, end_date, target_amount: body.target_amount, created_by
+      });
+      await empTargetModel.insertTargetCategories(connection, id, categoriesFor(body.target_type, body.categories));
+      await empTargetModel.insertTargetAreas(connection, id, areaRows);
+      created.push({ id, target_type: body.target_type });
+    }
+    await connection.commit();
+
+    return res.status(201).json({
+      message: `${created.length} target${created.length > 1 ? "s" : ""} assigned successfully`,
+      data: created
+    });
+  } catch (error) {
+    try { await connection.rollback(); } catch (_) { /* not in a transaction */ }
+    return res.status(500).json({ message: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+// ================= MONTHS OF A TARGET =================
+const sendMonths = (res, t) => res.status(200).json({
+  success: true,
+  data: {
+    ...toTargetItem(t),
+    user_id: t.user_id,
+    user_name: t.user_name,
+    role: t.role,
+    editable: CF.isMultiMonth(t.duration_type),
+    months: t.months || [],
+    previous_months: t.previous_months || []
+  }
+});
+
+// GET /employee-targets/:id/months (CRM)
+exports.getTargetMonths = async (req, res) => {
+  try {
+    const t = await empTargetModel.getTargetMonths(Number(req.params.id));
+    if (!t) return res.status(404).json({ success: false, message: "Target not found" });
+    return sendMonths(res, t);
+  } catch (error) {
+    console.error("getTargetMonths error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch monthly targets" });
+  }
+};
+
+// GET /my-employee-targets/:id/months (APK): own target or a target of someone in my team
+exports.getMyTargetMonths = async (req, res) => {
+  try {
+    const t = await empTargetModel.getTargetMonths(Number(req.params.id));
+    if (!t) return res.status(404).json({ success: false, message: "Target not found" });
+    const ids = await getHierarchyIds(req.user.id);
+    if (!ids.map(Number).includes(Number(t.user_id))) {
+      return res.status(403).json({ success: false, message: "You can only view your own or your team's targets" });
+    }
+    return sendMonths(res, t);
+  } catch (error) {
+    console.error("getMyTargetMonths error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch monthly targets" });
+  }
+};
+
+// PUT /employee-targets/:id/months  { months: [ { month_no, planned_amount } ] }
+// planned_amount null (or equal to the month's equal share) -> the month goes back to the
+// equal share of the original target. The original target amount is never changed.
+exports.updateTargetMonths = async (req, res) => {
+  const connection = await db.getConnection();
+  try {
+    const id = Number(req.params.id);
+    const target = await empTargetModel.getTargetCore(connection, id);
+    if (!target) return res.status(404).json({ success: false, message: "Target not found" });
+    if (!CF.isMultiMonth(target.duration_type)) {
+      return res.status(400).json({ success: false, message: "Only Quarterly, Half-Yearly and Yearly targets have monthly targets to edit" });
+    }
+
+    const list = Array.isArray(req.body && req.body.months) ? req.body.months : [];
+    if (!list.length) return res.status(400).json({ success: false, message: "No month changes given" });
+
+    const isCount = CF.isCountType(target.target_type);
+    const slices = CF.buildSlices(target.start_date, target.end_date, target.duration_type);
+    const split = CF.defaultSplit(Number(target.target_amount), slices.length, isCount);
+    const seen = new Set();
+    const changes = [];
+
+    for (const m of list) {
+      const no = Number(m && m.month_no);
+      if (!Number.isInteger(no) || no < 1 || no > slices.length) {
+        return res.status(400).json({ success: false, message: `Invalid month_no ${m && m.month_no}` });
+      }
+      if (seen.has(no)) return res.status(400).json({ success: false, message: `Month ${no} given twice` });
+      seen.add(no);
+
+      const raw = m.planned_amount;
+      if (raw === null || raw === undefined || raw === "") { changes.push({ month_no: no, planned_amount: null }); continue; }
+      const amount = Number(raw);
+      if (!Number.isFinite(amount) || amount < 0) {
+        return res.status(400).json({ success: false, message: `${slices[no - 1].label}: amount must be 0 or more` });
+      }
+      if (isCount && !Number.isInteger(amount)) {
+        return res.status(400).json({ success: false, message: `${slices[no - 1].label}: number of distributors must be a whole number` });
+      }
+      const value = CF.round2(amount);
+      changes.push({ month_no: no, planned_amount: value === CF.round2(split[no - 1]) ? null : value });
+    }
+
+    await connection.beginTransaction();
+    await monthsModel.saveOverrides(connection, id, changes, req.user.id);
+    await connection.commit();
+
+    const t = await empTargetModel.getTargetMonths(id);
+    return sendMonths(res, t);
+  } catch (error) {
+    try { await connection.rollback(); } catch (_) { /* not in a transaction */ }
+    if (error.code === "TM_TABLE_MISSING") {
+      return res.status(503).json({ success: false, message: error.message });
+    }
+    console.error("updateTargetMonths error:", error);
+    return res.status(500).json({ success: false, message: "Failed to save monthly targets" });
+  } finally {
+    connection.release();
   }
 };

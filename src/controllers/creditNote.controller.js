@@ -22,13 +22,6 @@ exports.createCreditNote = async (req, res) => {
       bill_references: JSON.parse(
         req.body.bill_references || "[]"
       ),
-      // CHANGED: original invoice is optional, store NULL when not selected
-      original_sale_id:
-        req.body.original_sale_id &&
-          req.body.original_sale_id !== "null"
-          ? Number(req.body.original_sale_id)
-          : null,
-
       assign_employee_id:
         req.body.assign_employee_id &&
           req.body.assign_employee_id !== "null"
@@ -41,9 +34,8 @@ exports.createCreditNote = async (req, res) => {
           ? Number(req.body.employee_under_id)
           : null,
     };
-
-    // CHANGED: bill adjustment is only possible against an invoice
-    if (!data.original_sale_id) data.bill_references = [];
+    // CHANGED (Dec 2026): the original invoice is optional. "", "null", "undefined", 0 -> null
+    data.original_sale_id = creditNoteModel.normalizeSaleId(data.original_sale_id);
 
     let bill_t_image = null;
 
@@ -82,43 +74,37 @@ exports.createCreditNote = async (req, res) => {
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     /* RETURN QTY VALIDATION */
+    // CHANGED (Dec 2026): only against a chosen original invoice; without one there is no
+    // sold-quantity limit (credit note without invoice)
 
-    // CHANGED: compare with sold quantity only when an invoice is selected
-    if (data.original_sale_id) {
-      for (const item of data.items) {
-        const soldQty = await creditNoteModel.getSoldQtyByInvoice(
-          connection,
-          data.original_sale_id,
-          item.stock_item_id,
-          item.godown_id,
-          item.batch_no || null,
+    for (const item of (data.original_sale_id ? data.items : [])) {
+      const soldQty = await creditNoteModel.getSoldQtyByInvoice(
+        connection,
+        data.original_sale_id,
+        item.stock_item_id,
+        item.godown_id,
+        item.batch_no || null,
+      );
+
+      const alreadyReturnedQty = await creditNoteModel.getReturnedQtyByInvoice(
+        connection,
+        data.original_sale_id,
+        item.stock_item_id,
+        item.godown_id,
+        item.batch_no || null,
+      );
+
+      const availableToReturn = soldQty - alreadyReturnedQty;
+
+      if (Number(item.return_qty) > Number(availableToReturn)) {
+        throw new Error(
+          `Return Qty exceeds sold qty for Item ID ${item.stock_item_id}.
+            Sold Qty: ${soldQty},
+            Already Returned: ${alreadyReturnedQty},
+            Available To Return: ${availableToReturn},
+            Trying To Return: ${item.return_qty}`,
         );
-
-        const alreadyReturnedQty = await creditNoteModel.getReturnedQtyByInvoice(
-          connection,
-          data.original_sale_id,
-          item.stock_item_id,
-          item.godown_id,
-          item.batch_no || null,
-        );
-
-        const availableToReturn = soldQty - alreadyReturnedQty;
-
-        if (Number(item.return_qty) > Number(availableToReturn)) {
-          throw new Error(
-            `Return Qty exceeds sold qty for Item ID ${item.stock_item_id}.
-              Sold Qty: ${soldQty},
-              Already Returned: ${alreadyReturnedQty},
-              Available To Return: ${availableToReturn},
-              Trying To Return: ${item.return_qty}`,
-          );
-        }
       }
-    } else if (
-      !data.items.length ||
-      data.items.some((i) => !(Number(i.return_qty) > 0))
-    ) {
-      throw new Error("Please add items with a valid return quantity");
     }
 
     const creditNoteId = await creditNoteModel.createCreditNote(connection, {
@@ -377,13 +363,15 @@ exports.getOriginalSale = async (req, res) => {
 exports.getSalesBillReferences = async (req, res) => {
   try {
     const { customer_ledger_id, sale_id } = req.query;
-    if (!customer_ledger_id || !sale_id) {
+    // CHANGED (Dec 2026): sale_id is optional - without it, every pending bill of the party
+    // (credit note without an original invoice; adjusting against a bill stays optional)
+    if (!customer_ledger_id) {
       return res.status(400).json({
         success: false,
-        message: "customer_ledger_id and sale_id are required",
+        message: "customer_ledger_id is required",
       });
     }
-    const data = await creditNoteModel.getSalesBillReferences(customer_ledger_id, sale_id);
+    const data = await creditNoteModel.getSalesBillReferences(customer_ledger_id, sale_id || null);
     return res.status(200).json({ success: true, data });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

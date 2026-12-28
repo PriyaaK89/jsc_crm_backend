@@ -383,6 +383,19 @@ exports.getSaleItemsById = async (connection, saleId) => {
 };
 
 exports.getSalesBillReferences = async (customerLedgerId, saleId) => {
+  // CHANGED (Dec 2026): without a sale (credit note without original invoice) -> the party's
+  // bills that still have an amount pending; with a sale -> unchanged
+  if (!saleId) {
+    const [pending] = await db.query(
+      ` SELECT id, reference_no, bill_amount, pending_amount, status, due_date
+          FROM sales_bill_references
+          WHERE ledger_id = ?
+          AND pending_amount > 0
+          AND status IN ('PENDING', 'PARTIAL')
+          ORDER BY id DESC `, [customerLedgerId]
+    );
+    return pending;
+  }
   const [rows] = await db.query(
     ` SELECT id, reference_no, bill_amount, pending_amount, status, due_date
         FROM sales_bill_references
@@ -392,6 +405,15 @@ exports.getSalesBillReferences = async (customerLedgerId, saleId) => {
   );
 
   return rows;
+};
+
+// NEW (Dec 2026): original invoice is optional - "", "null", "undefined", 0, NaN -> null
+exports.normalizeSaleId = (v) => {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  if (!s || s === "null" || s === "undefined") return null;
+  const n = Number(s);
+  return Number.isInteger(n) && n > 0 ? n : null;
 };
 
 exports.getCreditNoteInvoice = async (creditNoteId) => {

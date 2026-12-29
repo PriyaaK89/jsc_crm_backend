@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026): cancelled vouchers are not counted
 
 exports.getMonthSummary = async (userId, startDate, endDate) => {
   // startDate = first day of month, endDate = first day of NEXT month (exclusive).
@@ -13,12 +14,14 @@ exports.getMonthSummary = async (userId, startDate, endDate) => {
       (SELECT COUNT(*)
          FROM sales
         WHERE created_by = ?
-          AND sales_date >= ? AND sales_date < ?) AS sales_count,
+          AND sales_date >= ? AND sales_date < ?
+          AND ${VC.active("SALES", "sales.id")}) AS sales_count,
 
       (SELECT COUNT(*)
          FROM receipts
         WHERE created_by = ?
-          AND receipt_date >= ? AND receipt_date < ?) AS receipts_count`,
+          AND receipt_date >= ? AND receipt_date < ?
+          AND ${VC.active("RECEIPT", "receipts.id")}) AS receipts_count`,
     [
       userId, startDate, endDate,
       userId, startDate, endDate,

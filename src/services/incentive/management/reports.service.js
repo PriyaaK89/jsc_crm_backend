@@ -15,6 +15,7 @@ const views = require("./views.service");
 const { monthKey, monthPeriod, currentMonth, date, posInt } = require("./common");
 const { bad, notFound, forbidden } = require("../incentiveError");
 const { context } = require("./access");
+const VC = require("../../../utils/voucherCancel"); // NEW (Dec 2026)
 
 const f2 = (x) => Number(x || 0).toFixed(2);
 const ymd = (v) => (v ? String(v).replace("T", " ").slice(0, 10) : "");
@@ -197,7 +198,7 @@ const REPORTS = {
     build: async (ctx, q) => {
       const r = rangeOf(q) || monthPeriod(monthKey(q.month || P.todayIst().slice(0, 7)));
       const params = [r.start, r.end];
-      let w = "WHERE x.receipt_date >= ? AND x.receipt_date <= ?";
+      let w = `WHERE x.receipt_date >= ? AND x.receipt_date <= ? AND ${VC.active("RECEIPT", "x.id")}`; // CHANGED (Dec 2026): no cancelled receipts
       w += scopeWhere(ctx, "x.employee_under_id", params);
       const [rows] = await db.query(`SELECT x.receipt_date, x.voucher_no, u.name, x.total_amount FROM receipts x LEFT JOIN users u ON u.id = x.employee_under_id ${w} ORDER BY x.receipt_date DESC, x.id DESC LIMIT 5000`, params);
       return rows.map((x) => [ymd(x.receipt_date), x.voucher_no || "", x.name || "", f2(x.total_amount)]);

@@ -326,7 +326,8 @@ const HEADER_FIELDS = [
 const updatePlanHeader = async (id, data, userId) => {
   const keys = HEADER_FIELDS.filter((k) => data[k] !== undefined);
   // NEW (Package W): data.__area = the assigned-area columns to write (null values clear them)
-  if (!keys.length && data.__area === undefined) return;
+  // NEW (Dec 2026): data.__areaList = the plan's areas when only the extra areas changed
+  if (!keys.length && data.__area === undefined && data.__areaList === undefined) return;
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
@@ -337,12 +338,13 @@ const updatePlanHeader = async (id, data, userId) => {
       );
     }
     if (data.__area !== undefined) await planArea().saveColumns(conn, id, data.__area);
+    else if (data.__areaList !== undefined) await planArea().saveList(conn, id, data.__areaList); // NEW (Dec 2026)
     // the dates decide the season targets (D1)
     if (keys.includes("start_date") || keys.includes("end_date")) await targets().recalcTotals(conn, id);
     // open plans follow the territory's latest version; a revision keeps its approved coverage
     // while the territory is unchanged; frozen plans are never touched (bpTerritory.model)
     await territories().refreshPlanTerritory(conn, id);
-    await addActivity(conn, { planId: id, action: "PLAN_UPDATED", detail: [...keys, ...(data.__area !== undefined ? ["assigned area"] : [])].join(", "), userId });
+    await addActivity(conn, { planId: id, action: "PLAN_UPDATED", detail: [...keys, ...(data.__area !== undefined || data.__areaList !== undefined ? ["assigned area"] : [])].join(", "), userId });
     await conn.commit();
   } catch (err) {
     await conn.rollback();
@@ -739,7 +741,8 @@ const deleteRetailerLine = async (planId, lineId, userId, label) => {
 const listProductLines = async (planId) => {
   const [lines] = await db.query(
     `SELECT pl.id, pl.plan_id, pl.stock_item_id, si.item_name AS name, sc.name AS category,
-            cr.crop_name, pl.qty_target, pl.value_target, pl.prev_year_qty, pl.prev_year_value
+            cr.crop_name, pl.qty_target, pl.value_target, pl.prev_year_qty, pl.prev_year_value,
+            ${await ABS.absSelect("pl")}
      FROM bp_product_lines pl
      LEFT JOIN stock_items si ON si.id = pl.stock_item_id
      LEFT JOIN stock_categories sc ON sc.id = si.stock_category_id
@@ -770,6 +773,7 @@ const listProductLines = async (planId) => {
       value_target: num(l.value_target),
       prev_year_qty: num(l.prev_year_qty),
       prev_year_value: num(l.prev_year_value),
+      ...ABS.absFields(l), // NEW (Dec 2026): ABS qty / value / per kg
       allocations,
       allocated_qty: allocations.reduce((s, a) => s + a.qty, 0),
     };
@@ -795,6 +799,8 @@ const findProductLine = async (planId, itemId) => {
 };
 
 const PROD_FIELDS = ["qty_target", "value_target", "prev_year_qty", "prev_year_value"];
+// NEW (Dec 2026): ABS fields (sql/EN2); per_kg_abs is calculated here from qty and value
+const ABS = require("./bpProductAbs");
 
 // data.allocations: [{state_id, qty}] replaces all allocations when given
 const saveProductLine = async (planId, lineId, data, userId, label) => {
@@ -802,8 +808,21 @@ const saveProductLine = async (planId, lineId, data, userId, label) => {
   try {
     await conn.beginTransaction();
     let id = lineId;
+    const absOn = await ABS.hasAbsColumns();
     if (lineId) {
       const keys = PROD_FIELDS.filter((k) => data[k] !== undefined);
+      // NEW (Dec 2026): ABS qty / value given -> saved with per kg recalculated from the new pair
+      if (absOn && (data.abs_qty !== undefined || data.abs_value !== undefined)) {
+        const [[cur]] = await conn.query(
+          `SELECT abs_qty, abs_value FROM bp_product_lines WHERE id = ? AND plan_id = ?`, [lineId, planId],
+        );
+        const q = data.abs_qty !== undefined ? data.abs_qty : Number(cur ? cur.abs_qty : 0);
+        const v = data.abs_value !== undefined ? data.abs_value : Number(cur ? cur.abs_value : 0);
+        await conn.query(
+          `UPDATE bp_product_lines SET abs_qty = ?, abs_value = ?, per_kg_abs = ? WHERE id = ? AND plan_id = ?`,
+          [q || 0, v || 0, ABS.perKg(q, v), lineId, planId],
+        );
+      }
       if (keys.length) {
         await conn.query(
           `UPDATE bp_product_lines SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ? AND plan_id = ?`,
@@ -820,6 +839,12 @@ const saveProductLine = async (planId, lineId, data, userId, label) => {
         ],
       );
       id = res.insertId;
+      if (absOn && (data.abs_qty !== undefined || data.abs_value !== undefined)) { // NEW (Dec 2026)
+        await conn.query(
+          `UPDATE bp_product_lines SET abs_qty = ?, abs_value = ?, per_kg_abs = ? WHERE id = ?`,
+          [data.abs_qty || 0, data.abs_value || 0, ABS.perKg(data.abs_qty, data.abs_value), id],
+        );
+      }
     }
     if (Array.isArray(data.allocations)) {
       await conn.query(`DELETE FROM bp_product_state_allocations WHERE product_line_id = ?`, [id]);

@@ -1,6 +1,7 @@
 // ABS stock allocation: reserves godown / batch stock for confirmed booking lines.
 // Free stock = physical stock (stock_transactions) - ABS stock reserved and not yet dispatched.
 const db = require("../../config/db");
+const VC = require("../../utils/voucherCancel"); // NEW (Dec 2026): cancelled vouchers' stock does not count
 
 const num = (v) => Number(v) || 0;
 const r3 = (v) => Math.round(Number(v) * 1000) / 1000;
@@ -17,6 +18,7 @@ const availability = async (stockItemId, { godownId = null, runner = db } = {}) 
             COALESCE(SUM(st.qty_in), 0) - COALESCE(SUM(st.qty_out), 0) AS qty
      FROM stock_transactions st LEFT JOIN godowns g ON g.id = st.godown_id
      WHERE st.stock_item_id = ? ${godownId ? "AND st.godown_id = ?" : ""}
+       AND ${VC.activeStock("st")}
      GROUP BY st.godown_id, g.godown_name, st.batch_no`,
     godownId ? [stockItemId, godownId] : [stockItemId],
   );

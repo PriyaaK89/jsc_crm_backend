@@ -95,6 +95,7 @@ router.get("/reports/:key", canView, views.getReport);
 // ---------- employee target sheets (own sheet needs no extra permission) ----------
 router.get("/target-sheets/prefill", activeUser, sheets.prefill);
 router.get("/target-sheets/quarter-targets", activeUser, sheets.getQuarterTargets);
+router.get("/target-sheets/assigned-targets", activeUser, sheets.getAssignedTargets); // NEW (Dec 2026)
 router.get("/target-sheets", activeUser, sheets.listSheets);
 router.post("/target-sheets", activeUser, sheets.createSheet);
 router.get("/target-sheets/:id", activeUser, sheets.getSheet);

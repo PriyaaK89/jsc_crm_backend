@@ -10,7 +10,7 @@ exports.getPaymentAccountDropdown = async () => {
             ON ag.id = l.group_id
         WHERE ag.group_name IN (
             'Bank Account',
-            'Cash-in-Hand'
+            'Cash in hand'
         )
         ORDER BY l.ledger_name ASC `);
 

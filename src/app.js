@@ -77,6 +77,7 @@ const debitNoteTxnRoute = require("../src/routes/debitNote.routes");
 const contraTxnRoute = require("../src/routes/contra.routes");
 const journalTxnRoute = require("../src/routes/journal.routes");
 const partyTransactionReportRoute = require("./routes/partyTransactionReport.routes");
+const voucherCancelRoute = require("./routes/voucherCancel.routes"); // NEW (Dec 2026): Tally-like voucher cancellation
 const transactionApprovalConfig = require("../src/routes/transaction-flow/transactionApprovalConfig.routes")
 // for sales order request in apk
 const transactionApproval = require("../src/routes/transaction-flow/transactionApproval.routes");
@@ -178,6 +179,7 @@ app.use(debitNoteTxnRoute);
 app.use(contraTxnRoute);
 app.use(journalTxnRoute);
 app.use(partyTransactionReportRoute);
+app.use(voucherCancelRoute); // NEW (Dec 2026)
 app.use(transactionApprovalConfig);
 app.use(transactionApproval);
 app.use(visitTargetTemplate);

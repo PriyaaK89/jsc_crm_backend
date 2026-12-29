@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026): cancelled vouchers' stock does not count
 
 const createStockItem = async (data) => {
 
@@ -247,7 +248,7 @@ const getStockItems = async (search = "", page = 1, limit = 10, hiddenGroupIds =
 
             -- NEW (stock-ledger): current stock from the movements (base unit)
             (SELECT COALESCE(SUM(st.qty_in), 0) - COALESCE(SUM(st.qty_out), 0)
-               FROM stock_transactions st WHERE st.stock_item_id = si.id) AS current_qty
+               FROM stock_transactions st WHERE st.stock_item_id = si.id AND ${VC.activeStock("st")}) AS current_qty
 
         FROM stock_items si
         LEFT JOIN stock_groups sg ON si.stock_group_id = sg.id

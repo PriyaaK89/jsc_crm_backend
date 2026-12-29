@@ -70,7 +70,7 @@ if (filters.user_ids && filters.user_ids.length > 0) {
   const total = countResult[0].total;
 
   //  Pagination
-  const limit = Math.min(parseInt(filters.limit) || 10, 50);
+  const limit = Math.min(parseInt(filters.limit) || 10, 100); // CHANGED (Dec 2026): the CRM offers 100 per page
   const page = parseInt(filters.page) || 1;
   const offset = (page - 1) * limit;
 
@@ -548,7 +548,7 @@ exports.getFollowUpVisits = async (filters) => {
     dataParams.push(...statusParams, filters.status);
   }
 
-  const limit = Math.min(parseInt(filters.limit) || 10, 50);
+  const limit = Math.min(parseInt(filters.limit) || 10, 100); // CHANGED (Dec 2026): the CRM offers 100 per page
   const page = Math.max(parseInt(filters.page) || 1, 1);
   const offset = (page - 1) * limit;
 

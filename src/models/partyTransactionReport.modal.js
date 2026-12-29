@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026)
 
 exports.getBillDropdown = async (transactionType, ledgerId) => {
   let query = "";
@@ -249,9 +250,18 @@ const VOUCHER_CONFIG = {
 };
 
 // WHERE clause and params for one voucher type
+// NEW (Dec 2026): "this row is a cancelled voucher" (ledger flag, or its own status)
+const cancelledExpr = (type, config) =>
+  `(${VC.cancelled(type, "v.id")}${config.hasStatus ? " OR v.status = 'CANCELLED'" : ""})`;
+
 const buildWhere = (type, config, f) => {
-  // Hide cancelled vouchers
-  let where = `
+  // CHANGED (Dec 2026): voucher_status ACTIVE (default, as before: cancelled vouchers hidden),
+  // CANCELLED (only cancelled ones) or ALL (both; cancelled rows are marked)
+  const status = f.voucher_status || "ACTIVE";
+  let where;
+  let params;
+  if (status === "ACTIVE") {
+    where = `
     WHERE EXISTS (
       SELECT 1
       FROM ledger_transactions lt
@@ -260,10 +270,22 @@ const buildWhere = (type, config, f) => {
         AND lt.is_cancelled = 0
     )
   `;
-  const params = [type];
-
-  if (config.hasStatus) {
-    where += ` AND v.status = 'ACTIVE' `;
+    params = [type];
+    if (config.hasStatus) {
+      where += ` AND v.status = 'ACTIVE' `;
+    }
+  } else {
+    // posted vouchers only (any ledger row), cancelled or not
+    where = `
+    WHERE EXISTS (
+      SELECT 1
+      FROM ledger_transactions lt
+      WHERE lt.transaction_type = ?
+        AND lt.reference_id = v.id
+    )
+  `;
+    params = [type];
+    if (status === "CANCELLED") where += ` AND ${cancelledExpr(type, config)} `;
   }
 
   if (f.ledger_id) {
@@ -311,7 +333,7 @@ const buildWhere = (type, config, f) => {
 };
 
 // Row query for one voucher type (same columns for every type, so UNION works)
-const buildSelect = (config, where) => {
+const buildSelect = (config, where, type) => { // CHANGED (Dec 2026): + type (is_cancelled column)
   const billColumn = (expression) =>
     config.billTable
       ? `(SELECT ${expression} FROM ${config.billTable} b WHERE b.${config.billKey} = v.id)`
@@ -336,7 +358,8 @@ const buildSelect = (config, where) => {
       COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) AS bill_due_amount,
       ${billColumn("GROUP_CONCAT(DISTINCT b.reference_no)")} AS reference_no,
       ${billUsed} AS bill_used,
-      ${config.subLedger} AS sub_ledger
+      ${config.subLedger} AS sub_ledger,
+      CASE WHEN ${cancelledExpr(type, config)} THEN 1 ELSE 0 END AS is_cancelled
     FROM ${config.table} v
     LEFT JOIN users u
       ON u.id = v.employee_under_id
@@ -372,11 +395,12 @@ exports.getPartyTransactionReport = async ({
     return { type, config, ...buildWhere(type, config, filters) };
   });
 
+  // CHANGED (Dec 2026): the grand total never adds cancelled vouchers (they are shown, not counted)
   const summaries = await Promise.all(
-    parts.map(async ({ config, where, params }) => {
+    parts.map(async ({ type, config, where, params }) => {
       const [result] = await db.query(
         `SELECT COUNT(*) AS total,
-                COALESCE(SUM(v.${config.amountColumn}), 0) AS grandTotal
+                COALESCE(SUM(CASE WHEN ${cancelledExpr(type, config)} THEN 0 ELSE v.${config.amountColumn} END), 0) AS grandTotal
          FROM ${config.table} v
          ${where}`,
         params,
@@ -390,7 +414,7 @@ exports.getPartyTransactionReport = async ({
 
   // Sorting and pagination apply to the combined result
   const [rows] = await db.query(
-    `${parts.map((p) => buildSelect(p.config, p.where)).join(" UNION ALL ")}
+    `${parts.map((p) => buildSelect(p.config, p.where, p.type)).join(" UNION ALL ")}
      ORDER BY bill_date DESC, id DESC, transaction_type
      LIMIT ? OFFSET ?`,
     [
@@ -399,6 +423,33 @@ exports.getPartyTransactionReport = async ({
       Number((page - 1) * limit),
     ],
   );
+
+  // NEW (Dec 2026): reason / by / when of the cancelled rows (history table of sql/DV1; missing -> none)
+  const cancelledRows = rows.filter((r) => Number(r.is_cancelled) === 1);
+  if (cancelledRows.length) {
+    const keys = new Map();
+    try {
+      const [info] = await db.query(
+        `SELECT vc.voucher_type, vc.voucher_id, vc.reason, vc.cancelled_at, u.name AS cancelled_by_name
+           FROM voucher_cancellations vc LEFT JOIN users u ON u.id = vc.cancelled_by
+          WHERE ${cancelledRows.map(() => "(vc.voucher_type = ? AND vc.voucher_id = ?)").join(" OR ")}`,
+        cancelledRows.flatMap((r) => [r.transaction_type, r.id]),
+      );
+      info.forEach((x) => keys.set(`${x.voucher_type}:${x.voucher_id}`, x));
+    } catch (e) {
+      if (!(e && (e.code === "ER_NO_SUCH_TABLE" || /no such table/i.test(e.message || "")))) throw e;
+    }
+    rows.forEach((r) => {
+      r.is_cancelled = Number(r.is_cancelled) === 1;
+      if (!r.is_cancelled) return;
+      const x = keys.get(`${r.transaction_type}:${r.id}`);
+      r.cancel_reason = x ? x.reason : null;
+      r.cancelled_at = x ? x.cancelled_at : null;
+      r.cancelled_by_name = x ? x.cancelled_by_name : null;
+    });
+  } else {
+    rows.forEach((r) => { r.is_cancelled = false; });
+  }
 
   return {
     rows,

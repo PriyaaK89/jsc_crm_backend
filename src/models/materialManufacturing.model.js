@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026)
 // NEW (stock-ledger)
 const stockQuery = require("../services/stock/stockQuery");
 const idempotency = require("../utils/idempotency");
@@ -439,7 +440,8 @@ const getAvailableStock = async (itemId, godownId, batchNo = null) => {
         FROM stock_transactions
         WHERE stock_item_id = ?
         AND godown_id = ?
-    `;
+        AND ${VC.activeStock("stock_transactions")}
+    `; // NEW (Dec 2026): cancelled vouchers' stock does not count
   const params = [itemId, godownId];
   if (batchNo) {
     query += `

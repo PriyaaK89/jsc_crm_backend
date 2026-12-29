@@ -28,6 +28,7 @@ const AP = require("../../models/business-plan/bpApproval.model");
 const plan = require("../../models/business-plan/bpPlan.model");
 const actuals = require("../../models/business-plan/bpActuals.model");
 const QT = require("../../models/business-plan/bpSheetTargets.model");
+const AT = require("../../models/business-plan/bpAssignedTargets"); // NEW (Dec 2026): Target Management reference
 const SP = require("../../models/business-plan/bpSheetPlan.model");
 const ABS = require("../../models/business-plan/bpAbs.model");
 const T = require("../../models/business-plan/bpTargets.model");
@@ -644,6 +645,31 @@ const getQuarterTargets = wrap(async (req, res) => {
     if (!H.canSeeUser(visible, userId)) throw new HttpError(403, "You can see only your own or your team's targets");
   }
   return ok(res, await QT.quarterTargets(userId, financialYear, quarter, bounds));
+});
+
+// NEW (Dec 2026): GET /target-sheets/assigned-targets?financial_year&quarter&user_id
+//   -> the employee's assigned Sales / Collection / New Distributor targets (Target Management) and
+//      the quarter's share of each, shown read-only on the sheet as a reference. Same visibility as
+//      quarter-targets: own targets, or a team member's.
+//   ?sheet_id=<id> instead: the sheet's employee, financial year and quarter (anyone who may open it)
+const getAssignedTargets = wrap(async (req, res) => {
+  if (req.query.sheet_id !== undefined && req.query.sheet_id !== "") {
+    const sh = await loadSheet({ ...req, params: { id: req.query.sheet_id } });
+    const sb = sh.financial_year && sh.quarter ? H.quarterBounds(sh.financial_year, sh.quarter) : null;
+    if (!sb) return ok(res, { financial_year: sh.financial_year || "", quarter: Number(sh.quarter) || 0, has_targets: false, types: [] });
+    return ok(res, { financial_year: sh.financial_year, quarter: Number(sh.quarter), ...(await AT.assignedTargetsFor(sh.user_id, sb)) });
+  }
+  const financialYear = H.text(req.query.financial_year, "financial_year", { required: true, max: 20 });
+  const quarter = Number(String(req.query.quarter || "").replace(/^Q/i, ""));
+  const bounds = H.quarterBounds(financialYear, quarter);
+  if (!bounds) throw new HttpError(400, "Select a valid financial year and quarter");
+  let userId = req.user.id;
+  if (req.query.user_id !== undefined && req.query.user_id !== "" && Number(req.query.user_id) !== req.user.id) {
+    userId = H.toId(req.query.user_id, "employee");
+    const visible = await H.visibleIds(req);
+    if (!H.canSeeUser(visible, userId)) throw new HttpError(403, "You can see only your own or your team's targets");
+  }
+  return ok(res, { financial_year: financialYear, quarter, ...(await AT.assignedTargetsFor(userId, bounds)) });
 });
 
 // GET /target-sheets?scope=mine|team|pending|all&status&financial_year&quarter&search&page&limit
@@ -1272,6 +1298,7 @@ const saveReview = wrap(async (req, res) => {
 
 module.exports = {
   prefill,
+  getAssignedTargets, // NEW (Dec 2026)
   getQuarterTargets,
   listSheets,
   getSheet,

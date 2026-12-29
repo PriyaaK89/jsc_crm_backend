@@ -35,6 +35,21 @@ const positiveId = (v) => {
   const n = Number(v);
   return Number.isInteger(n) && n > 0 ? n : null;
 };
+// NEW (Dec 2026): null = no period; { from, to }; { error }
+const readPeriod = (q) => {
+  const from = String(q.summary_from || "").trim();
+  const to = String(q.summary_to || "").trim();
+  if (!from && !to) return null;
+  const re = /^\d{4}-\d{2}-\d{2}$/;
+  const valid = (d) => re.test(d) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`)) && new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) === d;
+  if (!valid(from) || !valid(to)) return { error: "Choose a valid period (from and to dates)" };
+  if (from > to) return { error: "The period's start date is after its end date" };
+  if ((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000 > 1100) {
+    return { error: "The period can be at most 3 years" };
+  }
+  return { from, to };
+};
+
 const istToday = () => {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
@@ -65,8 +80,13 @@ exports.getDealerList = async (req, res) => {
     const stateId = positiveId(req.query.state_id);
     const districtId = positiveId(req.query.district_id);
 
+    // NEW (Dec 2026): summary date filter (summary_from / summary_to, YYYY-MM-DD): the tiles show
+    // the activity of that period; the dealer list is not changed
+    const period = readPeriod(req.query);
+    if (period && period.error) return res.status(400).json({ success: false, message: period.error });
+
     const result = await dealers.listDealers({
-      userIds: scope.userIds, search, balanceType, page, limit, stateId, districtId, today: istToday(),
+      userIds: scope.userIds, search, balanceType, page, limit, stateId, districtId, today: istToday(), period,
     });
     const me = Number(req.user.id);
 
@@ -79,6 +99,7 @@ exports.getDealerList = async (req, res) => {
           is_mine: Number(d.officer_id) === me || (d.additional_employee_ids || []).includes(me),
         })),
         summary: result.summary,
+        period_summary: result.period_summary || null, // NEW (Dec 2026): summary date filter
         pagination: result.pagination,
         scope: scope.seesAll ? "ALL" : "TEAM",
       },

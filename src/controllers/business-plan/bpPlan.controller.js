@@ -95,7 +95,10 @@ const allowedActions = async (req, p, approval) => {
 // ---------------------------------------------------------------------
 // Returns null = State + Territory as before; { keep: true } = keep the plan's current area;
 // { option } = the chosen assigned area. body.area_key = an option key from GET /employee-areas.
+// CHANGED (Dec 2026): body.area_keys = SEVERAL option keys (all of one state); { option, list }.
+// body.area_key alone works as before (one area).
 const readPlanArea = async (body, existing) => {
+  if (Array.isArray(body.area_keys)) return readPlanAreas(body, existing);
   if (!(await PA.installed())) return null;
   const raw = body.assigned_user_id ?? body.employee_id;
   const employeeId = raw !== undefined && raw !== null && raw !== ""
@@ -126,6 +129,56 @@ const readPlanArea = async (body, existing) => {
   if (!option.state_id) throw new HttpError(400, "The state of this area could not be found");
   if (!(await s.getState(option.state_id))) throw new HttpError(400, "State not found");
   return { option };
+};
+
+// NEW (Dec 2026): several assigned areas
+const readPlanAreas = async (body, existing) => {
+  if (!(await PA.installed())) return null;
+  const raw = body.assigned_user_id ?? body.employee_id;
+  const employeeId = raw !== undefined && raw !== null && raw !== ""
+    ? H.toId(raw, "assigned employee")
+    : existing ? Number(existing.assigned_user_id) : null;
+  if (!employeeId) return null;
+  const keys = [...new Set(body.area_keys.map((k) => String(k === null || k === undefined ? "" : k).trim()).filter(Boolean))];
+  const options = await PA.optionsFor(employeeId);
+  if (!options.length) {
+    if (keys.length) {
+      throw new HttpError(400, "This employee has no assigned areas. Select the state and territory instead.", { code: "NO_ASSIGNED_AREA" });
+    }
+    return null;
+  }
+  const employeeChanged = !!existing && Number(existing.assigned_user_id) !== employeeId;
+  if (!keys.length) {
+    if (!existing || employeeChanged) {
+      throw new HttpError(400, "This employee has assigned areas. Select at least one of them for the plan.", { code: "ASSIGNED_AREA_REQUIRED" });
+    }
+    return existing.area_key ? { keep: true } : null;
+  }
+  // the plan's current areas may be kept when no longer assigned (not newly chosen)
+  let current = [];
+  if (existing && !employeeChanged && existing.area_key) {
+    const [withAreas] = await PA.attach([{ id: existing.id }]);
+    current = (withAreas && withAreas.assigned_areas) || [];
+  }
+  const list = keys.map((k) => {
+    const o = options.find((x) => x.key === k);
+    if (o) return o;
+    const kept = current.find((x) => x.key === k);
+    if (kept) return { ...kept, territory_id: kept.kind === "TERRITORY" ? Number(String(k).slice(2)) || null : null, level: null };
+    throw new HttpError(400, "One of the areas is not assigned to this employee", { code: "AREA_NOT_ASSIGNED" });
+  });
+  const states = [...new Set(list.map((o) => o.state_id).filter(Boolean))];
+  if (!states.length) throw new HttpError(400, "The state of this area could not be found");
+  if (states.length > 1 || list.some((o) => !o.state_id)) {
+    throw new HttpError(400, "All areas of a plan must be in the same state", { code: "AREAS_MIXED_STATES" });
+  }
+  if (!(await s.getState(states[0]))) throw new HttpError(400, "State not found");
+  // the first area keeps its full details in business_plans.area_* (as before)
+  const first = list[0];
+  if (!options.find((x) => x.key === first.key) && existing && existing.area_key === first.key) {
+    return { keep: true, list };
+  }
+  return { option: first, list };
 };
 
 const readHeader = async (req, body, existing) => {
@@ -187,7 +240,10 @@ const readHeader = async (req, body, existing) => {
     const stateId = areaPick.option.state_id;
     if (!existing || Number(existing.state_id) !== stateId) out.state_id = stateId;
     if (!existing || existing.territory_id) out.territory_id = null;
-    out.__area = PA.toColumns(areaPick.option);
+    out.__area = PA.toColumns(areaPick.option, areaPick.list); // CHANGED (Dec 2026): + all areas
+  } else if (areaPick && areaPick.keep && areaPick.list) {
+    // NEW (Dec 2026): first area kept as it is, the other areas changed
+    out.__areaList = areaPick.list;
   } else if (!(areaPick && areaPick.keep)) {
     // a plan that had an assigned area and now goes back to State + Territory (e.g. moved to an
     // employee without assigned areas): its area is cleared
@@ -907,6 +963,9 @@ const readProductBody = async (body, existing, settings) => {
     value_target: H.money(body.value_target ?? body.sales_value_target, "Sales value target", { required: !existing, positive: true }),
     prev_year_qty: H.qty(body.prev_year_qty ?? body.previous_year_qty, "Previous year quantity"),
     prev_year_value: H.money(body.prev_year_value ?? body.previous_year_value, "Previous year value"),
+    // NEW (Dec 2026): ABS quantity / value (per kg ABS is calculated by the server)
+    abs_qty: H.qty(body.abs_qty ?? body.abs_quantity, "ABS quantity"),
+    abs_value: H.money(body.abs_value, "ABS value"),
     allocations: await readAllocations(body.allocations),
   };
   if (existing) {

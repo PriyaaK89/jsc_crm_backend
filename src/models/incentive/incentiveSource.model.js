@@ -8,6 +8,7 @@
 const C = require("../../services/incentive/incentiveConstants");
 const P = require("../../services/incentive/periodService");
 const { newDistributorOwnerSql } = require("../../utils/ledgerOwner"); // NEW (Dec 2026)
+const VC = require("../../utils/voucherCancel"); // NEW (Dec 2026): cancelled receipts never count
 
 const n = (v) => Number(v) || 0;
 const row = (type, r, value, sign = 1, note = null) => ({
@@ -117,7 +118,8 @@ const unattributedCreditNotes = async (conn, { start, end }) => {
 // The only exclusion: a receipt linked to an ABS advance payment that is BOUNCED
 // (abs_payments.receipt_id / status, verified). No other bounce rule exists for ordinary
 // receipts (verified: receipts have no status / bounce column) — none is invented here.
-const NOT_BOUNCED = `NOT EXISTS (SELECT 1 FROM abs_payments ap WHERE ap.receipt_id = r.id AND ap.status = ?)`;
+// CHANGED (Dec 2026): + the receipt is not cancelled (no new parameter)
+const NOT_BOUNCED = `NOT EXISTS (SELECT 1 FROM abs_payments ap WHERE ap.receipt_id = r.id AND ap.status = ?) AND ${VC.active("RECEIPT", "r.id")}`;
 
 const collectionRows = async (conn, { employeeIds, start, end }) => {
   const [rows] = await conn.query(
@@ -139,7 +141,8 @@ const bouncedAbsReceipts = async (conn, { employeeIds, start, end }) => {
        FROM receipts r
       WHERE r.employee_under_id IN (?)
         AND r.receipt_date >= ? AND r.receipt_date <= ?
-        AND EXISTS (SELECT 1 FROM abs_payments ap WHERE ap.receipt_id = r.id AND ap.status = ?)`,
+        AND EXISTS (SELECT 1 FROM abs_payments ap WHERE ap.receipt_id = r.id AND ap.status = ?)
+        AND ${VC.active("RECEIPT", "r.id")}`,
     [employeeIds, start, end, C.ABS_PAYMENT_BOUNCED_STATUS]
   );
   return rows;

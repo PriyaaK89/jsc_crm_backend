@@ -1,5 +1,6 @@
 const reportModel = require("../models/partyTransactionReport.modal");
 const db = require("../config/db");
+const VoucherCancel = require("./voucher/voucherCancel.controller"); // NEW (Dec 2026)
 
 exports.getBillsDropdown = async (
     req,
@@ -54,7 +55,8 @@ exports.getPartyTransactionReport =
                 from_date,
                 to_date,
                 page,
-                limit
+                limit,
+                voucher_status // NEW (Dec 2026): ACTIVE (default) | CANCELLED | ALL
             } = req.query;
 
             // if (!transaction_type) {
@@ -79,7 +81,9 @@ exports.getPartyTransactionReport =
                         from_date,
                         to_date,
                         page: pageNum,
-                        limit: limitNum
+                        limit: limitNum,
+                        voucher_status: ["CANCELLED", "ALL"].includes(String(voucher_status || "").toUpperCase())
+                            ? String(voucher_status).toUpperCase() : "ACTIVE"
                     });
 
             return res.status(200).json({
@@ -96,7 +100,19 @@ exports.getPartyTransactionReport =
         }
     };
 
+// CHANGED (Dec 2026): the old "Cancel" button now goes through the Tally-like cancellation service
+// (linked-voucher checks, stock and bills handled, history row). The body may now carry a reason.
 exports.deleteTransaction = async (req, res) => {
+    const { transaction_type, reference_id, reason } = req.body || {};
+    return VoucherCancel.runCancel(req, res, {
+        type: transaction_type,
+        id: reference_id,
+        reason: reason && String(reason).trim().length >= 3 ? reason : "Cancelled from the Party Transaction Report",
+    });
+};
+
+// previous body, kept for reference only (not used)
+const deleteTransactionPrevious = async (req, res) => {
     const connection = await db.getConnection();
 
     try {

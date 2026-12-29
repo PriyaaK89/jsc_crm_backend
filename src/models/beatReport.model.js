@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026): cancelled vouchers are not counted
 
 // condition used everywhere: a plan day counts only when its plan is APPROVED
 // and the day itself is not a pending / rejected add-on day
@@ -138,6 +139,7 @@ const getSalesByUserDate = async (userIds, start, end) => {
      FROM sales s
      WHERE DATE(s.sales_date) BETWEEN ? AND ?
        AND ${SALES_OWNER} IN (?)
+       AND ${VC.active("SALES", "s.id")}
      GROUP BY emp_id, d`,
     [start, end, userIds],
   );
@@ -158,6 +160,7 @@ const getCollectionsByUserDate = async (userIds, start, end) => {
      FROM receipts r
      WHERE DATE(r.receipt_date) BETWEEN ? AND ?
        AND ${RECEIPT_OWNER} IN (?)
+       AND ${VC.active("RECEIPT", "r.id")}
      GROUP BY emp_id, d`,
     [start, end, userIds],
   );

@@ -11,6 +11,7 @@
 //
 // view = ITEM (one row per item) | GODOWN (item + godown) | BATCH (item + godown + batch)
 const db = require("../../config/db");
+const VC = require("../../utils/voucherCancel"); // NEW (Dec 2026)
 
 const VIEWS = {
   ITEM: { cols: "", group: "si.id" },
@@ -24,7 +25,7 @@ const VIEWS = {
 const OPENING_ROW = "(st.transaction_type = 'OPENING' OR st.reference_type = 'OPENING_ADJUSTMENT')";
 
 const buildQuery = (f) => {
-  const where = ["1 = 1"];
+  const where = ["1 = 1", VC.activeStock("st")]; // CHANGED (Dec 2026): cancelled vouchers' stock does not count
   const params = [];
   if (f.search) {
     where.push("si.item_name LIKE ?");

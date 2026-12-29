@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026): cancelled vouchers
 
 exports.createReceipt = async (connection, receiptData) => {
   const { voucher_type_id, voucher_no, receipt_date, account_ledger_id, employee_under_id,
@@ -145,7 +146,7 @@ exports.getPendingBills = async (ledgerId) => {
               CASE WHEN lt.entry_type = 'Dr' THEN lt.amount ELSE -lt.amount END
             ), 0) AS net_transactions
         FROM ledgers l
-        LEFT JOIN ledger_transactions lt ON lt.ledger_id = l.id
+        LEFT JOIN ledger_transactions lt ON lt.ledger_id = l.id AND lt.is_cancelled = 0 -- CHANGED (Dec 2026): cancelled entries never count
         WHERE l.id = ?
         GROUP BY l.id, l.opening_balance, l.balance_type `,
     [ledgerId],
@@ -432,7 +433,8 @@ exports.getEmployeeReceiptStats = async (employeeId) => {
     WHERE r.created_by = ?
       AND r.receipt_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
       AND r.receipt_date < DATE_FORMAT(CURDATE(), '%Y-%m-01') + INTERVAL 1 MONTH
-    `,
+      AND ${VC.active("RECEIPT", "r.id")}
+    `, // CHANGED (Dec 2026): cancelled receipts are not counted in the cards
     [employeeId]
   );
   return rows[0];
@@ -455,7 +457,8 @@ exports.getEmployeeReceiptHistory = async (employeeId, filter, limit, offset, ra
       DATE_FORMAT(r.receipt_date, '%Y-%m-%d') AS receipt_date,
       r.total_amount,
       r.narration,
-      accountLedger.ledger_name AS account_name
+      accountLedger.ledger_name AS account_name,
+      CASE WHEN ${VC.cancelled("RECEIPT", "r.id")} THEN 1 ELSE 0 END AS is_cancelled
     FROM receipts r
     LEFT JOIN ledgers accountLedger ON accountLedger.id = r.account_ledger_id
     WHERE r.created_by = ?
@@ -513,6 +516,7 @@ exports.getEmployeeReceiptHistory = async (employeeId, filter, limit, offset, ra
       party_name: partyName,
       payment_mode: entries[0]?.transaction_type || "",
       entries_count: entries.length,
+      is_cancelled: Number(r.is_cancelled) === 1, // NEW (Dec 2026): shown as Cancelled in the APK
     };
   });
 

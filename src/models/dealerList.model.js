@@ -30,8 +30,15 @@ const BALANCE_SQL = `
 // (ledgers.default_credit_period), or sbr.due_date when the bill has no sale date; overdue when
 // the due date is before today (IST). today is made by the server (YYYY-MM-DD), never user input.
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const overdueSql = (today, what = "SUM(sbr.pending_amount)") => {
+// CHANGED (Dec 2026): period = { from, to } -> only bills dated in that period (sale date, or the
+// stored due date for a bill without a sale) -- used by the summary date filter
+const overdueSql = (today, what = "SUM(sbr.pending_amount)", period = null) => {
   if (!DATE_RE.test(String(today))) throw new Error("bad date");
+  if (period && !(DATE_RE.test(String(period.from)) && DATE_RE.test(String(period.to)))) throw new Error("bad date");
+  const inPeriod = period
+    ? `AND COALESCE(s.sales_date, sbr.due_date) >= '${period.from}'
+        AND COALESCE(s.sales_date, sbr.due_date) < DATE_ADD('${period.to}', INTERVAL 1 DAY)`
+    : "";
   return `COALESCE((
       SELECT ${what}
       FROM sales_bill_references sbr
@@ -42,7 +49,51 @@ const overdueSql = (today, what = "SUM(sbr.pending_amount)") => {
         AND (CASE WHEN s.sales_date IS NOT NULL
                   THEN DATE_ADD(s.sales_date, INTERVAL IFNULL(l.default_credit_period,0) DAY)
                   ELSE sbr.due_date END) < '${today}'
+        ${inPeriod}
     ), 0)`;
+};
+
+// NEW (Dec 2026): summary of ACTIVITY in a period (Dealer List date filter). Same dealers as the
+// list (scope, search, State / District); the dealer list itself and its tabs are not changed.
+//   total_dealers = dealers created in the period (ledgers.created_at)
+//   total_debit   = Dr entries in the period (ledger_transactions, not cancelled)
+//   total_credit  = Cr entries in the period
+//   total_overdue = bills dated in the period that are overdue today (same rule as above)
+const periodSummary = async (w, period, today) => {
+  const P = [period.from, period.to];
+  const sumOf = (type) => `COALESCE((
+      SELECT SUM(lt.amount) FROM ledger_transactions lt
+       WHERE lt.ledger_id = l.id AND lt.is_cancelled = 0 AND lt.entry_type = '${type}'
+         AND lt.transaction_date >= ? AND lt.transaction_date < DATE_ADD(?, INTERVAL 1 DAY)
+    ), 0)`;
+  const [[s]] = await db.query(
+    `SELECT COALESCE(SUM(x.is_new), 0) AS new_dealers,
+            COALESCE(SUM(x.dr), 0) AS total_debit,
+            COALESCE(SUM(x.cr), 0) AS total_credit,
+            COALESCE(SUM(x.overdue), 0) AS total_overdue,
+            COALESCE(SUM(CASE WHEN ROUND(x.overdue, 2) > 0 THEN 1 ELSE 0 END), 0) AS overdue_count
+     FROM (
+       SELECT CASE WHEN l.created_at >= ? AND l.created_at < DATE_ADD(?, INTERVAL 1 DAY) THEN 1 ELSE 0 END AS is_new,
+              ${sumOf("Dr")} AS dr,
+              ${sumOf("Cr")} AS cr,
+              ${overdueSql(today, "SUM(sbr.pending_amount)", period)} AS overdue
+       ${FROM_SQL}
+       WHERE ${w.sql}
+     ) x`,
+    [...P, ...P, ...P, ...w.params],
+  );
+  const dr = round2(s.total_debit);
+  const cr = round2(s.total_credit);
+  return {
+    from: period.from,
+    to: period.to,
+    total_dealers: num(s.new_dealers),
+    total_debit: dr,
+    total_credit: cr,
+    net_balance: round2(dr - cr),
+    total_overdue: round2(s.total_overdue),
+    overdue_count: num(s.overdue_count),
+  };
 };
 
 // filters: { userIds: [ids] | null (null = every dealer), search, stateId, districtId }
@@ -164,7 +215,8 @@ const coord = (v, max) => {
  */
 
   // CHANGED (Dec 2026): + balanceType "overdue" (highest overdue first), stateId, districtId, today
-  const listDealers = async ({ userIds, search = "", balanceType = "", page = 1, limit = 20, stateId = null, districtId = null, today }) => {
+  // CHANGED (Dec 2026): + period { from, to } -> period_summary (the list and `summary` unchanged)
+  const listDealers = async ({ userIds, search = "", balanceType = "", page = 1, limit = 20, stateId = null, districtId = null, today, period = null }) => {
   const lim = Math.min(Math.max(Number(limit) || 20, 1), MAX_LIMIT);
   const pg = Math.max(Number(page) || 1, 1);
   const w = buildWhere({ userIds, search: String(search || "").trim(), stateId, districtId });
@@ -173,6 +225,7 @@ const coord = (v, max) => {
   const empty = {
     items: [],
     summary: { total_dealers: 0, total_debit: 0, total_credit: 0, net_balance: 0, total_overdue: 0, overdue_count: 0 },
+    period_summary: period ? { from: period.from, to: period.to, total_dealers: 0, total_debit: 0, total_credit: 0, net_balance: 0, total_overdue: 0, overdue_count: 0 } : null,
     pagination: { page: pg, limit: lim, total: 0, total_pages: 1, has_more: false },
   };
   if (!w) return empty;
@@ -253,6 +306,8 @@ const coord = (v, max) => {
       total_overdue: round2(s.total_overdue), // NEW (Dec 2026)
       overdue_count: num(s.overdue_count),
     },
+    // NEW (Dec 2026): the summary tiles for the chosen period (null = no period chosen)
+    period_summary: period ? await periodSummary(w, period, day) : null,
     pagination: { page: pg, limit: lim, total, total_pages: totalPages, has_more: pg < totalPages },
   };
 };

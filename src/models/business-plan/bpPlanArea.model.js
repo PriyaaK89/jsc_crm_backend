@@ -104,8 +104,42 @@ const optionsFor = async (employeeId) => {
   return out;
 };
 
+// ------------------------------------------------------------------ NEW (Dec 2026): several areas
+// A plan may be made for SEVERAL of the employee's assigned areas (all of one state). The first one
+// stays in business_plans.area_* (so every existing screen, approval and report works as before);
+// the full list is in business_plan_areas (sql/EN3). Before EN3 only the first area is kept.
+let listProbe = null;
+const hasListTable = async () => {
+  if (listProbe && (listProbe.ok || Date.now() - listProbe.at < 60000)) return listProbe.ok;
+  let ok = false;
+  try {
+    await db.query("SELECT plan_id, area_key FROM business_plan_areas LIMIT 0");
+    ok = true;
+  } catch (e) {
+    ok = false;
+  }
+  listProbe = { ok, at: Date.now() };
+  return ok;
+};
+
+const saveList = async (runner, planId, list) => {
+  if (!(await hasListTable())) return;
+  await runner.query("DELETE FROM business_plan_areas WHERE plan_id = ?", [planId]);
+  if (!list || !list.length) return;
+  await runner.query(
+    `INSERT INTO business_plan_areas (plan_id, position, area_key, area_label, area_state_id) VALUES ?`,
+    [list.map((o, i) => [planId, i + 1, o.key, String(o.label || "").slice(0, 255), o.state_id || null])],
+  );
+};
+
 // the business_plans.area_* values of an option (null = clear)
-const toColumns = (opt) =>
+// CHANGED (Dec 2026): list = every chosen area (the first is `opt`); saved by saveColumns
+const toColumns = (opt, list) => {
+  const cols = toColumnsOne(opt);
+  cols.__list = opt ? (list && list.length ? list : [opt]) : []; // not a column: saveColumns writes it to business_plan_areas
+  return cols;
+};
+const toColumnsOne = (opt) =>
   opt
     ? {
       area_key: opt.key,
@@ -124,6 +158,7 @@ const saveColumns = async (runner, planId, cols) => {
     `UPDATE business_plans SET ${AREA_COLUMNS.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`,
     [...AREA_COLUMNS.map((c) => (cols[c] === undefined ? null : cols[c])), planId],
   );
+  if (cols.__list !== undefined) await saveList(runner, planId, cols.__list); // NEW (Dec 2026)
 };
 
 // ------------------------------------------------------------------ read
@@ -149,12 +184,36 @@ const attach = async (items) => {
   const ids = list.map((p) => p.id);
   const [rows] = await db.query(`SELECT id, ${AREA_COLUMNS.join(", ")} FROM business_plans WHERE id IN (?)`, [ids]);
   const map = new Map(rows.map((r) => [Number(r.id), shape(r)]));
+  // NEW (Dec 2026): every area of the plan (business_plan_areas); a plan saved with one area
+  // (or before EN3) has just its area
+  const many = new Map();
+  if (await hasListTable()) {
+    const [lrows] = await db.query(
+      `SELECT plan_id, area_key, area_label, area_state_id FROM business_plan_areas
+        WHERE plan_id IN (?) ORDER BY plan_id, position, id`,
+      [ids],
+    );
+    for (const r of lrows) {
+      const pid = Number(r.plan_id);
+      if (!many.has(pid)) many.set(pid, []);
+      many.get(pid).push({
+        key: r.area_key,
+        kind: String(r.area_key).startsWith("T:") ? "TERRITORY" : "AREA",
+        label: r.area_label || "",
+        state_id: r.area_state_id === null || r.area_state_id === undefined ? null : Number(r.area_state_id),
+      });
+    }
+  }
   for (const p of list) {
     const a = map.get(Number(p.id)) || null;
     p.assigned_area = a;
     p.area_key = a ? a.key : null;
+    const all = a ? (many.get(Number(p.id)) || [a]) : [];
+    p.assigned_areas = all; // NEW (Dec 2026)
+    p.area_keys = all.map((x) => x.key);
+    p.area_labels = all.map((x) => x.label).join(", ");
   }
   return items;
 };
 
-module.exports = { AREA_COLUMNS, hasColumns, installed, optionsFor, toColumns, saveColumns, attach };
+module.exports = { AREA_COLUMNS, hasColumns, installed, optionsFor, toColumns, saveColumns, attach, hasListTable, saveList, _resetListProbe: () => { listProbe = null; } };

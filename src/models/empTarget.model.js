@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { newDistributorOwnerSql } = require("../utils/ledgerOwner"); // NEW (Dec 2026)
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026): cancelled vouchers never count
 
 // Shared SELECT for list + single. Dates are formatted in SQL to avoid timezone shifts.
 const TARGET_SELECT = `
@@ -64,6 +65,7 @@ const getCollectionAchievement = async ({ id, user_id, start_date, end_date }) =
       WHERE r.employee_under_id = ?
         AND r.receipt_date >= ?
         AND r.receipt_date < DATE_ADD(?, INTERVAL 1 DAY)
+        AND ${VC.active("RECEIPT", "r.id")}
       `,
       [user_id, start_date, end_date]
     );
@@ -91,6 +93,7 @@ const getCollectionAchievement = async ({ id, user_id, start_date, end_date }) =
     WHERE r.employee_under_id = ?
       AND r.receipt_date >= ?
       AND r.receipt_date < DATE_ADD(?, INTERVAL 1 DAY)
+      AND ${VC.active("RECEIPT", "r.id")}
     `,
     [id, id, user_id, start_date, end_date]
   );
@@ -124,6 +127,7 @@ const getSaleReturns = async ({ user_id, start_date, end_date }, categoryIds) =>
       INNER JOIN credit_note_items ci ON ci.credit_note_id = cn.id
       INNER JOIN stock_items st ON st.id = ci.stock_item_id
       WHERE cn.status = 'ACTIVE'
+        AND ${VC.active("CREDIT_NOTE", "cn.id")}
         AND ${CN_EMPLOYEE} = ?
         AND cn.credit_note_date >= ?
         AND cn.credit_note_date < DATE_ADD(?, INTERVAL 1 DAY)
@@ -138,6 +142,7 @@ const getSaleReturns = async ({ user_id, start_date, end_date }, categoryIds) =>
       FROM credit_notes cn
       LEFT JOIN sales os ON os.id = cn.original_sale_id
       WHERE cn.status = 'ACTIVE'
+        AND ${VC.active("CREDIT_NOTE", "cn.id")}
         AND ${CN_EMPLOYEE} = ?
         AND cn.credit_note_date >= ?
         AND cn.credit_note_date < DATE_ADD(?, INTERVAL 1 DAY)
@@ -187,6 +192,7 @@ const getGrossSales = async (target, categoryIds) => {
           AND s.sales_date >= ?
           AND s.sales_date < DATE_ADD(?, INTERVAL 1 DAY)
           AND st.stock_category_id IN (?)
+          AND ${VC.active("SALES", "s.id")}
         `,
         [user_id, start_date, end_date, categoryIds]
       );
@@ -198,6 +204,7 @@ const getGrossSales = async (target, categoryIds) => {
         WHERE COALESCE(s.assign_employee_id, s.employee_under_id) = ?
           AND s.sales_date >= ?
           AND s.sales_date < DATE_ADD(?, INTERVAL 1 DAY)
+          AND ${VC.active("SALES", "s.id")}
         `,
         [user_id, start_date, end_date]
       );

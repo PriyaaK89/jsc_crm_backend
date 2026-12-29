@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026)
 const {getCurrentLedgerBalance} = require("../models/ledger.model")
 
 exports.getSalesLedgerDropdown = async () => {
@@ -287,7 +288,8 @@ exports.getAvailableStock = async ( connection, stockItemId, godownId, batchNo =
         AS available_stock
         FROM stock_transactions
         WHERE stock_item_id = ?
-        AND godown_id = ? `;
+        AND godown_id = ?
+        AND ${VC.activeStock("stock_transactions")} `; // NEW (Dec 2026): cancelled vouchers' stock does not count
 
     const params = [ stockItemId, godownId ];
 
@@ -822,7 +824,7 @@ exports.getEmployeeOrderStats = async (employeeId) => {
     `
     SELECT
       COUNT(*) AS total_orders,
-      COALESCE(SUM(CASE WHEN ta.status = 'APPROVED' THEN 1 ELSE 0 END), 0) AS approved,
+      COALESCE(SUM(CASE WHEN ta.status = 'APPROVED' AND NOT (${VC.cancelled("SALES", "ta.final_transaction_id")}) THEN 1 ELSE 0 END), 0) AS approved,
       COALESCE(SUM(CASE WHEN ta.status = 'PENDING'  THEN 1 ELSE 0 END), 0) AS pending
     FROM transaction_approvals ta
     WHERE ta.transaction_type = 'SALES'
@@ -852,7 +854,8 @@ exports.getEmployeeOrderHistory = async (employeeId, filter, limit, offset, rang
       ta.status,
       ta.created_at,
       ta.current_status_message,
-      ta.payload_json
+      ta.payload_json,
+      CASE WHEN ta.status = 'APPROVED' AND ${VC.cancelled("SALES", "ta.final_transaction_id")} THEN 1 ELSE 0 END AS is_cancelled
     FROM transaction_approvals ta
     WHERE ta.transaction_type = 'SALES'
       AND ta.created_by = ?
@@ -893,9 +896,11 @@ exports.getEmployeeOrderHistory = async (employeeId, filter, limit, offset, rang
   const rows = parsed.map(({ a, payload }) => ({
     id: a.id,
     order_no: a.order_no,
-    status: a.status,
+    // CHANGED (Dec 2026): an approved order whose sales voucher was cancelled shows as CANCELLED
+    status: Number(a.is_cancelled) === 1 ? "CANCELLED" : a.status,
+    is_cancelled: Number(a.is_cancelled) === 1,
     created_at: a.created_at,
-    status_message: a.current_status_message,
+    status_message: Number(a.is_cancelled) === 1 ? "Sales voucher cancelled" : a.current_status_message,
     customer_name:
       ledgerNames[Number(payload.customer_ledger_id)] ||
       payload.ledger_name ||

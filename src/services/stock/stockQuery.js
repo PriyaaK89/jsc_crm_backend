@@ -9,6 +9,7 @@
 // Every function takes a connection or the pool (anything with .query), so it can run
 // inside the caller's transaction.
 const db = require("../../config/db");
+const VC = require("../../utils/voucherCancel"); // NEW (Dec 2026): cancelled vouchers' stock does not count
 
 const round4 = (n) => Math.round(Number(n || 0) * 10000) / 10000;
 
@@ -23,7 +24,7 @@ const batchSql = (batchNo, params) => {
 const currentStock = async (conn, { itemId, godownId = null, batchNo = undefined }) => {
   const params = [itemId];
   let sql = `SELECT COALESCE(SUM(st.qty_in), 0) - COALESCE(SUM(st.qty_out), 0) AS qty
-             FROM stock_transactions st WHERE st.stock_item_id = ?`;
+             FROM stock_transactions st WHERE st.stock_item_id = ? AND ${VC.activeStock("st")}`;
   if (godownId) {
     sql += " AND st.godown_id = ?";
     params.push(godownId);
@@ -40,7 +41,7 @@ const stockByGodown = async (conn, itemId) => {
             COALESCE(SUM(st.qty_in), 0) - COALESCE(SUM(st.qty_out), 0) AS qty
      FROM stock_transactions st
      LEFT JOIN godowns g ON g.id = st.godown_id
-     WHERE st.stock_item_id = ?
+     WHERE st.stock_item_id = ? AND ${VC.activeStock("st")}
      GROUP BY st.godown_id, g.godown_name
      ORDER BY g.godown_name`,
     [itemId],
@@ -74,6 +75,7 @@ const batchBalances = async (conn, itemId, godownId, { includeNegative = false }
      FROM stock_transactions st
      WHERE st.stock_item_id = ? AND st.godown_id = ?
        AND st.batch_no IS NOT NULL AND st.batch_no <> ''
+       AND ${VC.activeStock("st")}
      GROUP BY st.batch_no
      HAVING ${includeNegative ? "qty <> 0" : "qty > 0"}
      ORDER BY st.batch_no ASC`,

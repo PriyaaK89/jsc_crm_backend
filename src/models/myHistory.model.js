@@ -3,6 +3,7 @@
 // Reads only existing tables (credit_notes, transaction_approvals, ledgers, users);
 // nothing is copied or written.
 const db = require("../config/db");
+const VC = require("../utils/voucherCancel"); // NEW (Dec 2026): cancelled vouchers
 
 // payload_json is longtext; parse safely (also double-encoded JSON)
 const parsePayload = (raw) => {
@@ -48,7 +49,7 @@ const getEmployeeCreditNoteHistory = async (employeeId, range, limit, offset) =>
             cn.voucher_no,
             DATE_FORMAT(cn.credit_note_date, '%Y-%m-%d') AS credit_note_date,
             cn.total_amount,
-            cn.status,
+            CASE WHEN ${VC.cancelled("CREDIT_NOTE", "cn.id")} THEN 'CANCELLED' ELSE cn.status END AS status, -- CHANGED (Dec 2026)
             cn.narration,
             cn.customer_ledger_id,
             l.ledger_name AS party_name,
@@ -73,7 +74,8 @@ const getEmployeeCreditNoteHistory = async (employeeId, range, limit, offset) =>
      FROM credit_notes cn
      WHERE cn.created_by = ?
        AND cn.credit_note_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
-       AND cn.credit_note_date < DATE_ADD(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)`,
+       AND cn.credit_note_date < DATE_ADD(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)
+       AND cn.status <> 'CANCELLED' AND ${VC.active("CREDIT_NOTE", "cn.id")}`, // CHANGED (Dec 2026): cancelled ones are not counted
     [employeeId],
   );
 

@@ -18,7 +18,9 @@ const row = (type, r, value, sign = 1, note = null) => ({
   source_type: type, source_id: Number(r.id), source_date: r.d ? String(r.d).slice(0, 10) : null,
   employee_id: r.emp === null || r.emp === undefined ? null : Number(r.emp), value: num(value), sign, note: note ? String(note).slice(0, 255) : null,
 });
-const NOT_BOUNCED = "NOT EXISTS (SELECT 1 FROM abs_payments ap WHERE ap.receipt_id = r.id AND ap.status = ?)";
+const VC = require("../../../utils/voucherCancel"); // NEW (Dec 2026)
+// CHANGED (Dec 2026): + the receipt is not cancelled (no new parameter)
+const NOT_BOUNCED = `NOT EXISTS (SELECT 1 FROM abs_payments ap WHERE ap.receipt_id = r.id AND ap.status = ?) AND ${VC.active("RECEIPT", "r.id")}`;
 
 // Calculation detail (View): voucher / booking / party reference for each stored source row.
 // Read-only, and only columns the source queries in this file and incentiveSource.model.js
@@ -198,6 +200,7 @@ const overdueRecoveryRows = async (conn, { employeeIds, start, end }) => {
        INNER JOIN receipts r ON r.id = rbr.receipt_id
       WHERE rbr.reference_type = ? AND rbr.dr_cr = ? AND rbr.sales_bill_reference_id IN (?)
         AND r.receipt_date <= ?
+        AND ${VC.active("RECEIPT", "r.id")}
       ORDER BY r.receipt_date, rbr.id`,
     [V.OVERDUE_REFERENCE_TYPE, V.OVERDUE_DR_CR, billIds, end]
   );

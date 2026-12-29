@@ -5,6 +5,7 @@ const plan = require("./bpPlan.model");
 const actuals = require("./bpActuals.model");
 const T = require("./bpTargets.model");
 const abs = require("./bpAbs.model");
+const ABS = require("./bpProductAbs"); // NEW (Dec 2026): product line ABS qty / value / per kg
 
 const num = (v) => Number(v) || 0;
 const round = (v) => Math.round(num(v) * 100) / 100;
@@ -103,7 +104,8 @@ const productLinesFor = async (planIds) => {
   if (!planIds.length) return [];
   const [rows] = await db.query(
     `SELECT pl.id, pl.plan_id, pl.stock_item_id, si.item_name AS name, sc.name AS category,
-            pl.qty_target, pl.value_target, pl.prev_year_qty, pl.prev_year_value
+            pl.qty_target, pl.value_target, pl.prev_year_qty, pl.prev_year_value,
+            ${await ABS.absSelect("pl")}
      FROM bp_product_lines pl
      LEFT JOIN stock_items si ON si.id = pl.stock_item_id
      LEFT JOIN stock_categories sc ON sc.id = si.stock_category_id
@@ -197,6 +199,7 @@ const productPerformance = async (planIds, settings) => {
       performance: performance(achievement, settings.thresholds),
       prev_year_qty: num(l.prev_year_qty) || a.prev_qty,
       prev_year_value: num(l.prev_year_value) || a.prev_value,
+      ...ABS.absFields(l), // NEW (Dec 2026): ABS qty / value / per kg (targets, no actuals)
     };
   });
 };

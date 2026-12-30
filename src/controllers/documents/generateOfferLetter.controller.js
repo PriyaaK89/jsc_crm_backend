@@ -1,4 +1,5 @@
 const db = require("../../config/db");
+const hrDraft = require("../hrDraft.controller"); // NEW (Dec 2026 - Package HR): reference numbers held by drafts
 const {
   getFinancialYear,
   getCurrentMonth,
@@ -53,6 +54,20 @@ exports.getNextDocumentReference = async (req, res) => {
     }
 
     //--------------------------------------------------
+    // NEW (Dec 2026 - Package HR): a saved draft keeps its reference number
+    //--------------------------------------------------
+
+    const draftRef = await hrDraft.draftReference(employee_id, document_type);
+    if (draftRef) {
+      return res.json({
+        success: true,
+        existing: false,
+        draft: true,
+        referenceNo: draftRef,
+      });
+    }
+
+    //--------------------------------------------------
     // Prefix
     //--------------------------------------------------
 
@@ -95,6 +110,10 @@ exports.getNextDocumentReference = async (req, res) => {
     );
 
     let maxNumber = 0;
+
+    // NEW (Dec 2026 - Package HR): numbers already given to saved drafts are not given again
+    const draftRefs = await hrDraft.draftReferencesLike(`${prefix}%`);
+    draftRefs.forEach((ref) => rows.push({ reference_no: ref }));
 
     rows.forEach((row) => {
       const parts = row.reference_no.split("/");

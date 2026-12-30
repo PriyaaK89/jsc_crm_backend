@@ -57,7 +57,7 @@ exports.createSales = async (req, res) => {
     const adrPlan = await adrSales.prepare(connection, data, {});
 
     await validateVoucherDate(connection, "SALES", data.sales_date);
-    const voucherData = await generateVoucherNo("SALES");
+    const voucherData = await generateVoucherNo("SALES", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     /* STOCK VALIDATION */

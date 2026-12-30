@@ -88,6 +88,7 @@ const transactionDocumentRoute = require("../src/routes/reports/transactionDocum
 const itemStockReportRoute = require("../src/routes/reports/itemStockReport.routes"); // NEW (stock-ledger)
 const testRoute = require("../src/routes/test.route");
 const generateOfferLetterRoute = require("../src/routes/documents/offerLetter.routes")
+const hrDraftRoute = require("../src/routes/hrDraft.routes"); // NEW (Dec 2026 - Package HR): letter + create-user drafts
 const penaltyRoute = require("../src/routes/penalty.routes")
 const whatsappRoutes = require("../src/routes/whatsapp.routes");
 // const reminderRoute = require("../src/routes/reminder.routes");
@@ -189,6 +190,7 @@ app.use(transactionDocumentRoute);
 app.use(itemStockReportRoute); // NEW (stock-ledger) — GET /reports/item-stock
 app.use(testRoute);
 app.use(generateOfferLetterRoute)
+app.use(hrDraftRoute); // NEW (Dec 2026 - Package HR)
 // app.use(reminderRoute);
 app.use(penaltyRoute)
 app.use("/api/whatsapp", whatsappRoutes);

@@ -52,7 +52,7 @@ exports.createPayment = async (req, res) => {
 
     await validateVoucherDate(connection, "PAYMENT", data.payment_date);
 
-    const voucherData = await generateVoucherNo("PAYMENT");
+    const voucherData = await generateVoucherNo("PAYMENT", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     let attachment = null;

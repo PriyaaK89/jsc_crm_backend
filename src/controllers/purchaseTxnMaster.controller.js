@@ -82,7 +82,7 @@ exports.createPurchase = async (req, res) => {
 
     await validateVoucherDate(connection, "PURCHASE", data.purchase_date);
 
-    const voucherData = await generateVoucherNo("PURCHASE");
+    const voucherData = await generateVoucherNo("PURCHASE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     const purchaseId = await purchaseModel.createPurchase(connection, {

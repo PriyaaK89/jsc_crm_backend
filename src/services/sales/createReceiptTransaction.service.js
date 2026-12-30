@@ -6,7 +6,7 @@ const validateVoucherDate = require("../../utils/validateVoucherDate");
 exports.executeApprovedReceipt = async (connection, payload, createdBy) => {
   await validateVoucherDate(connection, "RECEIPT", payload.receipt_date);
 
-  const voucherData = await generateVoucherNo("RECEIPT");
+  const voucherData = await generateVoucherNo("RECEIPT", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
   const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
   const receiptData = { ...payload, voucher_no, voucher_type_id, created_by: createdBy };

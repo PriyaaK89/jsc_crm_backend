@@ -25,7 +25,7 @@ exports.createReceipt = async (req, res) => {
 
     await validateVoucherDate(connection, "RECEIPT", data.receipt_date);
 
-    const voucherData = await generateVoucherNo("RECEIPT");
+    const voucherData = await generateVoucherNo("RECEIPT", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     let attachment = null;

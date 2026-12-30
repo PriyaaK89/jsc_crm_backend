@@ -2,6 +2,7 @@
 const minioClient = require("../config/minio");
 const minioPublicClient = require("../config/minioPublic");
 const db = require("../config/db");
+const hrDraft = require("./hrDraft.controller"); // NEW (Dec 2026 - Package HR): mark the letter draft as uploaded
 
 const BUCKET = process.env.MINIO_BUCKET;;
 
@@ -22,7 +23,20 @@ exports.uploadEmployeeLetter = async (req, res) => {
       });
     }
 
-    const cleanName = employee_name.replace(/\s+/g, "_").toLowerCase();
+    // NEW (Dec 2026 - Package HR): clear messages instead of a server error for a bad request
+    if (!employee_id || !Number.isInteger(Number(employee_id)) || Number(employee_id) <= 0) {
+      return res.status(400).json({
+        message: "Valid employee_id is required",
+      });
+    }
+    const looksPdf = file.mimetype === "application/pdf" || /\.pdf$/i.test(String(file.originalname || ""));
+    if (!looksPdf) {
+      return res.status(400).json({
+        message: "Only PDF files can be uploaded",
+      });
+    }
+
+    const cleanName = String(employee_name || "employee").replace(/\s+/g, "_").toLowerCase();
 
     const fileName = `employee/letter/${document_type}_${cleanName}_${employee_id}.pdf`;
 
@@ -58,6 +72,10 @@ exports.uploadEmployeeLetter = async (req, res) => {
     console.log("BODY:", req.body);
     console.log("REFERENCE:", req.body.reference_no);
     console.log(result);
+
+    // NEW (Dec 2026 - Package HR): the saved Offer / Joining Letter draft now shows "Uploaded".
+    // Never throws, so a draft problem cannot turn this successful upload into an error.
+    await hrDraft.markLetterUploaded(employee_id, document_type, reference_no, req.user?.id || null);
 
     res.json({
       message: "Letter uploaded successfully",

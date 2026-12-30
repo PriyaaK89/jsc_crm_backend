@@ -88,7 +88,7 @@ exports.createJournal = async (req, res) => {
             data.journal_date
         );
 
-        const voucherData = await generateVoucherNo("JOURNAL");
+        const voucherData = await generateVoucherNo("JOURNAL", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
 
         const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 

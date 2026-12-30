@@ -35,7 +35,7 @@ exports.createContra = async (req, res) => {
   "CONTRA",
   data.contra_date
 );
-    const voucherData = await generateVoucherNo("CONTRA");
+    const voucherData = await generateVoucherNo("CONTRA", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
 
     const {
       voucher_no,

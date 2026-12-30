@@ -375,15 +375,21 @@ const listDistributors = async ({ userIds, search, page, limit, excludePlanId = 
     params.push(excludePlanId);
   }
   if (search) {
-    where.push("l.ledger_name LIKE ?");
-    params.push(`%${search}%`);
+    // CHANGED (29 Dec 2026): by name OR mobile number (distributor contact in customers / ledger details)
+    where.push(`(l.ledger_name LIKE ?
+             OR EXISTS (SELECT 1 FROM customers c WHERE c.type = 'distributor' AND c.distributor_ledger_id = l.id AND c.contact_number LIKE ?)
+             OR EXISTS (SELECT 1 FROM ledger_other_details lod WHERE lod.ledger_id = l.id AND lod.contact LIKE ?))`);
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
   }
   const lim = Math.min(Math.max(Number(limit) || 30, 1), 100);
   const off = (Math.max(Number(page) || 1, 1) - 1) * lim;
   const [rows] = await db.query(
     `SELECT l.id AS ledger_id, l.ledger_name AS name, l.location, 'ACTIVE' AS status,
             gd.district_name_english AS district, gs.state_name AS state,
-            u.name AS employee_name
+            u.name AS employee_name,
+            (SELECT c.contact_number FROM customers c
+              WHERE c.type = 'distributor' AND c.distributor_ledger_id = l.id
+              LIMIT 1) AS contact_number
      FROM ledgers l
      INNER JOIN account_groups ag ON ag.id = l.group_id
      LEFT JOIN geo_districts gd ON gd.id = l.district_id
@@ -479,21 +485,50 @@ const getLastRetailerBusiness = async (retailerId) => {
   return rows[0] || null;
 };
 
+// IDs of hidden groups and all their child groups
+const getHiddenGroupIds = async () => {
+  const [groups] = await db.query(
+    "SELECT id, parent_id, hide_from_marketing FROM stock_groups",
+  );
+
+  const hidden = new Set(
+    groups.filter((g) => Number(g.hide_from_marketing) === 1).map((g) => g.id),
+  );
+
+  // a Set loop also visits items added during the loop, so all levels are covered
+  for (const parentId of hidden) {
+    for (const g of groups) {
+      if (g.parent_id === parentId) hidden.add(g.id);
+    }
+  }
+
+  return [...hidden];
+};
+
 const listProducts = async ({ search, page, limit }) => {
   const where = ["si.is_active = 1"];
   const params = [];
+
+  const hiddenIds = await getHiddenGroupIds();
+  if (hiddenIds.length) {
+    where.push("(si.stock_group_id IS NULL OR si.stock_group_id NOT IN (?))");
+    params.push(hiddenIds);
+  }
+
   if (search) {
     where.push("si.item_name LIKE ?");
     params.push(`%${search}%`);
   }
+
   const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
   const off = (Math.max(Number(page) || 1, 1) - 1) * lim;
+
   const [rows] = await db.query(
     `SELECT si.id, si.item_name AS name, sc.name AS category
      FROM stock_items si
      LEFT JOIN stock_categories sc ON sc.id = si.stock_category_id
      WHERE ${where.join(" AND ")}
-     ORDER BY si.item_name ASC
+     ORDER BY si.item_name ASC, si.id ASC
      LIMIT ? OFFSET ?`,
     [...params, lim, off],
   );

@@ -180,7 +180,7 @@ const linkedToBills = async (conn, type, voucher, bills) => {
            FROM journal_bill_references jbr
            INNER JOIN journal_entries je ON je.id = jbr.journal_entry_id
            INNER JOIN journal_master jm ON jm.id = je.journal_id
-          WHERE jbr.reference_type = 'AGST REF' AND jbr.reference_no IN (?) AND jbr.ledger_id IN (?)
+          WHERE jbr.reference_type IN ('AGST REF', 'AGAINST REF') AND jbr.reference_no IN (?) AND jbr.ledger_id IN (?)
             AND ${VC.active("JOURNAL", "jm.id")}
           GROUP BY jm.id, jm.voucher_no`, [refNos, ledgerIds]), "JOURNAL");
     }
@@ -318,7 +318,7 @@ const restorePlan = async (conn, type, id) => {
     const refs = await maybe(conn,
       `SELECT jbr.reference_no, jbr.ledger_id, SUM(jbr.amount) AS amount
          FROM journal_bill_references jbr INNER JOIN journal_entries je ON je.id = jbr.journal_entry_id
-        WHERE je.journal_id = ? AND jbr.reference_type = 'AGST REF' AND jbr.reference_no IS NOT NULL
+        WHERE je.journal_id = ? AND jbr.reference_type IN ('AGST REF', 'AGAINST REF') AND jbr.reference_no IS NOT NULL
         GROUP BY jbr.reference_no, jbr.ledger_id`, [id]);
     for (const r of refs) {
       const [s] = await conn.query(`SELECT id FROM sales_bill_references WHERE reference_no = ? AND ledger_id = ? ORDER BY id LIMIT 1`, [r.reference_no, r.ledger_id]);
@@ -446,7 +446,8 @@ const getCancellation = async (conn, rawType, id) => {
   const type = checkType(rawType);
   const rows = await maybe(conn,
     `SELECT vc.*, u.name AS cancelled_by_name FROM voucher_cancellations vc LEFT JOIN users u ON u.id = vc.cancelled_by
-      WHERE vc.voucher_type = ? AND vc.voucher_id = ?`, [type, id]);
+      WHERE vc.voucher_type = ? AND vc.voucher_id = ?
+      ORDER BY vc.id DESC`, [type, id]); // CHANGED (29 Dec 2026): newest first (history may hold a reactivated one)
   if (!rows.length) {
     // cancelled with the old button (before DV1): only the ledger flag is known
     const [lt] = await conn.query(
@@ -455,7 +456,8 @@ const getCancellation = async (conn, rawType, id) => {
     if (!lt.length) return null;
     return { voucher_type: type, voucher_id: Number(id), reason: null, source: "LEGACY", cancelled_at: lt[0].cancelled_at, cancelled_by: lt[0].cancelled_by, cancelled_by_name: lt[0].cancelled_by_name || null, details: null };
   }
-  const r = rows[0];
+  // the live one (live_flag = 1, sql/VD1) when there is one, else the newest
+  const r = rows.find((x) => x.live_flag === undefined || Number(x.live_flag) === 1) || rows[0];
   return { ...r, id: Number(r.id), voucher_id: Number(r.voucher_id), amount: r2(r.amount), details: parseDetails(r.details_json), details_json: undefined };
 };
 
@@ -484,4 +486,375 @@ const listCancellations = async (conn, { type, from, to, search, page = 1, limit
   }
 };
 
-module.exports = { CONFIG, TYPES, VoucherCancelError, checkType, preview, cancelVoucher, getCancellation, listCancellations, restoreBill, _statusCache: statusCache };
+
+// =====================================================================================
+// NEW (29 Dec 2026): REACTIVATE a cancelled voucher, and DELETE a voucher permanently.
+// =====================================================================================
+
+// sql/VD1 added: voucher_cancellations.live_flag / reactivated_* and the deleted_vouchers table
+const hasColumn = async (conn, table, column) => {
+  try {
+    await conn.query(`SELECT ${column} FROM ${table} WHERE 1 = 0`);
+    return true;
+  } catch (e) {
+    if (NO_TABLE(e) || BAD_FIELD(e)) return false;
+    throw e;
+  }
+};
+const needVd1 = async (conn, what) => {
+  const ok = (await hasColumn(conn, "voucher_cancellations", "live_flag")) && (await hasColumn(conn, "deleted_vouchers", "snapshot_json"));
+  if (!ok) throw new VoucherCancelError(503, `${what} is not set up yet: run sql/VD1_voucher_reactivate_delete.sql`, "NOT_SET_UP");
+};
+
+// stock a voucher would take OUT again (sale / debit note being reactivated): never below zero
+const stockOutShortfalls = async (conn, type, id) => {
+  if (!["SALES", "DEBIT_NOTE"].includes(type)) return [];
+  const [rows] = await conn.query(
+    `SELECT st.stock_item_id, st.godown_id, st.batch_no, SUM(st.qty_out) AS qty_out, MAX(si.item_name) AS item_name
+       FROM stock_transactions st LEFT JOIN stock_items si ON si.id = st.stock_item_id
+      WHERE st.reference_type = ? AND st.reference_id = ? AND st.qty_out > 0
+      GROUP BY st.stock_item_id, st.godown_id, st.batch_no`,
+    [type, id]
+  );
+  const out = [];
+  for (const r of rows) {
+    const params = [r.stock_item_id, r.godown_id];
+    let batch = "";
+    if (r.batch_no !== null && r.batch_no !== undefined && r.batch_no !== "") { batch = " AND st.batch_no = ?"; params.push(r.batch_no); }
+    const [[s]] = await conn.query(
+      `SELECT COALESCE(SUM(st.qty_in), 0) - COALESCE(SUM(st.qty_out), 0) AS available
+         FROM stock_transactions st
+        WHERE st.stock_item_id = ? AND st.godown_id <=> ?${batch} AND ${VC.activeStock("st")}`,
+      params
+    );
+    const after = Number(s.available) - Number(r.qty_out);
+    if (after < -0.0005) {
+      out.push({ type: "STOCK", voucher_no: `${r.item_name || `item #${r.stock_item_id}`}${r.batch_no ? ` (batch ${r.batch_no})` : ""}`,
+        id: Number(r.stock_item_id), amount: Math.round(after * 1000) / 1000 });
+    }
+  }
+  return out;
+};
+
+// take an adjusted amount off a bill again (reactivated receipt / payment / note / journal)
+const reduceBill = async (conn, table, id, amount) => {
+  const amt = r2(amount);
+  if (!(amt > 0)) return 0;
+  const done = table === "sales_bill_references" ? "RECEIVED" : "PAID";
+  const [res] = await conn.query(
+    `UPDATE ${table}
+        SET status = CASE WHEN pending_amount - ? <= 0 THEN '${done}'
+                          WHEN pending_amount - ? >= bill_amount THEN 'PENDING'
+                          ELSE 'PARTIAL' END,
+            pending_amount = GREATEST(pending_amount - ?, 0)
+      WHERE id = ? AND pending_amount >= ?`,
+    [amt, amt, amt, id, amt - 0.004]
+  );
+  return res.affectedRows || 0;
+};
+
+const liveCancellation = async (conn, type, id) => {
+  const rows = await maybe(conn,
+    `SELECT * FROM voucher_cancellations WHERE voucher_type = ? AND voucher_id = ? AND live_flag = 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+    [type, id]);
+  if (!rows.length) return null;
+  return { ...rows[0], details: parseDetails(rows[0].details_json) };
+};
+
+// what reactivating would need: blockers (bills no longer pending, discount used up, stock)
+const reactivationPlan = async (conn, type, v, log) => {
+  const blockers = [];
+  const d = (log && log.details) || {};
+  if (log && String(log.source || "") === "LEGACY" && d.fixed_by === "DV2") {
+    blockers.push({ type: "LEGACY_FIXED", voucher_no: v.voucher_no || `#${v.id}`, id: Number(v.id), amount: 0 });
+    return { blockers, d };
+  }
+  for (const b of d.bills_restored || []) {
+    const [rows] = await conn.query(`SELECT id, reference_no, pending_amount FROM ${b.table} WHERE id = ?`, [b.id]);
+    const pending = rows[0] ? r2(rows[0].pending_amount) : 0;
+    if (!rows.length || pending < r2(b.amount) - 0.004) {
+      blockers.push({ type: "BILL_PENDING", voucher_no: (rows[0] && rows[0].reference_no) || b.reference_no || `bill #${b.id}`, id: Number(b.id), amount: pending, needed: r2(b.amount) });
+    }
+  }
+  for (const a of d.adr_released || []) {
+    const [rows] = await conn.query(
+      `SELECT u.status, i.approved_qty, i.used_qty, i.reserved_qty FROM adr_utilizations u
+         LEFT JOIN adr_request_items i ON i.id = u.request_item_id WHERE u.id = ?`, [a.utilization_id]);
+    const r = rows[0];
+    const free = r ? Number(r.approved_qty || 0) - Number(r.used_qty || 0) - Number(r.reserved_qty || 0) : 0;
+    if (!r || String(r.status) !== "RELEASED" || free < Number(a.qty) - 0.0005) {
+      blockers.push({ type: "ADR_USED", voucher_no: `discount request #${a.request_id}`, id: Number(a.request_id), amount: Math.max(free, 0), needed: Number(a.qty) });
+    }
+  }
+  blockers.push(...(await stockOutShortfalls(conn, type, v.id)));
+  return { blockers, d };
+};
+
+const REACT_LABEL = {
+  BILL_PENDING: "Bill", ADR_USED: "Additional discount", STOCK: "Stock", LEGACY_FIXED: "Old cancellation",
+};
+const blockMessage = (c, v, blockers, what) => {
+  const parts = blockers.map((b) => {
+    if (b.type === "BILL_PENDING") return `bill ${b.voucher_no} now has only ₹${r2(b.amount).toFixed(2)} pending (₹${r2(b.needed).toFixed(2)} needed)`;
+    if (b.type === "ADR_USED") return `${b.voucher_no} has only ${b.amount} free (${b.needed} needed)`;
+    if (b.type === "STOCK") return `stock of ${b.voucher_no} would go below zero (${b.amount})`;
+    if (b.type === "LEGACY_FIXED") return "it was cancelled before Dec 2026 and cleaned up by DV2; enter it again instead";
+    return `${b.type} ${b.voucher_no}`;
+  });
+  return `Cannot ${what} ${c.label} ${v.voucher_no || `#${v.id}`}: ${parts.join("; ")}.`;
+};
+
+// preview of reactivation (no change)
+const previewReactivate = async (conn, rawType, id) => {
+  const type = checkType(rawType);
+  const { c, v, lt } = await loadVoucher(conn, type, id);
+  const info = describe(type, c, v, lt);
+  if (!isCancelledNow(c, v, lt)) return { ...info, is_cancelled: false, can_reactivate: false, blockers: [], problem: "This voucher is not cancelled." };
+  const log = (await hasColumn(conn, "voucher_cancellations", "live_flag")) ? await liveCancellation(conn, type, id) : null;
+  const { blockers, d } = await reactivationPlan(conn, type, v, log);
+  return {
+    ...info, is_cancelled: true, can_reactivate: blockers.length === 0, blockers,
+    cancellation: await getCancellation(conn, type, id),
+    bills_back: (d.bills_restored || []).map((b) => ({ reference_no: b.reference_no, amount: r2(b.amount) })),
+    adr_back: (d.adr_released || []).length,
+  };
+};
+
+// conn must be inside a transaction (the caller commits / rolls back)
+const reactivateVoucher = async (conn, { type: rawType, id, reason, userId }) => {
+  const type = checkType(rawType);
+  const why = String(reason || "").trim();
+  if (why.length < 3) throw new VoucherCancelError(400, "Give the reason for reactivating (at least 3 characters)", "REASON_REQUIRED");
+  await needVd1(conn, "Voucher reactivation");
+  const { c, v, lt } = await loadVoucher(conn, type, id, { lock: true });
+  if (!isCancelledNow(c, v, lt)) throw new VoucherCancelError(409, `${c.label} ${v.voucher_no || `#${id}`} is not cancelled`, "NOT_CANCELLED");
+  const log = await liveCancellation(conn, type, id);
+  const { blockers, d } = await reactivationPlan(conn, type, v, log);
+  if (blockers.length) throw new VoucherCancelError(409, blockMessage(c, v, blockers, "reactivate"), "REACTIVATE_BLOCKED", { linked: blockers });
+
+  // 1) ledger entries count again (exactly the flagged ones; nothing is inserted -> no duplicates)
+  const [up] = await conn.query(
+    `UPDATE ledger_transactions SET is_cancelled = 0, cancelled_at = NULL, cancelled_by = NULL
+      WHERE transaction_type = ? AND reference_id = ? AND is_cancelled = 1`,
+    [type, id]
+  );
+  if (!up.affectedRows) throw new VoucherCancelError(409, "The voucher changed while reactivating; please try again", "CONFLICT");
+
+  // 2) its own status back
+  if (c.hasStatus) {
+    const before = d.status_before && String(d.status_before).toUpperCase() !== "CANCELLED" ? d.status_before : "ACTIVE";
+    await conn.query(`UPDATE ${c.table} SET status = ? WHERE id = ?`, [before, id]);
+  }
+
+  // 3) its own bills (sales / purchase) back to what they were
+  for (const b of d.bills_voided || []) {
+    await conn.query(`UPDATE ${b.table} SET pending_amount = ?, status = ? WHERE id = ?`, [r2(b.pending_before), b.status_before || "PENDING", b.id]);
+  }
+
+  // 4) the bills it was adjusted against are reduced again (checked above: enough pending)
+  for (const b of d.bills_restored || []) {
+    const n = await reduceBill(conn, b.table, b.id, b.amount);
+    if (!n) throw new VoucherCancelError(409, `Bill ${b.reference_no || `#${b.id}`} changed while reactivating; please try again`, "CONFLICT");
+  }
+
+  // 5) the additional discount the sale used is used again
+  for (const a of d.adr_released || []) {
+    const [u] = await conn.query(`SELECT sales_item_id FROM adr_utilizations WHERE id = ?`, [a.utilization_id]);
+    const salesItemId = u[0] ? u[0].sales_item_id : null;
+    const [res] = await conn.query(
+      `UPDATE adr_utilizations SET status = 'CONSUMED', live_key = ?, released_by = NULL, released_at = NULL, release_reason = NULL
+        WHERE id = ? AND status = 'RELEASED'`,
+      [salesItemId ? `S${salesItemId}` : null, a.utilization_id]
+    );
+    if (!res.affectedRows) throw new VoucherCancelError(409, "The additional discount changed while reactivating; please try again", "CONFLICT");
+    await conn.query(`UPDATE adr_request_items SET used_qty = used_qty + ?, used_amount = used_amount + ? WHERE id = ?`, [Number(a.qty) || 0, r2(a.discount_amount), a.request_item_id || (await itemOf(conn, a.utilization_id))]);
+    await conn.query(`UPDATE adr_requests SET utilized_discount_value = utilized_discount_value + ? WHERE id = ?`, [r2(a.discount_amount), a.request_id]);
+    await conn.query(
+      `INSERT INTO adr_history (request_id, request_item_id, event, actor_id, actor_role, remarks, data_json)
+       VALUES (?, ?, 'UTILIZED', ?, 'ACCOUNTS', ?, ?)`,
+      [a.request_id, a.request_item_id || null, userId || null, `Sales voucher ${v.voucher_no || id} reactivated — discount used again`,
+        JSON.stringify({ sale_id: Number(id), utilization_id: a.utilization_id })]
+    );
+  }
+
+  // 6) history: the cancellation row is closed (kept), so the voucher can be cancelled again later
+  if (log) {
+    await conn.query(
+      `UPDATE voucher_cancellations SET live_flag = NULL, reactivated_at = NOW(), reactivated_by = ?, reactivation_reason = ? WHERE id = ?`,
+      [userId || null, why.slice(0, 500), log.id]
+    );
+  } else {
+    // cancelled with the old button before Dec 2026 (no history row): write one, already closed
+    const info0 = describe(type, c, v, lt);
+    await conn.query(
+      `INSERT INTO voucher_cancellations (voucher_type, voucher_id, voucher_no, voucher_date, party_ledger_id, amount, reason, cancelled_by,
+                                          source, details_json, live_flag, reactivated_at, reactivated_by, reactivation_reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'LEGACY', NULL, NULL, NOW(), ?, ?)`,
+      [type, id, info0.voucher_no, info0.voucher_date, info0.party_ledger_id, info0.amount, "Cancelled with the old Cancel button", userId || null, why.slice(0, 500)]
+    );
+  }
+  return { ...describe(type, c, v, lt), reason: why, reactivated: true };
+};
+const itemOf = async (conn, utilizationId) => {
+  const [r] = await conn.query(`SELECT request_item_id FROM adr_utilizations WHERE id = ?`, [utilizationId]);
+  return r[0] ? r[0].request_item_id : null;
+};
+
+// ------------------------------------------------------------------ permanent delete
+// child rows of each voucher type (deleted with it; all copied to deleted_vouchers first)
+const CHILDREN = {
+  SALES: [
+    { table: "sales_item_batches", where: "sales_item_id IN (SELECT id FROM sales_items WHERE sale_id = ?)" },
+    { table: "sales_items", where: "sale_id = ?" },
+    { table: "sales_extra_ledgers", where: "sale_id = ?" },
+    { table: "sales_bill_references", where: "sale_id = ?" },
+  ],
+  PURCHASE: [
+    { table: "purchase_item_batches", where: "purchase_item_id IN (SELECT id FROM purchase_items WHERE purchase_id = ?)" },
+    { table: "purchase_items", where: "purchase_id = ?" },
+    { table: "purchase_bill_references", where: "purchase_id = ?" },
+  ],
+  RECEIPT: [
+    { table: "receipt_bill_references", where: "receipt_id = ?" },
+    { table: "receipt_entries", where: "receipt_id = ?" },
+  ],
+  PAYMENT: [
+    { table: "payment_bill_references", where: "payment_id = ?" },
+    { table: "payment_entries", where: "payment_id = ?" },
+  ],
+  CREDIT_NOTE: [
+    { table: "credit_note_bill_references", where: "credit_note_id = ?" },
+    { table: "credit_note_items", where: "credit_note_id = ?" },
+  ],
+  DEBIT_NOTE: [
+    { table: "debit_note_bill_references", where: "debit_note_id = ?" },
+    { table: "debit_note_items", where: "debit_note_id = ?" },
+  ],
+  JOURNAL: [
+    { table: "journal_bill_references", where: "journal_entry_id IN (SELECT id FROM journal_entries WHERE journal_id = ?)" },
+    { table: "journal_entries", where: "journal_id = ?" },
+  ],
+  CONTRA: [
+    { table: "contra_entries", where: "contra_id = ?" },
+  ],
+};
+
+// the counting part of a voucher number: last group of digits ("SAL/00144" -> 144)
+const seqOf = (voucherNo) => {
+  const m = String(voucherNo || "").match(/(\d+)\D*$/);
+  return m ? Number(m[1]) : null;
+};
+
+// the voucher's number can be used again when it is the LATEST of its voucher type
+const numberRollback = async (conn, v) => {
+  const vtId = Number(v.voucher_type_id) || null;
+  if (!vtId || !v.voucher_no) return { reused: false, reason: "no voucher type" };
+  const [rows] = await conn.query(`SELECT id, numbering_method, current_sequence, starting_number FROM voucher_types WHERE id = ? FOR UPDATE`, [vtId]);
+  if (!rows.length) return { reused: false, reason: "voucher type not found" };
+  const vt = rows[0];
+  if (String(vt.numbering_method || "").toUpperCase() === "MANUAL") return { reused: false, reason: "manual numbering" };
+  const seq = seqOf(v.voucher_no);
+  if (seq === null || Number(vt.current_sequence) !== seq) return { reused: false, reason: "not the latest voucher" };
+  await conn.query(`UPDATE voucher_types SET current_sequence = ? WHERE id = ? AND current_sequence = ?`, [seq - 1, vtId, seq]);
+  return { reused: true, voucher_type_id: vtId, next_sequence: seq };
+};
+
+const deletePlan = async (conn, type, c, v, lt) => {
+  const cancelled = isCancelledNow(c, v, lt);
+  let log = null;
+  if (cancelled && (await hasColumn(conn, "voucher_cancellations", "live_flag"))) log = await liveCancellation(conn, type, v.id);
+  // effects already reversed by the cancellation service (or by DV2): nothing more to give back
+  const reversed = cancelled && !!log && (String(log.source || "") === "CRM" || (log.details && log.details.fixed_by === "DV2"));
+  let linked = [];
+  if (!cancelled || !reversed) {
+    linked = (await linkedFor(conn, type, v)).linked;
+    // a cancelled voucher's stock already does not count: its rows can go
+    if (cancelled) linked = linked.filter((l) => l.type !== "STOCK");
+  }
+  return { cancelled, reversed, log, linked };
+};
+
+const previewDelete = async (conn, rawType, id) => {
+  const type = checkType(rawType);
+  const { c, v, lt } = await loadVoucher(conn, type, id);
+  const info = describe(type, c, v, lt);
+  const { cancelled, reversed, linked } = await deletePlan(conn, type, c, v, lt);
+  const restores = reversed ? [] : await restorePlan(conn, type, id);
+  const vt = v.voucher_type_id ? (await conn.query(`SELECT current_sequence, numbering_method FROM voucher_types WHERE id = ?`, [v.voucher_type_id]))[0][0] : null;
+  const seq = seqOf(v.voucher_no);
+  return {
+    ...info, is_cancelled: cancelled, can_delete: linked.length === 0, linked,
+    restores: restores.map(({ table, id: bid, amount, reference_no }) => ({ bill: table === "sales_bill_references" ? "Sales bill" : "Purchase bill", id: bid, reference_no, amount })),
+    number_reusable: !!(vt && String(vt.numbering_method || "").toUpperCase() !== "MANUAL" && seq !== null && Number(vt.current_sequence) === seq),
+  };
+};
+
+// conn must be inside a transaction (the caller commits / rolls back)
+const deleteVoucher = async (conn, { type: rawType, id, reason, userId }) => {
+  const type = checkType(rawType);
+  const why = String(reason || "").trim();
+  if (why.length < 3) throw new VoucherCancelError(400, "Give the reason for deleting (at least 3 characters)", "REASON_REQUIRED");
+  await needVd1(conn, "Permanent voucher delete");
+  const { c, v, lt } = await loadVoucher(conn, type, id, { lock: true });
+  const { cancelled, reversed, linked } = await deletePlan(conn, type, c, v, lt);
+  if (linked.length) {
+    const list = linked.map((l) => `${LINK_LABEL[l.type] || l.type} ${l.voucher_no}`).join(", ");
+    const msg = linked.some((l) => l.type === "STOCK")
+      ? `Cannot delete: the stock would go below zero for ${list}. Cancel or correct the later sales first.`
+      : `Cannot delete ${c.label} ${v.voucher_no || `#${id}`}: ${list} ${linked.length === 1 ? "is" : "are"} linked to it. Delete or cancel ${linked.length === 1 ? "it" : "them"} first.`;
+    throw new VoucherCancelError(409, msg, "LINKED_VOUCHERS", { linked });
+  }
+
+  // 1) full copy first (audit): the voucher row, every child row, its ledger and stock rows
+  const snapshot = { voucher: v, ledger_transactions: lt, children: {} };
+  for (const ch of CHILDREN[type]) {
+    snapshot.children[ch.table] = await maybe(conn, `SELECT * FROM ${ch.table} WHERE ${ch.where}`, [id]);
+  }
+  snapshot.stock_transactions = await maybe(conn, `SELECT * FROM stock_transactions WHERE reference_type = ? AND reference_id = ?`, [type, id]);
+  if (type === "SALES") snapshot.adr_utilizations = await maybe(conn, `SELECT * FROM adr_utilizations WHERE sale_id = ?`, [id]);
+
+  // 2) an ACTIVE voucher gives back what it took (same as cancelling), before its rows go
+  const effects = {};
+  if (!cancelled || !reversed) {
+    const plan = await restorePlan(conn, type, id);
+    for (const p of plan) await restoreBill(conn, p.table, p.id, p.amount);
+    if (plan.length) effects.bills_restored = plan;
+    if (type === "SALES") {
+      const adr = await releaseAdr(conn, id, v.voucher_no, userId, `deleted: ${why}`);
+      if (adr.length) effects.adr_released = adr;
+    }
+  }
+
+  // 3) delete: children, stock, ledger, the voucher (in that order: no orphan rows)
+  for (const ch of CHILDREN[type]) {
+    try {
+      await conn.query(`DELETE FROM ${ch.table} WHERE ${ch.where}`, [id]);
+    } catch (e) {
+      if (!NO_TABLE(e)) throw e;
+    }
+  }
+  await conn.query(`DELETE FROM stock_transactions WHERE reference_type = ? AND reference_id = ?`, [type, id]);
+  await conn.query(`DELETE FROM ledger_transactions WHERE transaction_type = ? AND reference_id = ?`, [type, id]);
+  const [del] = await conn.query(`DELETE FROM ${c.table} WHERE id = ?`, [id]);
+  if (!del.affectedRows) throw new VoucherCancelError(409, "The voucher changed while deleting; please try again", "CONFLICT");
+
+  // 4) its number is used again when it was the latest of its voucher type (144 deleted before 145)
+  const number = await numberRollback(conn, v);
+
+  // 5) audit row
+  const info = describe(type, c, v, lt);
+  const [ins] = await conn.query(
+    `INSERT INTO deleted_vouchers (voucher_type, voucher_id, voucher_no, voucher_date, party_ledger_id, amount, voucher_type_id,
+                                   was_cancelled, number_reused, reason, deleted_by, snapshot_json, effects_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [type, id, info.voucher_no, info.voucher_date, info.party_ledger_id, info.amount, Number(v.voucher_type_id) || null,
+      cancelled ? 1 : 0, number.reused ? 1 : 0, why.slice(0, 500), userId || null, JSON.stringify(snapshot), JSON.stringify(effects)]
+  );
+  return { ...info, deleted: true, deletion_id: ins.insertId, was_cancelled: cancelled, number_reused: number.reused, ...effects };
+};
+
+module.exports = {
+  CONFIG, TYPES, VoucherCancelError, checkType, preview, cancelVoucher, getCancellation, listCancellations, restoreBill, _statusCache: statusCache,
+  // NEW (29 Dec 2026)
+  previewReactivate, reactivateVoucher, previewDelete, deleteVoucher, seqOf,
+};

@@ -432,7 +432,8 @@ exports.getPartyTransactionReport = async ({
       const [info] = await db.query(
         `SELECT vc.voucher_type, vc.voucher_id, vc.reason, vc.cancelled_at, u.name AS cancelled_by_name
            FROM voucher_cancellations vc LEFT JOIN users u ON u.id = vc.cancelled_by
-          WHERE ${cancelledRows.map(() => "(vc.voucher_type = ? AND vc.voucher_id = ?)").join(" OR ")}`,
+          WHERE ${cancelledRows.map(() => "(vc.voucher_type = ? AND vc.voucher_id = ?)").join(" OR ")}
+          ORDER BY vc.id ASC`, // CHANGED (29 Dec 2026): newest row wins (a voucher can be cancelled again after a reactivation)
         cancelledRows.flatMap((r) => [r.transaction_type, r.id]),
       );
       info.forEach((x) => keys.set(`${x.voucher_type}:${x.voucher_id}`, x));

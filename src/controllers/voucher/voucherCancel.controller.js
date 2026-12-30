@@ -57,6 +57,48 @@ exports.runCancel = runCancel;
 
 exports.cancel = (req, res) => runCancel(req, res, { type: req.params.type, id: req.params.id, reason: (req.body || {}).reason });
 
+// NEW (29 Dec 2026): reactivate a cancelled voucher / delete a voucher permanently
+//   GET  /vouchers/:type/:id/reactivate-preview      POST /vouchers/:type/:id/reactivate { reason }
+//   GET  /vouchers/:type/:id/delete-preview          POST /vouchers/:type/:id/delete     { reason }
+const inTransaction = async (req, res, work, okMessage) => {
+  let conn;
+  try {
+    const t = S.checkType(req.params.type);
+    const vid = toId(req.params.id);
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+    const data = await work(conn, { type: t, id: vid, reason: (req.body || {}).reason, userId: req.user.id });
+    await conn.commit();
+    return res.json({ success: true, message: okMessage(data, vid), data });
+  } catch (err) {
+    if (conn) { try { await conn.rollback(); } catch (_) { /* ignore */ } }
+    return send(res, err);
+  } finally {
+    if (conn && conn.release) conn.release();
+  }
+};
+
+exports.reactivatePreview = async (req, res) => {
+  try {
+    return res.json({ success: true, data: await S.previewReactivate(db, req.params.type, toId(req.params.id)) });
+  } catch (err) {
+    return send(res, err);
+  }
+};
+exports.reactivate = (req, res) =>
+  inTransaction(req, res, S.reactivateVoucher, (d, vid) => `${d.voucher_label} ${d.voucher_no || `#${vid}`} reactivated`);
+
+exports.deletePreview = async (req, res) => {
+  try {
+    return res.json({ success: true, data: await S.previewDelete(db, req.params.type, toId(req.params.id)) });
+  } catch (err) {
+    return send(res, err);
+  }
+};
+exports.remove = (req, res) =>
+  inTransaction(req, res, S.deleteVoucher, (d, vid) =>
+    `${d.voucher_label} ${d.voucher_no || `#${vid}`} deleted permanently${d.number_reused ? " — its number will be used for the next voucher" : ""}`);
+
 exports.getCancellation = async (req, res) => {
   try {
     const data = await S.getCancellation(db, req.params.type, toId(req.params.id));

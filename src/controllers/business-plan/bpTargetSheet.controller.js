@@ -652,12 +652,37 @@ const getQuarterTargets = wrap(async (req, res) => {
 //      the quarter's share of each, shown read-only on the sheet as a reference. Same visibility as
 //      quarter-targets: own targets, or a team member's.
 //   ?sheet_id=<id> instead: the sheet's employee, financial year and quarter (anyone who may open it)
+// CHANGED (29 Dec 2026): + summary { annual_sales, annual_collection, annual_new_distributor,
+//   quarter_sales, quarter_collection, quarter_new_distributor } for "8. Quarter Business Summary":
+//   annual = the targets' month plan within the whole financial year, quarter = within the quarter
+// CHANGED (30 Dec 2026): annual_* = the ORIGINAL assigned YEARLY target_amount (as GET /all-targets
+//   ?duration_type=YEARLY returns it for the financial year) and quarter_* = that yearly target / 4
+//   (quarterly reference). Before, both were month-plan shares, so a yearly target starting in
+//   December showed only Dec-Mar (e.g. Rs 8,00,000 instead of Rs 24,00,000).
+//   `yearly` = the details (period, target id); `types` (month plan of this quarter) is unchanged.
+const withSummary = async (userId, financialYear, quarterData) => {
+  const yr = await AT.yearlyAssignedFor(userId, financialYear);
+  return {
+    ...quarterData,
+    yearly: yr,
+    summary: {
+      annual_sales: yr.sales.annual_target,
+      annual_collection: yr.collection.annual_target,
+      annual_new_distributor: yr.new_distributor.annual_target,
+      quarter_sales: yr.sales.quarter_reference,
+      quarter_collection: yr.collection.quarter_reference,
+      quarter_new_distributor: yr.new_distributor.quarter_reference,
+      has_yearly_targets: yr.has_targets,
+    },
+  };
+};
+
 const getAssignedTargets = wrap(async (req, res) => {
   if (req.query.sheet_id !== undefined && req.query.sheet_id !== "") {
     const sh = await loadSheet({ ...req, params: { id: req.query.sheet_id } });
     const sb = sh.financial_year && sh.quarter ? H.quarterBounds(sh.financial_year, sh.quarter) : null;
     if (!sb) return ok(res, { financial_year: sh.financial_year || "", quarter: Number(sh.quarter) || 0, has_targets: false, types: [] });
-    return ok(res, { financial_year: sh.financial_year, quarter: Number(sh.quarter), ...(await AT.assignedTargetsFor(sh.user_id, sb)) });
+    return ok(res, { financial_year: sh.financial_year, quarter: Number(sh.quarter), ...(await withSummary(sh.user_id, sh.financial_year, await AT.assignedTargetsFor(sh.user_id, sb))) });
   }
   const financialYear = H.text(req.query.financial_year, "financial_year", { required: true, max: 20 });
   const quarter = Number(String(req.query.quarter || "").replace(/^Q/i, ""));
@@ -669,7 +694,35 @@ const getAssignedTargets = wrap(async (req, res) => {
     const visible = await H.visibleIds(req);
     if (!H.canSeeUser(visible, userId)) throw new HttpError(403, "You can see only your own or your team's targets");
   }
-  return ok(res, { financial_year: financialYear, quarter, ...(await AT.assignedTargetsFor(userId, bounds)) });
+  return ok(res, { financial_year: financialYear, quarter, ...(await withSummary(userId, financialYear, await AT.assignedTargetsFor(userId, bounds))) });
+});
+
+// NEW (29 Dec 2026): GET /lookups/assigned-targets?employee_id&financial_year
+//   -> the employee's assigned Sales / Collection / New Distributor targets (Target Management)
+//      for the whole financial year (Apr - Mar): shown read-only in the Create Business Plan form,
+//      above the ABS inputs. Nothing is saved on the plan; target logic is not changed.
+// CHANGED (30 Dec 2026): the ORIGINAL assigned yearly target_amount (same data as GET /all-targets
+//   ?duration_type=YEARLY for the financial year) - not divided, not a month-plan share, not
+//   effective / achieved / pending amounts.
+const getAssignedYearTargets = wrap(async (req, res) => {
+  const employeeId = H.toId(req.query.employee_id, "employee");
+  const financialYear = H.text(req.query.financial_year, "financial_year", { required: true, max: 20 });
+  if (employeeId !== req.user.id) await H.assertCanPlanFor(req, employeeId);
+  if (!H.fyStartYear(financialYear)) throw new HttpError(400, "Select a valid financial year");
+  const yr = await AT.yearlyAssignedFor(employeeId, financialYear);
+  return ok(res, {
+    employee_id: employeeId,
+    financial_year: financialYear,
+    from: yr.from,
+    to: yr.to,
+    has_targets: yr.has_targets,
+    yearly_sales_target: yr.sales.annual_target,
+    yearly_collection_target: yr.collection.annual_target,
+    yearly_new_distributor_target: yr.new_distributor.annual_target,
+    sales: yr.sales,
+    collection: yr.collection,
+    new_distributor: yr.new_distributor,
+  });
 });
 
 // GET /target-sheets?scope=mine|team|pending|all&status&financial_year&quarter&search&page&limit
@@ -1299,6 +1352,7 @@ const saveReview = wrap(async (req, res) => {
 module.exports = {
   prefill,
   getAssignedTargets, // NEW (Dec 2026)
+  getAssignedYearTargets, // NEW (29 Dec 2026)
   getQuarterTargets,
   listSheets,
   getSheet,

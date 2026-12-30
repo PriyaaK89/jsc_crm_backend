@@ -57,7 +57,7 @@ data.employee_under_id =
   data.debit_note_date
 );
 
-    const voucherData = await generateVoucherNo("DEBIT_NOTE");
+    const voucherData = await generateVoucherNo("DEBIT_NOTE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
     for (const item of data.items) {
       const purchasedQty = await debitNoteModel.getPurchasedQtyByInvoice(

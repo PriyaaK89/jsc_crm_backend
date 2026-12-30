@@ -78,6 +78,7 @@ router.post("/territory-managers/:userId/states/:stateId/revoke", activeUser, te
 router.get("/lookups/states", canView, settings.lookupStates);
 router.get("/lookups/employees", canView, settings.lookupEmployees);
 router.get("/lookups/distributors", canView, settings.lookupDistributors);
+router.get("/lookups/assigned-targets", canView, sheets.getAssignedYearTargets); // NEW (29 Dec 2026): Create Business Plan form
 router.get("/lookups/distributors/:ledgerId/profile", canView, settings.distributorProfile);
 router.get("/lookups/retailers", canView, settings.lookupRetailers);
 router.get("/lookups/retailers/:id/profile", canView, settings.retailerProfile);

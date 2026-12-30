@@ -482,7 +482,11 @@ const listDistributorLines = async (planId) => {
     `SELECT d.id, d.plan_id, d.ledger_id, l.ledger_name AS name, l.location,
             gd.district_name_english AS district,
             d.annual_target, d.seasonal_target, d.collection_target, d.seasonal_collection_target,
-            d.max_outstanding, d.expected_collection, d.previous_year_sales, d.growth_percent
+            d.max_outstanding, d.expected_collection, d.previous_year_sales, d.growth_percent,
+            -- NEW (29 Dec 2026): mobile, for the search in the Distributor Plan section
+            (SELECT c.contact_number FROM customers c
+              WHERE c.type = 'distributor' AND c.distributor_ledger_id = d.ledger_id
+              LIMIT 1) AS contact_number
      FROM bp_distributor_lines d
      LEFT JOIN ledgers l ON l.id = d.ledger_id
      LEFT JOIN geo_districts gd ON gd.id = l.district_id

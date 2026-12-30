@@ -255,6 +255,132 @@ const chunks = (ids) => {
     return out;
 };
 
+// NEW (29 Dec 2026): batches of item lines -> Map(lineId -> [{ batch_no, qty, mfg_date, expiry_date }])
+//   SALES: sales_item_batches (sales_item_id), PURCHASE: purchase_item_batches (purchase_item_id);
+//   credit / debit note lines carry their batch on the line itself
+const BATCH_SOURCES = {
+    SALES: { table: "sales_item_batches", key: "sales_item_id", extra: "" },
+    PURCHASE: { table: "purchase_item_batches", key: "purchase_item_id", extra: ", b.mfg_date, b.expiry_date" },
+};
+const lineBatches = async (type, lineIds) => {
+    const out = new Map();
+    const src = BATCH_SOURCES[type];
+    if (!src || !lineIds.length) return out;
+    for (const part of chunks(lineIds)) {
+        let rows = [];
+        try {
+            [rows] = await db.query(
+                `SELECT b.${src.key} AS line_id, b.batch_no, b.qty${src.extra}
+                   FROM ${src.table} b
+                  WHERE b.${src.key} IN (?)
+                  ORDER BY b.${src.key} ASC, b.id ASC`,
+                [part]
+            );
+        } catch (e) {
+            if (e && (e.code === "ER_NO_SUCH_TABLE" || e.code === "ER_BAD_FIELD_ERROR" || /no such (table|column)/i.test(e.message || ""))) return out;
+            throw e;
+        }
+        for (const r of rows) {
+            if (!r.batch_no) continue;
+            const k = Number(r.line_id);
+            if (!out.has(k)) out.set(k, []);
+            out.get(k).push({
+                batch_no: r.batch_no,
+                qty: Number(r.qty || 0),
+                ...(r.mfg_date !== undefined ? { mfg_date: r.mfg_date || null, expiry_date: r.expiry_date || null } : {}),
+            });
+        }
+    }
+    return out;
+};
+
+// NEW (29 Dec 2026): Tally-style particulars = the OTHER ledger(s) of each voucher (Sales A/c,
+// Cash / Bank, Sales Returns, the journal's other ledger, ...), largest amount first.
+// refs = [{ transaction_type, reference_id, entry_type }] of the party ledger's rows
+// -> Map("SALES:12" -> [{ ledger_id, name, amount, entry_type }])
+exports.getContraLedgers = async (refs, ledgerId) => {
+    const out = new Map();
+    const byType = {};
+    for (const r of refs || []) {
+        const type = String(r.transaction_type || "").toUpperCase();
+        const id = Number(r.reference_id);
+        if (!id || !type) continue;
+        (byType[type] = byType[type] || new Set()).add(id);
+    }
+    for (const [type, set] of Object.entries(byType)) {
+        for (const part of chunks([...set])) {
+            const [rows] = await db.query(
+                `SELECT lt.reference_id, lt.ledger_id, l.ledger_name, lt.entry_type, SUM(lt.amount) AS amount
+                   FROM ledger_transactions lt
+                   LEFT JOIN ledgers l ON l.id = lt.ledger_id
+                  WHERE lt.transaction_type = ? AND lt.reference_id IN (?) AND lt.ledger_id <> ? AND lt.is_cancelled = 0
+                  GROUP BY lt.reference_id, lt.ledger_id, l.ledger_name, lt.entry_type`,
+                [type, part, ledgerId]
+            );
+            for (const r of rows) {
+                const k = `${type}:${r.reference_id}`;
+                if (!out.has(k)) out.set(k, []);
+                out.get(k).push({ ledger_id: Number(r.ledger_id), name: r.ledger_name || "", amount: Number(r.amount || 0), entry_type: r.entry_type });
+            }
+        }
+    }
+    for (const list of out.values()) list.sort((a, b) => b.amount - a.amount);
+    return out;
+};
+
+// NEW (29 Dec 2026): the reference number of each voucher (statement option "Show Reference Number")
+//   SALES: reference no. · PURCHASE: supplier invoice no. · CREDIT / DEBIT NOTE: original invoice no.
+//   RECEIPT / PAYMENT / JOURNAL: the bill numbers it was adjusted against
+// -> Map("SALES:12" -> "REF-1, REF-2")
+exports.getVoucherReferences = async (refs, ledgerId) => {
+    const out = new Map();
+    const byType = {};
+    for (const r of refs || []) {
+        const type = String(r.transaction_type || "").toUpperCase();
+        const id = Number(r.reference_id);
+        if (!id) continue;
+        (byType[type] = byType[type] || new Set()).add(id);
+    }
+    const add = (k, v) => {
+        const t = String(v || "").trim();
+        if (!t) return;
+        const list = out.get(k) || [];
+        if (!list.includes(t)) list.push(t);
+        out.set(k, list);
+    };
+    const QUERIES = {
+        SALES: "SELECT id AS vid, reference_no AS ref FROM sales WHERE id IN (?)",
+        PURCHASE: "SELECT id AS vid, supplier_invoice_no AS ref FROM purchases WHERE id IN (?)",
+        CREDIT_NOTE: `SELECT cn.id AS vid, os.voucher_no AS ref FROM credit_notes cn LEFT JOIN sales os ON os.id = cn.original_sale_id WHERE cn.id IN (?)`,
+        DEBIT_NOTE: `SELECT dn.id AS vid, op.voucher_no AS ref FROM debit_notes dn LEFT JOIN purchases op ON op.id = dn.original_purchase_id WHERE dn.id IN (?)`,
+        RECEIPT: `SELECT rbr.receipt_id AS vid, sbr.reference_no AS ref FROM receipt_bill_references rbr
+                    LEFT JOIN sales_bill_references sbr ON sbr.id = rbr.sales_bill_reference_id
+                   WHERE rbr.receipt_id IN (?) ORDER BY rbr.id`,
+        PAYMENT: `SELECT pbr.payment_id AS vid, b.reference_no AS ref FROM payment_bill_references pbr
+                    LEFT JOIN purchase_bill_references b ON b.id = pbr.purchase_bill_reference_id
+                   WHERE pbr.payment_id IN (?) ORDER BY pbr.id`,
+        JOURNAL: `SELECT je.journal_id AS vid, jbr.reference_no AS ref FROM journal_bill_references jbr
+                    INNER JOIN journal_entries je ON je.id = jbr.journal_entry_id
+                   WHERE je.journal_id IN (?) AND (jbr.ledger_id = ? OR jbr.ledger_id IS NULL) ORDER BY jbr.id`,
+    };
+    for (const [type, sql] of Object.entries(QUERIES)) {
+        const ids = [...(byType[type] || [])];
+        for (const part of chunks(ids)) {
+            let rows = [];
+            try {
+                [rows] = await db.query(sql, type === "JOURNAL" ? [part, ledgerId] : [part]);
+            } catch (e) {
+                if (e && (e.code === "ER_NO_SUCH_TABLE" || e.code === "ER_BAD_FIELD_ERROR" || /no such (table|column)/i.test(e.message || ""))) continue;
+                throw e;
+            }
+            for (const r of rows) add(`${type}:${r.vid}`, r.ref);
+        }
+    }
+    const flat = new Map();
+    for (const [k, list] of out.entries()) flat.set(k, list.join(", "));
+    return flat;
+};
+
 // refs = [{ transaction_type, reference_id }]
 // -> { items: { "SALES:12": [line, ...] }, narrations: { "PAYMENT:5": "text" } }
 exports.getVoucherDetails = async (refs) => {
@@ -287,11 +413,14 @@ exports.getVoucherDetails = async (refs) => {
                   ORDER BY x.${src.key} ASC, x.id ASC`,
                 [part]
             );
+            // NEW (29 Dec 2026): batch details of the lines (sales / purchase keep them per batch)
+            const batchesOf = await lineBatches(type, rows.map((r) => r.id));
             for (const row of rows) {
                 const k = `${type}:${row.voucher_id}`;
                 (items[k] = items[k] || []).push({
                     item_name: row.item_name,
                     batch_no: row.batch_no || null,
+                    batches: batchesOf.get(Number(row.id)) || (row.batch_no ? [{ batch_no: row.batch_no, qty: Number(row.qty || 0) }] : []),
                     qty: Number(row.qty || 0),
                     unit: row.unit_name || "",
                     rate: Number(row.rate || 0),

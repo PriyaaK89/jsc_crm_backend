@@ -68,4 +68,97 @@ const assignedTargetsFor = async (userId, bounds) => {
   return { from: bounds.from, to: bounds.to, has_targets: types.length > 0, types };
 };
 
-module.exports = { assignedTargetsFor, TYPES, TYPE_LABEL };
+// NEW (30 Dec 2026): the ORIGINAL assigned YEARLY targets of an employee for a financial year.
+// Read exactly like GET /all-targets?duration_type=YEARLY&start_date=<FY start>&end_date=<FY end>
+// (same model function, same "period overlaps the financial year" rule) and the assigned
+// target_amount is used AS IT IS - never effective_target, current_month, achieved / pending
+// amounts or a month-plan share. Quarterly reference = annual target / 4.
+// When more than one yearly target of a type overlaps the financial year, the one covering most of
+// the year is used (then the later start, then the newer target); the others are listed in `others`.
+const fyBounds = (financialYear) => {
+  const m = /(\d{4})/.exec(String(financialYear || "")); // same rule as bpHelpers.fyStartYear ("2026-27", "FY 2026-27")
+  if (!m) return null;
+  const y = Number(m[1]);
+  return { from: `${y}-04-01`, to: `${y + 1}-03-31` };
+};
+
+const overlapDays = (s, e, from, to) => {
+  const a = Math.max(Date.parse(s), Date.parse(from));
+  const b = Math.min(Date.parse(e), Date.parse(to));
+  return b >= a ? Math.round((b - a) / 86400000) + 1 : 0;
+};
+
+const yearlyAssignedFor = async (userId, financialYear) => {
+  const bounds = fyBounds(financialYear);
+  const blank = (t) => ({
+    target_type: t,
+    label: TYPE_LABEL[t],
+    is_count: CF.isCountType(t),
+    assigned: false,
+    target_id: null,
+    start_date: null,
+    end_date: null,
+    annual_target: 0,
+    quarter_reference: 0,
+    others: [],
+  });
+  const out = {
+    financial_year: financialYear,
+    from: bounds ? bounds.from : null,
+    to: bounds ? bounds.to : null,
+    has_targets: false,
+    sales: blank("SALE"),
+    collection: blank("COLLECTION"),
+    new_distributor: blank("NEW_DISTRIBUTOR"),
+  };
+  if (!bounds || !userId) return out;
+
+  // lazy require: the Target Management model (keeps this module light for its other users)
+  const empTargetModel = require("../empTarget.model");
+  let rows;
+  try {
+    rows = await empTargetModel.getTargetsByFilters({
+      userId: Number(userId),
+      durationType: "YEARLY",
+      startDate: bounds.from,
+      endDate: bounds.to,
+    });
+  } catch (e) {
+    if (e && (e.code === "ER_NO_SUCH_TABLE" || /no such table/i.test(e.message || ""))) return out;
+    throw e;
+  }
+
+  const key = { SALE: "sales", COLLECTION: "collection", NEW_DISTRIBUTOR: "new_distributor" };
+  for (const t of TYPES) {
+    const list = (rows || [])
+      .filter((r) => r.target_type === t && r.duration_type === "YEARLY" && Number(r.user_id) === Number(userId))
+      .map((r) => ({
+        id: Number(r.id),
+        start_date: day(r.start_date),
+        end_date: day(r.end_date),
+        target_amount: Number(r.target_amount) || 0,
+        overlap: overlapDays(day(r.start_date), day(r.end_date), bounds.from, bounds.to),
+      }))
+      .sort((a, b) => b.overlap - a.overlap || b.start_date.localeCompare(a.start_date) || b.id - a.id);
+    if (!list.length) continue;
+    const isCount = CF.isCountType(t);
+    const pick = list[0];
+    const annual = isCount ? Math.round(pick.target_amount) : r2(pick.target_amount);
+    out[key[t]] = {
+      target_type: t,
+      label: TYPE_LABEL[t],
+      is_count: isCount,
+      assigned: true,
+      target_id: pick.id,
+      start_date: pick.start_date,
+      end_date: pick.end_date,
+      annual_target: annual,
+      quarter_reference: r2(annual / 4),
+      others: list.slice(1).map((x) => ({ id: x.id, start_date: x.start_date, end_date: x.end_date, target_amount: isCount ? Math.round(x.target_amount) : r2(x.target_amount) })),
+    };
+    out.has_targets = true;
+  }
+  return out;
+};
+
+module.exports = { assignedTargetsFor, yearlyAssignedFor, fyBounds, TYPES, TYPE_LABEL };

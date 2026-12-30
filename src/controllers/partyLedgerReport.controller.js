@@ -122,6 +122,32 @@ exports.getPartyLedgerReport = async (req, res) => {
       );
 
     // ==========================================
+    // NEW (29 Dec 2026): TALLY-STYLE PARTICULARS
+    // the voucher's other ledger (largest on the opposite side): Sales A/c, Cash, Bank, Sales
+    // Returns, the journal's other ledger, ... The old text stays in `remarks`.
+    // ==========================================
+    try {
+      const contra = await reportModel.getContraLedgers(paginatedRows, ledger_id);
+      for (const r of paginatedRows) {
+        const list = contra.get(`${String(r.transaction_type || "").toUpperCase()}:${r.reference_id}`) || [];
+        const partySide = r.debit > 0 ? "Dr" : "Cr";
+        const opposite = list.filter((x) => x.entry_type !== partySide);
+        const main = (opposite.length ? opposite : list)[0];
+        r.remarks = r.particulars || null;
+        r.contra_ledgers = list;
+        if (main && main.name) {
+          r.particulars = main.name;
+          r.particulars_more = Math.max((opposite.length ? opposite : list).length - 1, 0);
+        } else {
+          r.particulars = r.purchase_ledger_name || r.particulars || null;
+          r.particulars_more = 0;
+        }
+      }
+    } catch (e) {
+      console.error("party ledger particulars:", e.message); // the report still answers with the old text
+    }
+
+    // ==========================================
     // NEW (Package Y): STATEMENT DETAILS
     // ==========================================
 
@@ -130,9 +156,10 @@ exports.getPartyLedgerReport = async (req, res) => {
     if (includeDetails) {
       party = await reportModel.getPartyContact(ledger_id);
       const { items, narrations } = await reportModel.getVoucherDetails(paginatedRows);
+      const references = await reportModel.getVoucherReferences(paginatedRows, ledger_id); // NEW (29 Dec 2026)
       dataRows = paginatedRows.map((r) => {
         const key = `${String(r.transaction_type || "").toUpperCase()}:${r.reference_id}`;
-        return { ...r, items: items[key] || [], narration: narrations[key] || null };
+        return { ...r, items: items[key] || [], narration: narrations[key] || null, reference_no: references.get(key) || null };
       });
     }
 

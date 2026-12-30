@@ -824,7 +824,8 @@ exports.getEmployeeOrderStats = async (employeeId) => {
     `
     SELECT
       COUNT(*) AS total_orders,
-      COALESCE(SUM(CASE WHEN ta.status = 'APPROVED' AND NOT (${VC.cancelled("SALES", "ta.final_transaction_id")}) THEN 1 ELSE 0 END), 0) AS approved,
+      COALESCE(SUM(CASE WHEN ta.status = 'APPROVED' AND NOT (${VC.cancelled("SALES", "ta.final_transaction_id")})
+                         AND (ta.final_transaction_id IS NULL OR EXISTS (SELECT 1 FROM sales s_del WHERE s_del.id = ta.final_transaction_id)) THEN 1 ELSE 0 END), 0) AS approved,
       COALESCE(SUM(CASE WHEN ta.status = 'PENDING'  THEN 1 ELSE 0 END), 0) AS pending
     FROM transaction_approvals ta
     WHERE ta.transaction_type = 'SALES'
@@ -855,7 +856,10 @@ exports.getEmployeeOrderHistory = async (employeeId, filter, limit, offset, rang
       ta.created_at,
       ta.current_status_message,
       ta.payload_json,
-      CASE WHEN ta.status = 'APPROVED' AND ${VC.cancelled("SALES", "ta.final_transaction_id")} THEN 1 ELSE 0 END AS is_cancelled
+      CASE WHEN ta.status = 'APPROVED' AND ${VC.cancelled("SALES", "ta.final_transaction_id")} THEN 1 ELSE 0 END AS is_cancelled,
+      -- NEW (29 Dec 2026): its sales voucher was deleted permanently
+      CASE WHEN ta.status = 'APPROVED' AND ta.final_transaction_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM sales s_del WHERE s_del.id = ta.final_transaction_id) THEN 1 ELSE 0 END AS is_deleted
     FROM transaction_approvals ta
     WHERE ta.transaction_type = 'SALES'
       AND ta.created_by = ?
@@ -897,10 +901,11 @@ exports.getEmployeeOrderHistory = async (employeeId, filter, limit, offset, rang
     id: a.id,
     order_no: a.order_no,
     // CHANGED (Dec 2026): an approved order whose sales voucher was cancelled shows as CANCELLED
-    status: Number(a.is_cancelled) === 1 ? "CANCELLED" : a.status,
+    status: Number(a.is_deleted) === 1 ? "DELETED" : Number(a.is_cancelled) === 1 ? "CANCELLED" : a.status, // CHANGED (29 Dec 2026): + DELETED
     is_cancelled: Number(a.is_cancelled) === 1,
+    is_deleted: Number(a.is_deleted) === 1,
     created_at: a.created_at,
-    status_message: Number(a.is_cancelled) === 1 ? "Sales voucher cancelled" : a.current_status_message,
+    status_message: Number(a.is_deleted) === 1 ? "Sales voucher deleted" : Number(a.is_cancelled) === 1 ? "Sales voucher cancelled" : a.current_status_message,
     customer_name:
       ledgerNames[Number(payload.customer_ledger_id)] ||
       payload.ledger_name ||

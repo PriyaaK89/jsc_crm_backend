@@ -80,6 +80,8 @@ const partyTransactionReportRoute = require("./routes/partyTransactionReport.rou
 const voucherCancelRoute = require("./routes/voucherCancel.routes"); // NEW (Dec 2026): Tally-like voucher cancellation
 const voucherEditRoute = require("./routes/voucherEdit.routes"); // NEW (31 Dec 2026): edit details of a cancelled voucher
 const voucherRepostRoute = require("./routes/voucherRepost.routes"); // NEW (31 Dec 2026): full edit of a cancelled voucher
+const distributorCreditReportRoute = require("./routes/distributorCreditReport.routes"); // NEW (31 Dec 2026): Distributor Credit Report
+const teamLedgerRoute = require("./routes/teamLedger.routes"); // NEW (31 Dec 2026, Package 9): Team Ledgers + CRM Aging Report
 const transactionApprovalConfig = require("../src/routes/transaction-flow/transactionApprovalConfig.routes")
 // for sales order request in apk
 const transactionApproval = require("../src/routes/transaction-flow/transactionApproval.routes");
@@ -185,6 +187,8 @@ app.use(partyTransactionReportRoute);
 app.use(voucherCancelRoute); // NEW (Dec 2026)
 app.use(voucherEditRoute); // NEW (31 Dec 2026)
 app.use(voucherRepostRoute); // NEW (31 Dec 2026)
+app.use(distributorCreditReportRoute); // NEW (31 Dec 2026)
+app.use(teamLedgerRoute); // NEW (31 Dec 2026, Package 9)
 app.use(transactionApprovalConfig);
 app.use(transactionApproval);
 app.use(visitTargetTemplate);

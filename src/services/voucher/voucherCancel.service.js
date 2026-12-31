@@ -862,4 +862,6 @@ module.exports = {
   previewReactivate, reactivateVoucher, previewDelete, deleteVoucher, seqOf,
   // NEW (31 Dec 2026): used by voucherRepost.service (full edit of a cancelled voucher)
   CHILDREN,
+  // NEW (31 Dec 2026): used by middleware/editBillAddBack (Full Edit of an active voucher)
+  restorePlan,
 };

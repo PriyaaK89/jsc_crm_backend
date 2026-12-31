@@ -4,10 +4,13 @@ const express = require("express");
 const router = express.Router();
 const auth = require("../middleware/auth.middleware");
 const upload = require("../middleware/upload.middleware");
-const { checkPermission } = require("../middleware/permission.middleware");
+const { checkPermission, checkAnyPermission } = require("../middleware/permission.middleware");
 const c = require("../controllers/voucher/voucherRepost.controller");
 
-const CAN_EDIT = checkPermission("EDIT_CANCELLED_VOUCHER");
+// CHANGED (31 Dec 2026): cancelled vouchers EDIT_CANCELLED_VOUCHER, active vouchers EDIT_ACTIVE_VOUCHER
+// (which one applies is checked per voucher in voucherRepost.service)
+const CAN_EDIT = checkAnyPermission(["EDIT_CANCELLED_VOUCHER", "EDIT_ACTIVE_VOUCHER"]);
+// const CAN_EDIT = checkPermission("EDIT_CANCELLED_VOUCHER");
 
 // the same file fields as each create route
 const FILES = {

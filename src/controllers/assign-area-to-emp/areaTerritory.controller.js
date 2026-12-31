@@ -207,6 +207,13 @@ exports.listTerritories = async (req, res) => {
   try {
     const status = ["active", "inactive", "all"].includes(req.query.status) ? req.query.status : "active";
     const rows = await model.listTerritories({ status, search: clean(req.query.search, 100) });
+    // NEW (31 Dec 2026, Package 9): district names of each territory (list "Areas" column)
+    let districtsOf = new Map();
+    try {
+      districtsOf = await model.listTerritoryDistricts(rows.map((r) => r.id));
+    } catch (e) {
+      console.error("territory districts:", e.message); // the list still answers as before
+    }
     const data = rows.map((r) => ({
       id: r.id,
       name: r.name,
@@ -214,6 +221,7 @@ exports.listTerritories = async (req, res) => {
       is_active: Number(r.is_active) === 1,
       area_count: Number(r.area_count) || 0,
       state_count: Number(r.state_count) || 0,
+      districts: districtsOf.get(Number(r.id)) || [], // NEW (31 Dec 2026, Package 9)
       // NEW: what the areas are (Assign Area edits a territory at this level)
       level: levelOf(Number(r.area_count) || 0, Number(r.tehsil_area_count) || 0, Number(r.village_area_count) || 0),
       holder: r.employee_id

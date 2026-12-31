@@ -865,7 +865,6 @@ const getLedgerDropdown = async (req, res) => {
     const { search = "" } = req.query;
 
     const rows = await getLedgerDropdownModel(search);
-
     const formattedData = rows.map((row) => ({
       id: row.id,
       ledger_name: row.ledger_name,
@@ -966,6 +965,24 @@ const reassignLedgerEmployee = async (req, res) => {
 const getMyAssignedLedgers = async (req, res) => {
   try {
     const employeeId = req.user.id;
+    // NEW (31 Dec 2026): ?scope=team -> also the ledgers of everybody in the user's reporting team
+    // (Senior Managers); a user without a team gets exactly his own ledgers, as before
+    if (String(req.query.scope || "").toLowerCase() === "team") {
+      const teamIds = (await require("../models/user.model").getSubordinateIds(employeeId)).map(Number);
+      const hasTeam = teamIds.some((id) => id !== Number(employeeId));
+      const rows = hasTeam
+        ? await require("../models/ledger.model").getTeamAssignedLedgersModel(employeeId, teamIds)
+        : await getMyAssignedLedgersModel(employeeId);
+      const ledgers = rows.map(withStatusLabel);
+      return res.status(200).json({
+        success: true,
+        message: "Assigned ledgers fetched successfully",
+        scope: hasTeam ? "TEAM" : "OWN",
+        team_size: teamIds.length - 1,
+        count: ledgers.length,
+        data: ledgers,
+      });
+    }
     const ledgers = (await getMyAssignedLedgersModel(employeeId)).map(withStatusLabel); // CHANGED (stock-ledger)
 
     return res.status(200).json({

@@ -33,9 +33,16 @@ const toId = (v) => {
   return n;
 };
 
+// NEW (31 Dec 2026): which edits the user may make (Admin / Super Admin: both)
+const editRights = (req) => {
+  const a = req.access || {};
+  const has = (code) => !!a.isAdmin || !!(a.codes && a.codes.has && a.codes.has(code));
+  return { allowActive: has("EDIT_ACTIVE_VOUCHER"), allowCancelled: has("EDIT_CANCELLED_VOUCHER") };
+};
+
 exports.getForm = async (req, res) => {
   try {
-    return res.json({ success: true, data: await R.loadForEdit(db, req.params.type, toId(req.params.id)) });
+    return res.json({ success: true, data: await R.loadForEdit(db, req.params.type, toId(req.params.id), editRights(req)) }); // CHANGED (31 Dec 2026): + rights
   } catch (err) {
     return send(res, err);
   }
@@ -56,13 +63,19 @@ const editResponse = (res, info, want) => ({
       return res.status(this._code).json(body); // the create controller's own answer (validation, rules ...)
     }
     // the create controller's own success status (201 for most): the forms check it as on create
+    // CHANGED (31 Dec 2026): an active voucher is posted again at once (still_cancelled false)
+    const active = !!(want && want.activeEdit);
+    const no = (body && body.voucher_no) || info.voucherNo || `#${info.id}`;
     return res.status(this._code || 200).json({
       ...body,
       success: true,
       edited: true,
-      still_cancelled: true,
+      still_cancelled: !active,
+      active_edit: active,
       voucher_no: body && body.voucher_no ? body.voucher_no : info.voucherNo,
-      message: `${info.label} ${(body && body.voucher_no) || info.voucherNo || `#${info.id}`} saved with your changes. It stays cancelled until you reactivate it.`,
+      message: active
+        ? `${info.label} ${no} updated. The new figures are posted (ledger, stock and bills).`
+        : `${info.label} ${no} saved with your changes. It stays cancelled until you reactivate it.`,
     });
   },
   setHeader: (...a) => res.setHeader(...a),
@@ -82,7 +95,7 @@ exports.save = async (req, res) => {
     delete body.edit_reason;
     const [[row]] = await db.query(`SELECT voucher_no FROM ${S.CONFIG[type].table} WHERE id = ?`, [id]);
     if (!row) throw new S.VoucherCancelError(404, `${S.CONFIG[type].label} voucher not found`, "NOT_FOUND");
-    req.voucherRepost = { type, id, reason, userId: req.user.id };
+    req.voucherRepost = { type, id, reason, userId: req.user.id, ...editRights(req) }; // CHANGED (31 Dec 2026): + rights
     const info = { label: S.CONFIG[type].label, voucherNo: row.voucher_no, id };
     return CREATE[type]()(req, editResponse(res, info, req.voucherRepost));
   } catch (err) {

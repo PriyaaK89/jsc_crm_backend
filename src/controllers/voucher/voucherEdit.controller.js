@@ -22,9 +22,16 @@ const toId = (v) => {
   return n;
 };
 
+// NEW (31 Dec 2026): which edits the user may make (Admin / Super Admin: both)
+const editRights = (req) => {
+  const a = req.access || {};
+  const has = (code) => !!a.isAdmin || !!(a.codes && a.codes.has && a.codes.has(code));
+  return { allowActive: has("EDIT_ACTIVE_VOUCHER"), allowCancelled: has("EDIT_CANCELLED_VOUCHER") };
+};
+
 exports.getForm = async (req, res) => {
   try {
-    return res.json({ success: true, data: await E.getEditForm(db, req.params.type, toId(req.params.id)) });
+    return res.json({ success: true, data: await E.getEditForm(db, req.params.type, toId(req.params.id), editRights(req)) }); // CHANGED (31 Dec 2026)
   } catch (err) {
     return send(res, err);
   }
@@ -47,12 +54,13 @@ exports.save = async (req, res) => {
     const body = req.body || {};
     conn = await db.getConnection();
     await conn.beginTransaction();
-    const data = await E.saveEdit(conn, { type, id, reason: body.reason, changes: body.changes, lines: body.lines, userId: req.user.id });
+    const data = await E.saveEdit(conn, { type, id, reason: body.reason, changes: body.changes, lines: body.lines, userId: req.user.id, ...editRights(req) }); // CHANGED (31 Dec 2026)
     await conn.commit();
     const n = data.changes.length + data.lines.length;
     return res.json({
       success: true,
-      message: `${data.voucher_label} ${data.voucher_no || `#${id}`} updated (${n} ${n === 1 ? "change" : "changes"}). It stays cancelled until you reactivate it.`,
+      // CHANGED (31 Dec 2026): an active voucher stays active
+      message: `${data.voucher_label} ${data.voucher_no || `#${id}`} updated (${n} ${n === 1 ? "change" : "changes"}).${data.still_cancelled ? " It stays cancelled until you reactivate it." : ""}`,
       data,
     });
   } catch (err) {

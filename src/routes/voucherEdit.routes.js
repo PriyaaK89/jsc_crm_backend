@@ -3,10 +3,12 @@
 const express = require("express");
 const router = express.Router();
 const auth = require("../middleware/auth.middleware");
-const { checkPermission } = require("../middleware/permission.middleware");
+const { checkPermission, checkAnyPermission } = require("../middleware/permission.middleware");
 const c = require("../controllers/voucher/voucherEdit.controller");
 
-const CAN_EDIT = checkPermission("EDIT_CANCELLED_VOUCHER");
+// CHANGED (31 Dec 2026): cancelled vouchers EDIT_CANCELLED_VOUCHER, active vouchers EDIT_ACTIVE_VOUCHER (checked per voucher)
+const CAN_EDIT = checkAnyPermission(["EDIT_CANCELLED_VOUCHER", "EDIT_ACTIVE_VOUCHER"]);
+// const CAN_EDIT = checkPermission("EDIT_CANCELLED_VOUCHER");
 
 router.get("/vouchers/:type/:id/edit-details", auth, CAN_EDIT, c.getForm);
 router.post("/vouchers/:type/:id/edit-details", auth, CAN_EDIT, c.save);

@@ -8,6 +8,33 @@ const LEDGER_TYPES = ["OPENING", "SALES", "PURCHASE", "CREDIT_NOTE", "DEBIT_NOTE
 const parseTypes = (value) => [...new Set(String(value || "").split(",").map((s) => s.trim().toUpperCase()).filter((s) => LEDGER_TYPES.includes(s)))];
 const ALL_ROWS = 1000000; // "every row" for the type filter (one party's ledger)
 
+// NEW (31 Dec 2026): the voucher's OTHER ledger lines, printed under the item lines of the
+// statement (Tally "detailed" style), so the lines add up to the party's debit / credit:
+//   sale ₹17,250 = items ₹16,850 (Sales A/c) + Transport Freight ₹400.
+// The ledger the items belong to (Sales A/c, Purchase A/c, Sales Returns, ...) is the one on the
+// other side whose amount is closest to the items' total; every other ledger of the voucher is a
+// line: "+" when it is on the other side (freight, GST charged), "-" on the party's side
+// (discount given). Only vouchers with items; read from the posted entries, nothing is recalculated.
+const voucherLinesOf = (r, items) => {
+  const list = Array.isArray(r.contra_ledgers) ? r.contra_ledgers : [];
+  if (!items || !items.length || list.length < 2) return [];
+  const partySide = Number(r.debit || 0) > 0 ? "Dr" : "Cr";
+  const itemsTotal = items.reduce((s, it) => s + Number(it.amount || 0), 0);
+  let main = null;
+  for (const x of list) {
+    if (x.entry_type === partySide) continue;
+    if (!main || Math.abs(Number(x.amount) - itemsTotal) < Math.abs(Number(main.amount) - itemsTotal)) main = x;
+  }
+  return list
+    .filter((x) => x !== main && Number(x.amount) !== 0)
+    .map((x) => ({
+      ledger_id: x.ledger_id,
+      name: x.name || "",
+      amount: Math.round(Number(x.amount) * 100) / 100,
+      sign: x.entry_type === partySide ? "-" : "+",
+    }));
+};
+
 exports.getPartyLedgerReport = async (req, res) => {
   try {
     let { ledger_id, from_date, to_date, search = "", page = 1, limit = 200, } = req.query;
@@ -159,7 +186,11 @@ exports.getPartyLedgerReport = async (req, res) => {
       const references = await reportModel.getVoucherReferences(paginatedRows, ledger_id); // NEW (29 Dec 2026)
       dataRows = paginatedRows.map((r) => {
         const key = `${String(r.transaction_type || "").toUpperCase()}:${r.reference_id}`;
-        return { ...r, items: items[key] || [], narration: narrations[key] || null, reference_no: references.get(key) || null };
+        const rowItems = items[key] || [];
+        return {
+          ...r, items: rowItems, narration: narrations[key] || null, reference_no: references.get(key) || null,
+          voucher_lines: voucherLinesOf(r, rowItems), // NEW (31 Dec 2026): freight / GST / discount lines under the items
+        };
       });
     }
 

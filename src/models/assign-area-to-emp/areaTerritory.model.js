@@ -352,6 +352,39 @@ const listTerritories = async ({ status = "active", search = "" } = {}) => {
   return rows;
 };
 
+// NEW (31 Dec 2026, Package 9): the districts of each territory for the list —
+// territoryId -> [{ district_id, district_name, state_name, whole, tehsils, villages }]
+const listTerritoryDistricts = async (territoryIds) => {
+  const out = new Map();
+  if (!territoryIds || !territoryIds.length) return out;
+  const [rows] = await db.query(
+    `SELECT a.territory_id, a.district_id, d.district_name_english AS district_name, s.state_name,
+            SUM(CASE WHEN a.tehsil_id IS NULL AND a.village_id IS NULL THEN 1 ELSE 0 END) AS whole,
+            COUNT(DISTINCT CASE WHEN a.tehsil_id IS NOT NULL AND a.village_id IS NULL THEN a.tehsil_id END) AS tehsils,
+            COUNT(DISTINCT a.village_id) AS villages
+       FROM area_territory_areas a
+       LEFT JOIN geo_districts d ON d.id = a.district_id
+       LEFT JOIN geo_states s ON s.id = a.state_id
+      WHERE a.territory_id IN (?) AND a.removed_at IS NULL
+      GROUP BY a.territory_id, a.district_id, d.district_name_english, s.state_name
+      ORDER BY d.district_name_english`,
+    [territoryIds],
+  );
+  for (const r of rows) {
+    const k = Number(r.territory_id);
+    if (!out.has(k)) out.set(k, []);
+    out.get(k).push({
+      district_id: r.district_id ? Number(r.district_id) : null,
+      district_name: r.district_name || "",
+      state_name: r.state_name || "",
+      whole: Number(r.whole || 0) > 0,
+      tehsils: Number(r.tehsils || 0),
+      villages: Number(r.villages || 0),
+    });
+  }
+  return out;
+};
+
 const getTerritory = async (conn, id) => {
   const [rows] = await conn.query(
     `SELECT tr.*, cb.name AS created_by_name, ub.name AS updated_by_name
@@ -433,6 +466,6 @@ module.exports = {
   getCurrentAreas, getAllAreas, findOverlaps, findEmployeeConflicts, getCurrentHolder,
   insertTerritory, updateTerritory, setActive, addAreas, removeAreas,
   startAssignment, endAssignment, insertHolderRows, deactivateHolderRowsForAreas, deactivateHolderRows,
-  addLog, listTerritories, getTerritory, getAssignmentHistory, getLog, getTerritoriesOfEmployee,
+  addLog, listTerritories, listTerritoryDistricts, getTerritory, getAssignmentHistory, getLog, getTerritoriesOfEmployee,
   listAssignableEmployees,
 };

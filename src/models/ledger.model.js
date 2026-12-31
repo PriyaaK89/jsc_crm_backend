@@ -1379,6 +1379,86 @@ const getMyAssignedLedgersModel = async (employeeId) => {
   return rows;
 };
 
+// NEW (31 Dec 2026): Senior Managers — the ledgers (distributors and retailers) assigned to the user
+// OR to anybody in his reporting team (users.reporting_under, every level below him), primary or
+// additional employee. Same columns as getMyAssignedLedgersModel + who the ledger belongs to.
+// assignment_type: PRIMARY / ADDITIONAL (his own) or TEAM (a team member's).
+const getTeamAssignedLedgersModel = async (employeeId, teamUserIds) => {
+  const ids = [...new Set([Number(employeeId), ...(teamUserIds || []).map(Number)])].filter((n) => n > 0);
+  if (!ids.length) return [];
+  const [rows] = await db.query(
+    ` SELECT
+      l.id,
+      l.ledger_name,
+      l.ledger_status, -- NEW (stock-ledger)
+      l.group_id,
+      l.employee_under,
+      l.opening_balance,
+      l.balance_type,
+      l.mailing_name,
+      l.location,
+      l.country,
+      l.state,
+      l.pincode,
+      l.pan_no,
+      l.gst_no,
+      l.credit_limit,
+
+      (
+        SELECT lic.security_amount
+        FROM ledger_interest_config lic
+        WHERE lic.ledger_id = l.id AND lic.slab_type = 'security'
+        LIMIT 1
+      ) AS security_amount,
+(
+        SELECT lod.contact
+        FROM ledger_other_details lod
+        WHERE lod.ledger_id = l.id
+        LIMIT 1
+      ) AS contact,
+
+      (
+        SELECT lod.customer_name
+        FROM ledger_other_details lod
+        WHERE lod.ledger_id = l.id
+        LIMIT 1
+      ) AS contact_person,
+      (
+        SELECT lic.rate
+        FROM ledger_interest_config lic
+        WHERE lic.ledger_id = l.id AND lic.slab_type = 'debit'
+        LIMIT 1
+      ) AS debit_interest_rate,
+
+      (
+        SELECT lic.rate
+        FROM ledger_interest_config lic
+        WHERE lic.ledger_id = l.id AND lic.slab_type = 'credit'
+        LIMIT 1
+      ) AS credit_interest_rate,
+
+      l.created_at,
+
+      -- NEW: PRIMARY = ledgers.employee_under, ADDITIONAL = ledger_employee_assignments
+      CASE WHEN l.employee_under = ? THEN 'PRIMARY'
+           WHEN EXISTS (SELECT 1 FROM ledger_employee_assignments lea0 WHERE lea0.ledger_id = l.id AND lea0.user_id = ? AND lea0.is_active = 1) THEN 'ADDITIONAL'
+           ELSE 'TEAM' END AS assignment_type,
+      l.employee_under AS assigned_employee_id,
+      ue.name AS assigned_employee_name
+    FROM ledgers l
+    LEFT JOIN users ue ON ue.id = l.employee_under
+    WHERE l.employee_under IN (?)
+       OR EXISTS (
+         SELECT 1 FROM ledger_employee_assignments lea
+         WHERE lea.ledger_id = l.id AND lea.user_id IN (?) AND lea.is_active = 1
+       )
+    ORDER BY (l.employee_under = ?) DESC, ue.name ASC, l.ledger_name ASC
+    `,
+    [employeeId, employeeId, ids, ids, employeeId]
+  );
+  return rows;
+};
+
 const getLedgerWhatsappData = async (ledgerId) => {
 
     const [rows] = await db.query(
@@ -1500,4 +1580,5 @@ module.exports = { createLedger, createLedgerBankDetails, createLedgerInterestCo
   findLedgerByName, getLedgersModel, getLedgerCountModel, getLedgerByIdModel, updateLedgerModel,
   updateLedgerBankDetailsModel, replaceLedgerInterestConfigsModel, updateLedgerOtherDetailsModel,
   deleteLedgerModel, getLedgerDropdownModel, reassignLedgerEmployeeModel, getCurrentLedgerBalance, getMyAssignedLedgersModel, getLedgerWhatsappData ,getLedgerContactById,
-  getCurrentLedgerBalanceforMessage, resolveLedgerGeo, updateLedgerGeoModel, findLedgerByGstNo ,findLedgerByContact  };
+  getCurrentLedgerBalanceforMessage, resolveLedgerGeo, getTeamAssignedLedgersModel, // NEW (31 Dec 2026)
+  updateLedgerGeoModel, findLedgerByGstNo ,findLedgerByContact  };

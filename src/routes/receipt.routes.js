@@ -9,7 +9,8 @@ const upload = require("../middleware/upload.middleware");
 const auth = require("../middleware/auth.middleware");
 
 router.post( "/createReceipt", auth, checkPermission("CREATE_TRANSACTION"),  upload.single("attachment"), receiptController.createReceipt );
-router.get( "/getPendingBills/:ledgerId",auth, receiptController.getPendingBills);
+const { editBillAddBack } = require("../middleware/editBillAddBack.middleware"); // NEW (31 Dec 2026): Full Edit of an active voucher
+router.get( "/getPendingBills/:ledgerId",auth, editBillAddBack("sales_bill_references", (r) => r.params.ledgerId), receiptController.getPendingBills); // CHANGED (31 Dec 2026): + edit add-back
 router.get( "/get-receipt-invoice/:id",auth, receiptController.getReceiptInvoice);
 // routes/receipt.routes.js
 router.post("/:id/send-receipt-whatsapp",auth, receiptController.sendReceiptWhatsapp);

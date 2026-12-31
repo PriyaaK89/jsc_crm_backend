@@ -10,7 +10,8 @@ router.post( "/create-credit-note", auth, checkPermission("CREATE_TRANSACTION"),
   ]), creditNoteController.createCreditNote);
 router.get("/get-sales-by-customer", auth, creditNoteController.getSalesByCustomer);
 router.get( "/get-sales-item/:saleId/items", auth, creditNoteController.getSaleItemsById );
-router.get( "/sales-bill-references", auth, creditNoteController.getSalesBillReferences );
+const { editBillAddBack } = require("../middleware/editBillAddBack.middleware"); // NEW (31 Dec 2026): Full Edit of an active voucher
+router.get( "/sales-bill-references", auth, editBillAddBack("sales_bill_references", (r) => r.query.customer_ledger_id), creditNoteController.getSalesBillReferences ); // CHANGED (31 Dec 2026): + edit add-back
 router.get( "/get-credit-note-invoice/:id", auth, creditNoteController.getCreditNoteInvoice);
 
 router.get("/sales-ledger-dropdown", auth, creditNoteController.getSalesReturnLedgerDropdown);

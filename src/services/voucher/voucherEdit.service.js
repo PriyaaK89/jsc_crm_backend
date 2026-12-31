@@ -185,7 +185,7 @@ const historyOf = async (conn, type, id) => {
 };
 
 // ------------------------------------------------------------------ the edit form (no change)
-const getEditForm = async (conn, rawType, id) => {
+const getEditForm = async (conn, rawType, id, { allowActive = false, allowCancelled = true } = {}) => { // CHANGED (31 Dec 2026): + rights
   const type = checkType(rawType);
   const { c, v, lt } = await loadVoucher(conn, type, id, false);
   const cancelled = isCancelled(c, v, lt);
@@ -208,8 +208,10 @@ const getEditForm = async (conn, rawType, id) => {
   }
   const setUp = await hasHistoryTable(conn);
   let problem = null;
-  if (!cancelled) problem = "Only cancelled vouchers can be edited. Active vouchers stay locked, as before.";
-  else if (!setUp) problem = "Editing cancelled vouchers is not set up yet: run sql/VE1_voucher_edit_history.sql.";
+  // CHANGED (31 Dec 2026): active vouchers too, with EDIT_ACTIVE_VOUCHER
+  if (!cancelled && !allowActive) problem = "Editing an active voucher needs the EDIT_ACTIVE_VOUCHER permission.";
+  else if (cancelled && !allowCancelled) problem = "Editing a cancelled voucher needs the EDIT_CANCELLED_VOUCHER permission.";
+  else if (!setUp) problem = "Editing vouchers is not set up yet: run sql/VE1_voucher_edit_history.sql.";
   return {
     voucher_type: type,
     voucher_label: c.label,
@@ -218,7 +220,7 @@ const getEditForm = async (conn, rawType, id) => {
     voucher_date: day(v[c.date]),
     amount: r2(v[c.amount]),
     is_cancelled: cancelled,
-    can_edit: cancelled && setUp && (fields.length > 0 || lines.length > 0),
+    can_edit: (cancelled ? allowCancelled : allowActive) && setUp && (fields.length > 0 || lines.length > 0), // CHANGED (31 Dec 2026)
     problem,
     fields,
     lines,
@@ -230,7 +232,7 @@ const getHistory = async (conn, rawType, id) => historyOf(conn, checkType(rawTyp
 
 // ------------------------------------------------------------------ save (inside the caller's transaction)
 // body: { reason, changes: { <field>: value, ... }, lines: [{ id, <field>: value, ... }] }
-const saveEdit = async (conn, { type: rawType, id, reason, changes, lines, userId }) => {
+const saveEdit = async (conn, { type: rawType, id, reason, changes, lines, userId, allowActive = false, allowCancelled = true }) => { // CHANGED (31 Dec 2026): + rights
   const type = checkType(rawType);
   const why = String(reason || "").trim();
   if (why.length < 3) throw new Err(400, "Give the reason for the change (at least 3 characters)", "REASON_REQUIRED");
@@ -238,8 +240,14 @@ const saveEdit = async (conn, { type: rawType, id, reason, changes, lines, userI
     throw new Err(503, "Editing cancelled vouchers is not set up yet: run sql/VE1_voucher_edit_history.sql", "NOT_SET_UP");
   }
   const { c, v, lt } = await loadVoucher(conn, type, id, true);
-  if (!isCancelled(c, v, lt)) {
-    throw new Err(409, `${c.label} ${v.voucher_no || `#${id}`} is not cancelled. Only cancelled vouchers can be edited.`, "NOT_CANCELLED");
+  // CHANGED (31 Dec 2026): an active voucher can be edited with EDIT_ACTIVE_VOUCHER (its ledger / stock rows
+  // and own bill follow a date change exactly as for a cancelled one; it stays active)
+  const wasCancelled = isCancelled(c, v, lt);
+  if (!wasCancelled && !allowActive) {
+    throw new Err(403, `${c.label} ${v.voucher_no || `#${id}`} is active. Editing an active voucher needs the EDIT_ACTIVE_VOUCHER permission.`, "NEEDS_EDIT_ACTIVE_VOUCHER");
+  }
+  if (wasCancelled && !allowCancelled) {
+    throw new Err(403, "Editing a cancelled voucher needs the EDIT_CANCELLED_VOUCHER permission.", "NEEDS_EDIT_CANCELLED_VOUCHER");
   }
 
   // ---- header fields
@@ -397,7 +405,7 @@ const saveEdit = async (conn, { type: rawType, id, reason, changes, lines, userI
     changes: diff,
     lines: lineDiff,
     effects,
-    still_cancelled: true,
+    still_cancelled: wasCancelled, // CHANGED (31 Dec 2026): an active voucher stays active
   };
 };
 

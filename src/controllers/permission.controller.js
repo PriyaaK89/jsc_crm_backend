@@ -142,6 +142,13 @@ exports.getMine = handle(async (req, res) => {
   const scope = await getScope(access.id);
   const canAssignTasks =
     !!scope && (scope.hasAllAccess || (scope.canAssign && scope.teamIds.length > 0));
+  // NEW (31 Dec 2026, Package 9): somebody reports to the user (Team Ledgers / Aging Report pages)
+  let hasTeam = false;
+  try {
+    hasTeam = (await require("../models/user.model").getSubordinateIds(access.id)).length > 1;
+  } catch (e) {
+    hasTeam = false;
+  }
 
   // NEW (crm11) — designation-based restrictions (job_roles.name from the database)
   const designation = await getDesignation(access.id);
@@ -157,6 +164,7 @@ exports.getMine = handle(async (req, res) => {
       restrictions: { additional_discount: adrBlocked }, // NEW (crm11): true = module hidden / refused
       audit_mode: isAuditMode(),
       can_assign_tasks: canAssignTasks,
+      has_team: hasTeam, // NEW (31 Dec 2026, Package 9)
       // everything the user may do (assigned + automatic); Admin: every permission
       permissions: codes,
       // where the permissions come from (React and the APK use the same lists)

@@ -11,6 +11,7 @@
 // Read only.
 const db = require("../config/db");
 const { assignedToAnySql } = require("../utils/ledgerAssignment");
+const { locationConditions } = require("../utils/ledgerLocationFilter"); // NEW (31 Dec 2026): State / District filter
 
 const BUCKETS = ["NOT_DUE", "D0_30", "D31_60", "D60_PLUS"];
 const BUCKET_LABELS = { NOT_DUE: "Not yet due", D0_30: "0–30 days", D31_60: "30–60 days", D60_PLUS: "60+ days" };
@@ -59,10 +60,10 @@ const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
 /**
  * Every pending bill the user may see.
- * @param {{ today: string, userIds: number[]|null, ledgerId?: number, search?: string }} f
+ * @param {{ today: string, userIds: number[]|null, ledgerId?: number, search?: string, stateId?: number, districtId?: number }} f
  *   userIds null = every party (Admin / VIEW_ALL_DISTRIBUTORS), else parties assigned to these users
  */
-const loadBills = async ({ today, userIds, ledgerId, search }, runner = db) => {
+const loadBills = async ({ today, userIds, ledgerId, search, stateId, districtId }, runner = db) => { // CHANGED (31 Dec 2026): + stateId, districtId
   if (Array.isArray(userIds) && !userIds.length) return [];
   let sql = BILLS_SQL;
   const params = [today];
@@ -74,6 +75,12 @@ const loadBills = async ({ today, userIds, ledgerId, search }, runner = db) => {
   if (ledgerId) {
     sql += " AND sbr.ledger_id = ?";
     params.push(ledgerId);
+  }
+  // NEW (31 Dec 2026): the party's State / District (id or the name shown; same rule as the Dealer List)
+  const loc = locationConditions({ stateId, districtId }, "l");
+  if (loc.sql.length) {
+    sql += ` AND ${loc.sql.join(" AND ")}`;
+    params.push(...loc.params);
   }
   if (search) {
     sql += " AND (l.ledger_name LIKE ? OR l.location LIKE ? OR sbr.reference_no LIKE ? OR s.voucher_no LIKE ?)";

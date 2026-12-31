@@ -481,7 +481,25 @@ const extraLedgersMapped = extraLedgers.map((el) => ({
     el.operation === "PLUS" ? Number(el.amount) : -Number(el.amount),
 }));
 
-const extraLedgersNet = extraLedgersMapped.reduce(
+// NEW (31 Dec 2026): a sale whose freight / other ledger was POSTED to the ledger but has no
+// sales_extra_ledgers row (older entry paths) showed an invoice without it (invoice total lower
+// than the party's ledger). Then the lines are taken from the posted entries of this voucher —
+// every ledger other than the customer, the Sales A/c and CGST / SGST / IGST. Read only.
+let extraLedgersOut = extraLedgersMapped;
+let extraLedgersSource = "SALES_EXTRA_LEDGERS";
+if (!extraLedgersOut.length) {
+  try {
+    const posted = await exports.getPostedExtraLedgers(sale);
+    if (posted.length) {
+      extraLedgersOut = posted;
+      extraLedgersSource = "LEDGER_ENTRIES";
+    }
+  } catch (e) {
+    console.error("posted extra ledgers:", e.message); // the invoice still answers as before
+  }
+}
+
+const extraLedgersNet = extraLedgersOut.reduce(
   (sum, el) => sum + el.signed_amount,
   0
 );
@@ -495,10 +513,67 @@ const [billReferences] = await db.query(
 return {
   sale,
   items,
-  extraLedgers: extraLedgersMapped,
+  extraLedgers: extraLedgersOut, // CHANGED (31 Dec 2026): + posted lines when the sale has no extra-ledger rows
   extraLedgersNet,
+  extraLedgersSource, // NEW (31 Dec 2026): SALES_EXTRA_LEDGERS | LEDGER_ENTRIES
+  postedTotal: await exports.getPostedCustomerAmount(sale).catch(() => null), // NEW (31 Dec 2026): the party's posted debit
   billReferences,
 };
+};
+
+// NEW (31 Dec 2026): the extra ledger lines of a sale as POSTED in ledger_transactions
+//   (live entries; for a cancelled sale its cancelled entries). Same shape as sales_extra_ledgers rows.
+const STANDARD_SALE_REMARKS = ["Customer Account", "Sales Account", "IGST Output", "CGST Output", "SGST Output"];
+exports.getPostedExtraLedgers = async (sale, runner = db) => {
+  if (!sale || !sale.id) return [];
+  const [rows] = await runner.query(
+    `SELECT lt.ledger_id, l.ledger_name, lt.entry_type, lt.is_cancelled,
+            SUM(lt.amount) AS amount, MAX(lt.remarks) AS remarks
+       FROM ledger_transactions lt
+       LEFT JOIN ledgers l ON l.id = lt.ledger_id
+      WHERE lt.transaction_type = 'SALES' AND lt.reference_id = ?
+      GROUP BY lt.ledger_id, l.ledger_name, lt.entry_type, lt.is_cancelled`,
+    [sale.id]
+  );
+  const live = rows.filter((r) => Number(r.is_cancelled) === 0);
+  const use = live.length ? live : rows;
+  const skipIds = new Set([sale.customer_ledger_id, sale.sales_ledger_id].filter(Boolean).map(Number));
+  const gstNames = new Set(["CGST", "SGST", "IGST"]);
+  return use
+    .filter((r) => !skipIds.has(Number(r.ledger_id))
+      && !gstNames.has(String(r.ledger_name || "").trim().toUpperCase())
+      && !STANDARD_SALE_REMARKS.includes(String(r.remarks || "").trim())
+      && Number(r.amount) !== 0)
+    .map((r) => {
+      const amount = Math.round(Number(r.amount) * 100) / 100;
+      const operation = r.entry_type === "Cr" ? "PLUS" : "MINUS";
+      return {
+        id: `posted-${r.ledger_id}-${r.entry_type}`,
+        sale_id: sale.id,
+        ledger_id: r.ledger_id,
+        ledger_name: r.ledger_name,
+        amount,
+        operation,
+        comments: r.remarks || null,
+        signed_amount: operation === "PLUS" ? amount : -amount,
+        source: "LEDGER_ENTRIES",
+      };
+    });
+};
+
+// NEW (31 Dec 2026): the customer's posted debit of a sale (what the ledger statement shows)
+exports.getPostedCustomerAmount = async (sale, runner = db) => {
+  if (!sale || !sale.id || !sale.customer_ledger_id) return null;
+  const [rows] = await runner.query(
+    `SELECT is_cancelled, SUM(CASE WHEN entry_type = 'Dr' THEN amount ELSE -amount END) AS amount
+       FROM ledger_transactions
+      WHERE transaction_type = 'SALES' AND reference_id = ? AND ledger_id = ?
+      GROUP BY is_cancelled`,
+    [sale.id, sale.customer_ledger_id]
+  );
+  if (!rows.length) return null;
+  const live = rows.find((r) => Number(r.is_cancelled) === 0) || rows[0];
+  return Math.round(Number(live.amount || 0) * 100) / 100;
 };
 
 const addDays = (dateStr, days) => {

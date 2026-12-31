@@ -160,7 +160,29 @@ const beginEdit = async (conn, req, type, want) => {
   if (why.length < 3) throw new Err(400, "Give the reason for the change (at least 3 characters)", "REASON_REQUIRED");
   await needSetUp(conn);
 
-  const { c, v, lt } = await lockVoucher(conn, type, id);
+  let { c, v, lt } = await lockVoucher(conn, type, id);
+  // NEW (31 Dec 2026): an ACTIVE voucher (EDIT_ACTIVE_VOUCHER) is edited in ONE step inside this
+  // transaction: cancelled here (the normal cancellation and its checks), re-posted by the create
+  // code, then reactivated in finish() (the normal reactivation and its checks: stock, bills).
+  // Any failed check rolls everything back: the voucher stays exactly as it was.
+  let activeEdit = false;
+  if (!isCancelled(c, v, lt)) {
+    if (!want.allowActive) {
+      throw new Err(403, `${c.label} ${v.voucher_no || `#${id}`} is active. Editing an active voucher needs the EDIT_ACTIVE_VOUCHER permission.`, "NEEDS_EDIT_ACTIVE_VOUCHER");
+    }
+    const preDate = String((req.body || {})[c.date] || "").slice(0, 10);
+    const curDate = day(v[c.date]);
+    if (isRealDate(preDate) && curDate && fyOf(preDate) !== fyOf(curDate)) {
+      throw new Err(400, `The date must stay in the voucher's financial year (${fyOf(curDate)}-${String(fyOf(curDate) + 1).slice(2)})`, "OTHER_YEAR");
+    }
+    // repost: the stock check happens on the NEW figures when the voucher is reactivated in finish()
+    await S.cancelVoucher(conn, { type, id, reason: `Full edit: ${why}`.slice(0, 500), userId: want.userId, source: "CRM", repost: true });
+    ({ c, v, lt } = await lockVoucher(conn, type, id));
+    activeEdit = true;
+    want.activeEdit = true; // the edit controller words its answer for an active voucher
+  } else if (want.allowCancelled === false) {
+    throw new Err(403, "Editing a cancelled voucher needs the EDIT_CANCELLED_VOUCHER permission.", "NEEDS_EDIT_CANCELLED_VOUCHER");
+  }
   const live = await liveCancellation(conn, type, id, true);
   const no = whyNot(c, v, lt, live);
   if (no) throw new Err(no.status, no.message, no.code);
@@ -196,7 +218,7 @@ const beginEdit = async (conn, req, type, want) => {
   const oldBills = own ? await maybe(conn, `SELECT * FROM ${own.table} WHERE ${own.key} = ? ORDER BY id FOR UPDATE`, [id]) : [];
 
   const ctx = {
-    type, id, c, live, reason: why, userId: want.userId, snapshot, oldBills,
+    type, id, c, live, reason: why, userId: want.userId, snapshot, oldBills, activeEdit, // CHANGED (31 Dec 2026): + activeEdit
     voucherData: { voucher_no: v.voucher_no, voucher_type_id: v.voucher_type_id, nextSequence: null },
     // the create model's header insert becomes an update of this voucher
     header: (createFn) => async (realConn, data) => {
@@ -333,13 +355,24 @@ const finish = async (conn, ctx, postedId) => {
     [type, id, before.voucher_no || null, live.id, ctx.reason.slice(0, 500), JSON.stringify(changes), JSON.stringify([]),
       JSON.stringify(effects), JSON.stringify(ctx.snapshot), ctx.userId || null]);
   ctx.result = { edit_id: ins.insertId, changes, effects };
+
+  // NEW (31 Dec 2026): an ACTIVE voucher is reactivated at once with the new figures (the normal
+  // reactivation: stock and bill checks on the new figures; a failure rolls the whole edit back)
+  if (ctx.activeEdit) {
+    await S.reactivateVoucher(conn, { type, id, reason: `Full edit: ${ctx.reason}`.slice(0, 500), userId: ctx.userId });
+    effects.active_edit = true;
+    await conn.query(`UPDATE voucher_edit_history SET effects_json = ? WHERE id = ?`, [JSON.stringify(effects), ins.insertId]);
+    ctx.result.still_cancelled = false;
+  } else {
+    ctx.result.still_cancelled = true;
+  }
   return ctx.result;
 };
 
 // ------------------------------------------------------------------ data to fill the create screen in edit mode
 const rowsOf = (conn, sql, params) => maybe(conn, sql, params);
 
-const loadForEdit = async (conn, rawType, id) => {
+const loadForEdit = async (conn, rawType, id, { allowActive = false, allowCancelled = true } = {}) => { // CHANGED (31 Dec 2026): + options
   const type = checkType(rawType);
   const c = CONFIG[type];
   const [hv] = await conn.query(`SELECT * FROM ${c.table} WHERE id = ?`, [id]);
@@ -349,7 +382,15 @@ const loadForEdit = async (conn, rawType, id) => {
   const setUp = (await hasTable(conn, "SELECT live_flag FROM voucher_cancellations WHERE 1 = 0"))
     && (await hasTable(conn, "SELECT id FROM voucher_edit_history WHERE 1 = 0"));
   const live = setUp ? await liveCancellation(conn, type, id, false) : null;
-  const no = setUp ? whyNot(c, v, lt, live) : { message: "Editing cancelled vouchers is not set up yet: run sql/VE1_voucher_edit_history.sql." };
+  let no = setUp ? whyNot(c, v, lt, live) : { message: "Editing cancelled vouchers is not set up yet: run sql/VE1_voucher_edit_history.sql." };
+  // NEW (31 Dec 2026): an active voucher can be edited with EDIT_ACTIVE_VOUCHER (one step: posts the new figures)
+  const activeNow = !isCancelled(c, v, lt);
+  if (setUp && activeNow) {
+    no = !lt.length ? { message: "This voucher has no posted ledger entries." }
+      : allowActive ? null : { message: "Editing an active voucher needs the EDIT_ACTIVE_VOUCHER permission." };
+  } else if (setUp && !activeNow && !allowCancelled) {
+    no = { message: "Editing a cancelled voucher needs the EDIT_CANCELLED_VOUCHER permission." };
+  }
 
   const header = { ...v };
   for (const k of Object.keys(header)) if (header[k] instanceof Date) header[k] = day(header[k]);
@@ -358,6 +399,7 @@ const loadForEdit = async (conn, rawType, id) => {
     voucher_type: type, voucher_label: c.label, voucher_id: Number(id), voucher_no: v.voucher_no || null,
     voucher_type_id: v.voucher_type_id ? Number(v.voucher_type_id) : null, voucher_date: day(v[c.date]), amount: r2(v[c.amount]),
     is_cancelled: isCancelled(c, v, lt), can_edit: !no, problem: no ? no.message : null, header,
+    is_active_edit: activeNow, // NEW (31 Dec 2026): saving posts the new figures at once
   };
 
   if (type === "SALES") {

@@ -12,6 +12,7 @@
 //   total_credit  = sum of the Cr balances (shown as a positive amount)
 const db = require("../config/db");
 const { assignedToAnySql, TABLE: ASSIGN_TABLE } = require("../utils/ledgerAssignment"); // NEW — several employees per ledger
+const { locationConditions, norm, stateMatchExpr } = require("../utils/ledgerLocationFilter"); // NEW (31 Dec 2026)
 
 const DEBTOR_GROUP = "Sundry Debtors";
 const MAX_LIMIT = 100;
@@ -101,14 +102,11 @@ const periodSummary = async (w, period, today) => {
 const buildWhere = ({ userIds, search, stateId, districtId }) => {
   const where = ["ag.group_name = ?"];
   const params = [DEBTOR_GROUP];
-  if (stateId) {
-    where.push("l.state_id = ?");
-    params.push(stateId);
-  }
-  if (districtId) {
-    where.push("l.district_id = ?");
-    params.push(districtId);
-  }
+  // CHANGED (31 Dec 2026): State / District match the id OR the name shown in the list
+  // (utils/ledgerLocationFilter.js). Before: only l.state_id = ? / l.district_id = ?
+  const loc = locationConditions({ stateId, districtId }, "l");
+  where.push(...loc.sql);
+  params.push(...loc.params);
   if (userIds) {
     if (!userIds.length) return null;
     // primary employee or an additional employee is one of these users
@@ -404,34 +402,43 @@ const listDealerVisits = async ({ ledgerId, userIds, page = 1, limit = 20 }) => 
 const listLocationFilters = async ({ userIds, stateId = null }) => {
   const w = buildWhere({ userIds, search: "" });
   if (!w) return { states: [], districts: [], without_state: 0, without_district: 0, total: 0 };
+  // CHANGED (31 Dec 2026): a ledger counts for a State / District by its id OR its name (as shown);
+  // before only ledgers with the id columns filled were counted
   const [states] = await db.query(
-    `SELECT l.state_id AS id, gs.state_name AS name, COUNT(*) AS count
+    `SELECT gs.id AS id, gs.state_name AS name, COUNT(DISTINCT l.id) AS count
        ${FROM_SQL}
-       LEFT JOIN geo_states gs ON gs.id = l.state_id
-      WHERE ${w.sql} AND l.state_id IS NOT NULL
-      GROUP BY l.state_id, gs.state_name
+       INNER JOIN geo_states gs ON ${stateMatchExpr("l", "gs.id")}
+      WHERE ${w.sql}
+      GROUP BY gs.id, gs.state_name
       ORDER BY gs.state_name ASC`,
     w.params,
   );
-  const dw = stateId ? `${w.sql} AND l.state_id = ?` : w.sql;
-  const dp = stateId ? [...w.params, stateId] : w.params;
+  const loc = locationConditions({ stateId }, "l");
+  const dw = stateId ? `${w.sql} AND ${loc.sql[0]} AND gd.state_id = ?` : w.sql;
+  const dp = stateId ? [...w.params, ...loc.params, stateId] : w.params;
   const [districts] = await db.query(
-    `SELECT l.district_id AS id, gd.district_name_english AS name, l.state_id, COUNT(*) AS count
+    `SELECT gd.id AS id, gd.district_name_english AS name, gd.state_id, COUNT(DISTINCT l.id) AS count
        ${FROM_SQL}
-       LEFT JOIN geo_districts gd ON gd.id = l.district_id
-      WHERE ${dw} AND l.district_id IS NOT NULL
-      GROUP BY l.district_id, gd.district_name_english, l.state_id
+       INNER JOIN geo_districts gd ON (gd.id = l.district_id
+         OR (${norm("lod.district")} <> '' AND ${norm("gd.district_name_english")} = ${norm("lod.district")}))
+      WHERE ${dw}
+      GROUP BY gd.id, gd.district_name_english, gd.state_id
       ORDER BY gd.district_name_english ASC`,
     dp,
   );
   const [[c]] = await db.query(
     `SELECT COUNT(*) AS total,
-            COALESCE(SUM(CASE WHEN l.state_id IS NULL THEN 1 ELSE 0 END), 0) AS without_state,
-            COALESCE(SUM(CASE WHEN l.district_id IS NULL THEN 1 ELSE 0 END), 0) AS without_district
+            COALESCE(SUM(CASE WHEN NOT EXISTS (
+              SELECT 1 FROM geo_states gs2 WHERE ${stateMatchExpr("l", "gs2.id")}) THEN 1 ELSE 0 END), 0) AS without_state,
+            COALESCE(SUM(CASE WHEN l.district_id IS NULL AND NOT EXISTS (
+              SELECT 1 FROM geo_districts gd2 WHERE ${norm("lod.district")} <> '' AND ${norm("gd2.district_name_english")} = ${norm("lod.district")}) THEN 1 ELSE 0 END), 0) AS without_district
        ${FROM_SQL}
       WHERE ${w.sql}`,
     w.params,
   );
+  // Previous queries (ids only):
+  //   states:    ... LEFT JOIN geo_states gs ON gs.id = l.state_id WHERE ... AND l.state_id IS NOT NULL GROUP BY l.state_id
+  //   districts: ... LEFT JOIN geo_districts gd ON gd.id = l.district_id WHERE ... AND l.district_id IS NOT NULL
   const shape = (r) => ({ id: Number(r.id), name: r.name || `#${r.id}`, count: num(r.count), ...(r.state_id ? { state_id: Number(r.state_id) } : {}) });
   return {
     states: states.map(shape),

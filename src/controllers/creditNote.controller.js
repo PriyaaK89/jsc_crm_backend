@@ -6,6 +6,7 @@ const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
+const creditNoteBillRefs = require("../services/creditNote/creditNoteBillRefs.service"); // NEW (31 Dec 2026): On Account / New Ref / Advance rows
 const { sendTemplateMessage } = require("../services/whatsapp.service");
 const { formatMobileForWhatsapp, formatDocNoForWhatsapp,formatAmountForWhatsapp, formatDateForWhatsapp, } = require("../utils/helper");
 
@@ -223,21 +224,26 @@ exports.createCreditNote = async (req, res) => {
 
     /* =========================== BILL REFERENCES =========================== */
 
+    // CHANGED (31 Dec 2026): + New Ref / Advance / On Account rows; an Agst Ref above the bill's pending
+    // keeps the rest On Account (services/creditNote/creditNoteBillRefs.service.js). Previous code:
+    // if (Array.isArray(data.bill_references)) {
+    //   for (const billRef of data.bill_references) {
+    //     await creditNoteModel.insertCreditNoteBillReference(connection, {
+    //       credit_note_id: creditNoteId,
+    //       customer_ledger_id: data.customer_ledger_id,
+    //       sales_bill_reference_id: billRef.sales_bill_reference_id,
+    //       amount: billRef.amount,
+    //     });
+    //     await creditNoteModel.updateSalesBillReference(connection, billRef.sales_bill_reference_id, billRef.amount);
+    //   }
+    // }
     if (Array.isArray(data.bill_references)) {
-      for (const billRef of data.bill_references) {
-        await creditNoteModel.insertCreditNoteBillReference(connection, {
-          credit_note_id: creditNoteId,
-          customer_ledger_id: data.customer_ledger_id,
-          sales_bill_reference_id: billRef.sales_bill_reference_id,
-          amount: billRef.amount,
-        });
-
-        await creditNoteModel.updateSalesBillReference(
-          connection,
-          billRef.sales_bill_reference_id,
-          billRef.amount,
-        );
-      }
+      await creditNoteBillRefs.saveBillReferences(connection, {
+        creditNoteId,
+        customerLedgerId: data.customer_ledger_id,
+        billReferences: data.bill_references,
+        totalAmount: data.total_amount, // NEW (31 Dec 2026, fix): the rows share out the credit note value
+      });
     }
 
     if (!voucherEdit) await connection.query(
@@ -264,6 +270,11 @@ exports.createCreditNote = async (req, res) => {
     if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
 
     console.log("CREDIT NOTE ERROR =>", error);
+
+    // NEW (31 Dec 2026, fix): a wrong bill-wise row is the user's to correct
+    if (error.code === "INVALID_BILL_REFERENCE") {
+      return res.status(400).json({ success: false, message: error.message, error_type: error.code });
+    }
 
     return res.status(500).json({
       success: false,

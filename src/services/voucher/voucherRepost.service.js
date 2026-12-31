@@ -379,7 +379,8 @@ const loadForEdit = async (conn, rawType, id) => {
   } else if (type === "CREDIT_NOTE") {
     out.items = await rowsOf(conn, `SELECT * FROM credit_note_items WHERE credit_note_id = ? ORDER BY id`, [id]);
     out.bill_references = await rowsOf(conn,
-      `SELECT r.sales_bill_reference_id, r.amount, b.reference_no AS bill_no, b.bill_amount AS original_amount, b.pending_amount, s.sales_date AS bill_date
+      // CHANGED (31 Dec 2026): r.* -> also reference_type / reference_no / due_date (On Account rows) when CN1 is run
+      `SELECT r.*, b.reference_no AS bill_no, b.bill_amount AS original_amount, b.pending_amount, s.sales_date AS bill_date
          FROM credit_note_bill_references r LEFT JOIN sales_bill_references b ON b.id = r.sales_bill_reference_id
          LEFT JOIN sales s ON s.id = b.sale_id WHERE r.credit_note_id = ? ORDER BY r.id`, [id]);
     if (v.original_sale_id) {

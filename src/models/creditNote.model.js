@@ -243,6 +243,36 @@ exports.insertCreditNoteBillReference = async (connection, data) => {
   return result.insertId;
 };
 
+// NEW (31 Dec 2026): a bill-wise row with its type (needs sql/CN1): Agst Ref / New Ref / Advance / On Account
+exports.insertCreditNoteBillReferenceTyped = async (connection, data) => {
+  const [result] = await connection.query(
+    ` INSERT INTO credit_note_bill_references (
+      credit_note_id, customer_ledger_id, sales_bill_reference_id, amount,
+      reference_type, reference_no, due_date
+    ) VALUES ( ?,?,?,?,?,?,? ) `,
+    [
+      data.credit_note_id,
+      data.customer_ledger_id,
+      data.sales_bill_reference_id || null,
+      data.amount,
+      data.reference_type || "AGST REF",
+      data.reference_no || null,
+      data.due_date || null,
+    ]
+  );
+  return result.insertId;
+};
+
+// NEW (31 Dec 2026): pending amount of a sales bill, locked for this transaction
+exports.getSalesBillPendingForUpdate = async (connection, salesBillReferenceId) => {
+  const [rows] = await connection.query(
+    ` SELECT pending_amount FROM sales_bill_references WHERE id = ? FOR UPDATE `,
+    [salesBillReferenceId]
+  );
+  if (!rows.length) throw new Error("Sales bill reference not found");
+  return Number(rows[0].pending_amount);
+};
+
 exports.updateSalesBillReference = async ( connection, salesBillReferenceId, amount ) => {
   const [rows] = await connection.query(
     ` SELECT pending_amount FROM sales_bill_references WHERE id = ? `,

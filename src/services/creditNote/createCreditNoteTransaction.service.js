@@ -1,4 +1,5 @@
 const creditNoteModel = require("../../models/creditNote.model");
+const creditNoteBillRefs = require("./creditNoteBillRefs.service"); // NEW (31 Dec 2026)
 const purchaseModal = require("../../models/purchaseTxnMaster.model");
 const generateVoucherNo = require("../../utils/generateVoucherNo");
 const validateVoucherDate = require("../../utils/validateVoucherDate");
@@ -152,21 +153,21 @@ exports.executeApprovedCreditNote = async (connection, payload, createdBy) => {
   }
 
   /* BILL REFERENCES */
+  // CHANGED (31 Dec 2026): same bill-wise rules as the direct create (creditNoteBillRefs.service.js). Previous code:
+  // if (Array.isArray(data.bill_references)) {
+  //   for (const billRef of data.bill_references) {
+  //     await creditNoteModel.insertCreditNoteBillReference(connection, { credit_note_id: creditNoteId,
+  //       customer_ledger_id: data.customer_ledger_id, sales_bill_reference_id: billRef.sales_bill_reference_id, amount: billRef.amount });
+  //     await creditNoteModel.updateSalesBillReference(connection, billRef.sales_bill_reference_id, billRef.amount);
+  //   }
+  // }
   if (Array.isArray(data.bill_references)) {
-    for (const billRef of data.bill_references) {
-      await creditNoteModel.insertCreditNoteBillReference(connection, {
-        credit_note_id: creditNoteId,
-        customer_ledger_id: data.customer_ledger_id,
-        sales_bill_reference_id: billRef.sales_bill_reference_id,
-        amount: billRef.amount,
-      });
-
-      await creditNoteModel.updateSalesBillReference(
-        connection,
-        billRef.sales_bill_reference_id,
-        billRef.amount,
-      );
-    }
+    await creditNoteBillRefs.saveBillReferences(connection, {
+      creditNoteId,
+      customerLedgerId: data.customer_ledger_id,
+      billReferences: data.bill_references,
+    totalAmount: data.total_amount, // NEW (31 Dec 2026, fix)
+    });
   }
 
   await connection.query(

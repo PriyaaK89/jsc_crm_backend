@@ -166,7 +166,6 @@ exports.executeApprovedCreditNote = async (connection, payload, createdBy) => {
       creditNoteId,
       customerLedgerId: data.customer_ledger_id,
       billReferences: data.bill_references,
-    totalAmount: data.total_amount, // NEW (31 Dec 2026, fix)
     });
   }
 

@@ -242,7 +242,6 @@ exports.createCreditNote = async (req, res) => {
         creditNoteId,
         customerLedgerId: data.customer_ledger_id,
         billReferences: data.bill_references,
-        totalAmount: data.total_amount, // NEW (31 Dec 2026, fix): the rows share out the credit note value
       });
     }
 
@@ -270,11 +269,6 @@ exports.createCreditNote = async (req, res) => {
     if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
 
     console.log("CREDIT NOTE ERROR =>", error);
-
-    // NEW (31 Dec 2026, fix): a wrong bill-wise row is the user's to correct
-    if (error.code === "INVALID_BILL_REFERENCE") {
-      return res.status(400).json({ success: false, message: error.message, error_type: error.code });
-    }
 
     return res.status(500).json({
       success: false,

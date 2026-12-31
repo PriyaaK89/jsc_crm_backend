@@ -364,7 +364,9 @@ const releaseAdr = async (conn, saleId, voucherNo, userId, reason) => {
 
 // ------------------------------------------------------------------ cancel
 // conn must be inside a transaction (the caller commits / rolls back)
-const cancelVoucher = async (conn, { type: rawType, id, reason, userId, source = "CRM" }) => {
+// CHANGED (31 Dec 2026): + repost (used only by voucherRepost.service): an edited voucher that is cancelled again
+// in the same transaction leaves the stock as it was, so a stock shortfall does not block it.
+const cancelVoucher = async (conn, { type: rawType, id, reason, userId, source = "CRM", repost = false }) => {
   const type = checkType(rawType);
   const why = String(reason || "").trim();
   if (why.length < 3) throw new VoucherCancelError(400, "Give the reason for cancelling (at least 3 characters)", "REASON_REQUIRED");
@@ -375,7 +377,8 @@ const cancelVoucher = async (conn, { type: rawType, id, reason, userId, source =
   if (isCancelledNow(c, v, lt)) throw new VoucherCancelError(409, `${c.label} ${v.voucher_no || `#${id}`} is already cancelled`, "ALREADY_CANCELLED");
   if (!lt.length) throw new VoucherCancelError(409, "This voucher has no posted ledger entries, so there is nothing to cancel", "NOT_POSTED");
 
-  const { bills, linked } = await linkedFor(conn, type, v);
+  const { bills, linked: linkedAll } = await linkedFor(conn, type, v);
+  const linked = repost ? linkedAll.filter((l) => l.type !== "STOCK") : linkedAll; // CHANGED (31 Dec 2026)
   if (linked.length) {
     const list = linked.map((l) => `${LINK_LABEL[l.type] || l.type} ${l.voucher_no}`).join(", ");
     const msg = linked.some((l) => l.type === "STOCK")
@@ -857,4 +860,6 @@ module.exports = {
   CONFIG, TYPES, VoucherCancelError, checkType, preview, cancelVoucher, getCancellation, listCancellations, restoreBill, _statusCache: statusCache,
   // NEW (29 Dec 2026)
   previewReactivate, reactivateVoucher, previewDelete, deleteVoucher, seqOf,
+  // NEW (31 Dec 2026): used by voucherRepost.service (full edit of a cancelled voucher)
+  CHILDREN,
 };

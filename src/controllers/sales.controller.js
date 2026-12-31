@@ -13,6 +13,7 @@ const ALLOW_NEGATIVE_STOCK = true; // eslint-disable-line no-unused-vars
 const ledgerStatus = require("../services/ledger/ledgerStatus"); // NEW (stock-ledger)
 const idempotency = require("../utils/idempotency"); // NEW (stock-ledger)
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
+const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 
 exports.createSales = async (req, res) => {
   const connection = await db.getConnection();
@@ -36,6 +37,7 @@ exports.createSales = async (req, res) => {
 
     // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
     const draftCtx = await draftPosting.begin(connection, req, "SALE");
+    const voucherEdit = await voucherRepost.begin(connection, req, "SALES"); // NEW (31 Dec 2026): null unless a cancelled voucher is being edited
 
     data.items = typeof data.items === "string" ? JSON.parse(data.items || "[]") : data.items || [];
 
@@ -57,7 +59,7 @@ exports.createSales = async (req, res) => {
     const adrPlan = await adrSales.prepare(connection, data, {});
 
     await validateVoucherDate(connection, "SALES", data.sales_date);
-    const voucherData = await generateVoucherNo("SALES", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
+    const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("SALES", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     /* STOCK VALIDATION */
@@ -163,7 +165,7 @@ exports.createSales = async (req, res) => {
 
     /* CREATE SALES MASTER */
 
-    const saleId = await salesModel.createSales(connection, {
+    const saleId = await (voucherEdit ? voucherEdit.header(salesModel.createSales) : salesModel.createSales)(connection, {
       ...data,
       dispatch_doc_image: dispatchDocImage,
       bill_t_image: billTImage,
@@ -325,7 +327,7 @@ exports.createSales = async (req, res) => {
       });
     }
 
-    await connection.query(
+    if (!voucherEdit) await connection.query(
       ` UPDATE voucher_types SET current_sequence = ? WHERE id = ? `,
       [nextSequence, voucher_type_id],
     );
@@ -335,6 +337,7 @@ exports.createSales = async (req, res) => {
     await idempotency.complete(connection, "SALES", idem.key, saleId, { sales_id: saleId, voucher_no });
 
     // NEW (transaction drafts): draft -> POSTED in this same transaction
+    if (voucherEdit) await voucherEdit.finish(connection, saleId); // NEW (31 Dec 2026): cancelled again at once (edit of a cancelled voucher)
     await draftPosting.finish(connection, draftCtx, req, { referenceId: saleId, voucherNo: voucher_no });
 
     await connection.commit();

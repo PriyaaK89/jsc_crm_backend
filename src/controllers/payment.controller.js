@@ -4,6 +4,7 @@ const generateVoucherNo = require("../utils/generateVoucherNo");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
+const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 
 exports.getPaymentAccountDropdown = async (req, res) => {
   try {
@@ -44,6 +45,7 @@ exports.createPayment = async (req, res) => {
     await connection.beginTransaction();
     // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
     const draftCtx = await draftPosting.begin(connection, req, "PAYMENT");
+    const voucherEdit = await voucherRepost.begin(connection, req, "PAYMENT"); // NEW (31 Dec 2026): null unless a cancelled voucher is being edited
 
     const data = {
       ...req.body,
@@ -52,7 +54,7 @@ exports.createPayment = async (req, res) => {
 
     await validateVoucherDate(connection, "PAYMENT", data.payment_date);
 
-    const voucherData = await generateVoucherNo("PAYMENT", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
+    const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("PAYMENT", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     let attachment = null;
@@ -63,7 +65,7 @@ exports.createPayment = async (req, res) => {
     // NEW (transaction drafts): no new file chosen -> the file saved with the draft
     if (!attachment) attachment = draftPosting.attachmentPath(draftCtx, "attachment");
 
-    const paymentId = await paymentModel.createPayment(connection, {
+    const paymentId = await (voucherEdit ? voucherEdit.header(paymentModel.createPayment) : paymentModel.createPayment)(connection, {
       ...data,
       attachment,
       voucher_type_id,
@@ -143,12 +145,13 @@ const agstRefs = billRefs.filter(
       created_by: req.user.id,
     });
 
-    await connection.query(
+    if (!voucherEdit) await connection.query(
       `UPDATE voucher_types SET current_sequence = ? WHERE id = ?`,
       [nextSequence, voucher_type_id]
     );
 
     // NEW (transaction drafts): draft -> POSTED in this same transaction
+    if (voucherEdit) await voucherEdit.finish(connection, paymentId); // NEW (31 Dec 2026): cancelled again at once (edit of a cancelled voucher)
     await draftPosting.finish(connection, draftCtx, req, { referenceId: paymentId, voucherNo: voucher_no });
 
     await connection.commit();

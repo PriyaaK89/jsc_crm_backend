@@ -6,6 +6,7 @@ const creditNoteModal = require("../models/creditNote.model");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
+const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 
 exports.createDebitNote = async (req, res) => {
   const connection = await db.getConnection();
@@ -14,6 +15,7 @@ exports.createDebitNote = async (req, res) => {
     await connection.beginTransaction();
     // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
     const draftCtx = await draftPosting.begin(connection, req, "DEBIT_NOTE");
+    const voucherEdit = await voucherRepost.begin(connection, req, "DEBIT_NOTE"); // NEW (31 Dec 2026): null unless a cancelled voucher is being edited
     const data = req.body;
     data.assign_employee_id =
   data.assign_employee_id || null;
@@ -57,7 +59,7 @@ data.employee_under_id =
   data.debit_note_date
 );
 
-    const voucherData = await generateVoucherNo("DEBIT_NOTE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
+    const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("DEBIT_NOTE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
     for (const item of data.items) {
       const purchasedQty = await debitNoteModel.getPurchasedQtyByInvoice(
@@ -110,7 +112,7 @@ data.employee_under_id =
     =================================
     */
 
-    const debitNoteId = await debitNoteModel.createDebitNote(connection, {
+    const debitNoteId = await (voucherEdit ? voucherEdit.header(debitNoteModel.createDebitNote) : debitNoteModel.createDebitNote)(connection, {
       ...data,
       voucher_no,
       assign_employee_id: data.assign_employee_id || null,
@@ -281,7 +283,7 @@ data.employee_under_id =
     =================================
     */
 
-    await connection.query(
+    if (!voucherEdit) await connection.query(
       `
       UPDATE voucher_types
       SET current_sequence = ?
@@ -291,6 +293,7 @@ data.employee_under_id =
     );
 
     // NEW (transaction drafts): draft -> POSTED in this same transaction
+    if (voucherEdit) await voucherEdit.finish(connection, debitNoteId); // NEW (31 Dec 2026): cancelled again at once (edit of a cancelled voucher)
     await draftPosting.finish(connection, draftCtx, req, { referenceId: debitNoteId, voucherNo: voucher_no });
 
     await connection.commit();

@@ -3,6 +3,7 @@ const contraModel = require("../models/contra.modal");
 const generateVoucherNo = require("../utils/generateVoucherNo");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
+const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 
 exports.getContraAccountDropdown = async (req, res) => {
   try {
@@ -27,6 +28,7 @@ exports.createContra = async (req, res) => {
     await connection.beginTransaction();
     // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
     const draftCtx = await draftPosting.begin(connection, req, "CONTRA");
+    const voucherEdit = await voucherRepost.begin(connection, req, "CONTRA"); // NEW (31 Dec 2026): null unless a cancelled voucher is being edited
 
     const data = req.body;
 
@@ -35,7 +37,7 @@ exports.createContra = async (req, res) => {
   "CONTRA",
   data.contra_date
 );
-    const voucherData = await generateVoucherNo("CONTRA", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
+    const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("CONTRA", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
 
     const {
       voucher_no,
@@ -69,7 +71,7 @@ exports.createContra = async (req, res) => {
     }
 
     const contraId =
-      await contraModel.createContra(connection, {
+      await (voucherEdit ? voucherEdit.header(contraModel.createContra) : contraModel.createContra)(connection, {
         voucher_type_id,
         voucher_no,
         contra_date: data.contra_date,
@@ -184,7 +186,7 @@ exports.createContra = async (req, res) => {
       }
     );
 
-    await connection.query(
+    if (!voucherEdit) await connection.query(
       `
       UPDATE voucher_types
       SET current_sequence = ?
@@ -197,6 +199,7 @@ exports.createContra = async (req, res) => {
     );
 
     // NEW (transaction drafts): draft -> POSTED in this same transaction
+    if (voucherEdit) await voucherEdit.finish(connection, contraId); // NEW (31 Dec 2026): cancelled again at once (edit of a cancelled voucher)
     await draftPosting.finish(connection, draftCtx, req, { referenceId: contraId, voucherNo: voucher_no });
 
     await connection.commit();

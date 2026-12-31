@@ -78,6 +78,8 @@ const contraTxnRoute = require("../src/routes/contra.routes");
 const journalTxnRoute = require("../src/routes/journal.routes");
 const partyTransactionReportRoute = require("./routes/partyTransactionReport.routes");
 const voucherCancelRoute = require("./routes/voucherCancel.routes"); // NEW (Dec 2026): Tally-like voucher cancellation
+const voucherEditRoute = require("./routes/voucherEdit.routes"); // NEW (31 Dec 2026): edit details of a cancelled voucher
+const voucherRepostRoute = require("./routes/voucherRepost.routes"); // NEW (31 Dec 2026): full edit of a cancelled voucher
 const transactionApprovalConfig = require("../src/routes/transaction-flow/transactionApprovalConfig.routes")
 // for sales order request in apk
 const transactionApproval = require("../src/routes/transaction-flow/transactionApproval.routes");
@@ -181,6 +183,8 @@ app.use(contraTxnRoute);
 app.use(journalTxnRoute);
 app.use(partyTransactionReportRoute);
 app.use(voucherCancelRoute); // NEW (Dec 2026)
+app.use(voucherEditRoute); // NEW (31 Dec 2026)
+app.use(voucherRepostRoute); // NEW (31 Dec 2026)
 app.use(transactionApprovalConfig);
 app.use(transactionApproval);
 app.use(visitTargetTemplate);

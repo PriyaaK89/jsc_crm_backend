@@ -5,6 +5,7 @@ const generateVoucherNo = require("../utils/generateVoucherNo");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
+const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 const { sendTemplateMessage } = require("../services/whatsapp.service");
 const { formatMobileForWhatsapp, formatDocNoForWhatsapp,formatAmountForWhatsapp, formatDateForWhatsapp, } = require("../utils/helper");
 
@@ -16,6 +17,7 @@ exports.createCreditNote = async (req, res) => {
     await connection.beginTransaction();
     // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
     const draftCtx = await draftPosting.begin(connection, req, "CREDIT_NOTE");
+    const voucherEdit = await voucherRepost.begin(connection, req, "CREDIT_NOTE"); // NEW (31 Dec 2026): null unless a cancelled voucher is being edited
     const data = {
       ...req.body,
       items: JSON.parse(req.body.items || "[]"),
@@ -70,7 +72,7 @@ exports.createCreditNote = async (req, res) => {
       data.credit_note_date
     );
 
-    const voucherData = await generateVoucherNo("CREDIT_NOTE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
+    const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("CREDIT_NOTE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     /* RETURN QTY VALIDATION */
@@ -107,7 +109,7 @@ exports.createCreditNote = async (req, res) => {
       }
     }
 
-    const creditNoteId = await creditNoteModel.createCreditNote(connection, {
+    const creditNoteId = await (voucherEdit ? voucherEdit.header(creditNoteModel.createCreditNote) : creditNoteModel.createCreditNote)(connection, {
       ...data,
       voucher_no,
       bill_t_image,
@@ -238,12 +240,13 @@ exports.createCreditNote = async (req, res) => {
       }
     }
 
-    await connection.query(
+    if (!voucherEdit) await connection.query(
       ` UPDATE voucher_types SET current_sequence = ? WHERE id = ? `,
       [nextSequence, voucher_type_id],
     );
 
     // NEW (transaction drafts): draft -> POSTED in this same transaction
+    if (voucherEdit) await voucherEdit.finish(connection, creditNoteId); // NEW (31 Dec 2026): cancelled again at once (edit of a cancelled voucher)
     await draftPosting.finish(connection, draftCtx, req, { referenceId: creditNoteId, voucherNo: voucher_no });
 
     await connection.commit();

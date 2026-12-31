@@ -3,6 +3,7 @@ const journalModel = require("../models/journal.modal");
 const generateVoucherNo = require("../utils/generateVoucherNo");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
+const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 
 exports.getJournalLedgerDropdown = async (req, res) => {
     try {
@@ -45,6 +46,7 @@ exports.createJournal = async (req, res) => {
         await connection.beginTransaction();
         // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
         const draftCtx = await draftPosting.begin(connection, req, "JOURNAL");
+        const voucherEdit = await voucherRepost.begin(connection, req, "JOURNAL"); // NEW (31 Dec 2026): null unless a cancelled voucher is being edited
 
         const data = req.body;
 
@@ -88,11 +90,11 @@ exports.createJournal = async (req, res) => {
             data.journal_date
         );
 
-        const voucherData = await generateVoucherNo("JOURNAL", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
+        const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("JOURNAL", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
 
         const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
-        const journalId = await journalModel.createJournal(connection, {
+        const journalId = await (voucherEdit ? voucherEdit.header(journalModel.createJournal) : journalModel.createJournal)(connection, {
             voucher_type_id,
             voucher_no,
             journal_date: data.journal_date,
@@ -177,7 +179,7 @@ exports.createJournal = async (req, res) => {
             });
         }
 
-        await connection.query(
+        if (!voucherEdit) await connection.query(
             `
             UPDATE voucher_types
             SET current_sequence = ?
@@ -187,6 +189,7 @@ exports.createJournal = async (req, res) => {
         );
 
         // NEW (transaction drafts): draft -> POSTED in this same transaction
+        if (voucherEdit) await voucherEdit.finish(connection, journalId); // NEW (31 Dec 2026): cancelled again at once (edit of a cancelled voucher)
         await draftPosting.finish(connection, draftCtx, req, { referenceId: journalId, voucherNo: voucher_no });
 
         await connection.commit();

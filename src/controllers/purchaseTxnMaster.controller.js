@@ -4,6 +4,7 @@ const generateVoucherNo = require("../utils/generateVoucherNo");
 const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
+const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 
 exports.getPurchaseLedgerDropdown = async (req, res) => {
   try {
@@ -41,6 +42,7 @@ exports.createPurchase = async (req, res) => {
     await connection.beginTransaction();
     // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
     const draftCtx = await draftPosting.begin(connection, req, "PURCHASE");
+    const voucherEdit = await voucherRepost.begin(connection, req, "PURCHASE"); // NEW (31 Dec 2026): null unless a cancelled voucher is being edited
     const data = {
       ...req.body,
       items: JSON.parse(req.body.items || "[]"),
@@ -82,10 +84,10 @@ exports.createPurchase = async (req, res) => {
 
     await validateVoucherDate(connection, "PURCHASE", data.purchase_date);
 
-    const voucherData = await generateVoucherNo("PURCHASE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
+    const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("PURCHASE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
-    const purchaseId = await purchaseModel.createPurchase(connection, {
+    const purchaseId = await (voucherEdit ? voucherEdit.header(purchaseModel.createPurchase) : purchaseModel.createPurchase)(connection, {
       ...data, voucher_no,
       bill_t_image, dispatch_doc_image, created_by: req.user.id,
     });
@@ -210,11 +212,12 @@ exports.createPurchase = async (req, res) => {
         }
       );
     }
-    await connection.query(
+    if (!voucherEdit) await connection.query(
       ` UPDATE voucher_types SET current_sequence = ? WHERE id = ? `,
       [nextSequence, voucher_type_id],
     );
     // NEW (transaction drafts): draft -> POSTED in this same transaction
+    if (voucherEdit) await voucherEdit.finish(connection, purchaseId); // NEW (31 Dec 2026): cancelled again at once (edit of a cancelled voucher)
     await draftPosting.finish(connection, draftCtx, req, { referenceId: purchaseId, voucherNo: voucher_no });
     await connection.commit();
     draftPosting.afterCommit(draftCtx); // NEW (transaction drafts)

@@ -9,6 +9,7 @@ const receiptNotifications = require("../services/sales/receiptNotifications.ser
 const { formatMobileForWhatsapp } = require("../utils/helper");
 const { parseDateRange, DateRangeError } = require("../utils/dateRange"); // NEW
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
+const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 
 exports.createReceipt = async (req, res) => {
   const connection = await db.getConnection();
@@ -17,6 +18,7 @@ exports.createReceipt = async (req, res) => {
     await connection.beginTransaction();
     // NEW (transaction drafts): posting a saved draft locks it on this connection (no-op without draft_id)
     const draftCtx = await draftPosting.begin(connection, req, "RECEIPT");
+    const voucherEdit = await voucherRepost.begin(connection, req, "RECEIPT"); // NEW (31 Dec 2026): null unless a cancelled voucher is being edited
 
     const data = {
       ...req.body,
@@ -25,7 +27,7 @@ exports.createReceipt = async (req, res) => {
 
     await validateVoucherDate(connection, "RECEIPT", data.receipt_date);
 
-    const voucherData = await generateVoucherNo("RECEIPT", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
+    const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("RECEIPT", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
     let attachment = null;
@@ -36,7 +38,7 @@ exports.createReceipt = async (req, res) => {
     // NEW (transaction drafts): no new file chosen -> the file saved with the draft
     if (!attachment) attachment = draftPosting.attachmentPath(draftCtx, "attachment");
 
-    const receiptId = await receiptModel.createReceipt(connection, {
+    const receiptId = await (voucherEdit ? voucherEdit.header(receiptModel.createReceipt) : receiptModel.createReceipt)(connection, {
       ...data,
       voucher_no,
       voucher_type_id,
@@ -112,12 +114,13 @@ exports.createReceipt = async (req, res) => {
       created_by: req.user.id,
     });
 
-    await connection.query(
+    if (!voucherEdit) await connection.query(
       `UPDATE voucher_types SET current_sequence = ? WHERE id = ?`,
       [nextSequence, voucher_type_id]
     );
 
     // NEW (transaction drafts): draft -> POSTED in this same transaction
+    if (voucherEdit) await voucherEdit.finish(connection, receiptId); // NEW (31 Dec 2026): cancelled again at once (edit of a cancelled voucher)
     await draftPosting.finish(connection, draftCtx, req, { referenceId: receiptId, voucherNo: voucher_no });
 
     await connection.commit();

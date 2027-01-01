@@ -1,6 +1,7 @@
 const purchaseModel = require("../../models/purchaseTxnMaster.model");
 const generateVoucherNo = require("../../utils/generateVoucherNo");
 const validateVoucherDate = require("../../utils/validateVoucherDate");
+const voucherExtras = require("../extraLedgers/voucherExtraLedgers.service"); // NEW (1 Jan 2027, Package 12)
 
 exports.executeApprovedPurchase = async (connection, payload, createdBy) => {
   const data = typeof payload === "string" ? JSON.parse(payload) : payload;
@@ -12,6 +13,7 @@ exports.executeApprovedPurchase = async (connection, payload, createdBy) => {
   const dispatch_doc_image = data.dispatch_doc_image || null;
 
   await validateVoucherDate(connection, "PURCHASE", data.purchase_date);
+  const extraRows = await voucherExtras.prepare(connection, "PURCHASE", data); // NEW (Package 12): checked before anything is written
 
   const voucherData = await generateVoucherNo("PURCHASE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
   const { voucher_no, voucher_type_id, nextSequence } = voucherData;
@@ -72,6 +74,12 @@ exports.executeApprovedPurchase = async (connection, payload, createdBy) => {
       amount: data.sgst_total, remarks: "SGST Input", created_by: createdBy,
     });
   }
+
+  // EXTRA LEDGERS — NEW (Package 12): PLUS -> ledger Dr, MINUS (Less) -> ledger Cr
+  await voucherExtras.save(connection, "PURCHASE", {
+    rows: extraRows, voucherId: purchaseId, voucherNo: voucher_no, voucherTypeId: voucher_type_id,
+    date: data.purchase_date, createdBy, insertLedgerTransaction: purchaseModel.insertLedgerTransaction,
+  });
 
   await purchaseModel.insertLedgerTransaction(connection, {
     transaction_type: "PURCHASE",

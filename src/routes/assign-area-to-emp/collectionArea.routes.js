@@ -32,4 +32,16 @@ router.put("/area-territories/:id", auth, checkAnyPermission(AREA.update), terri
 router.post("/area-territories/:id/assign", auth, checkAnyPermission(AREA.update), territory.assignTerritory);
 router.post("/area-territories/:id/unassign", auth, checkAnyPermission(AREA.update), territory.unassignTerritory);
 router.post("/area-territories/:id/status", auth, checkAnyPermission(AREA.update), territory.setTerritoryStatus);
+
+// NEW (1 Jan 2027, Package 11): Territory hierarchy — Named Territory → Area → Region → Zone
+// (same permissions as Assign Area; "mine" = the logged-in employee's own Areas / Regions / Zones, read only)
+const hierarchy = require("../../controllers/assign-area-to-emp/territoryHierarchy.controller");
+router.get("/territory-hierarchy", auth, checkAnyPermission(AREA.view), hierarchy.getHierarchy);
+router.get("/territory-hierarchy/mine", auth, hierarchy.getMine);
+router.get("/territory-hierarchy/groups/:id", auth, checkAnyPermission(AREA.view), hierarchy.getGroup);
+router.post("/territory-hierarchy/groups", auth, checkAnyPermission(AREA.update), hierarchy.createGroup);
+router.put("/territory-hierarchy/groups/:id", auth, checkAnyPermission(AREA.update), hierarchy.updateGroup);
+router.post("/territory-hierarchy/groups/:id/head", auth, checkAnyPermission(AREA.update), hierarchy.assignHead);
+router.post("/territory-hierarchy/groups/:id/unassign-head", auth, checkAnyPermission(AREA.update), hierarchy.unassignHead);
+router.post("/territory-hierarchy/groups/:id/archive", auth, checkAnyPermission(AREA.update), hierarchy.archiveGroup);
 module.exports = router;

@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const voucherExtras = require("../services/extraLedgers/voucherExtraLedgers.service"); // NEW (1 Jan 2027, Package 12)
 const purchaseModel = require("../models/purchaseTxnMaster.model");
 const generateVoucherNo = require("../utils/generateVoucherNo");
 const { uploadFileToMinio } = require("../utils/fileUpload");
@@ -84,6 +85,9 @@ exports.createPurchase = async (req, res) => {
     if (!dispatch_doc_image) dispatch_doc_image = draftPosting.attachmentPath(draftCtx, "dispatch_doc_image");
 
     await validateVoucherDate(connection, "PURCHASE", data.purchase_date);
+    // NEW (1 Jan 2027, Package 12): Extra Ledger rows are now posted (before: added to the supplier's credit
+    // only). Checked before anything is written: ledger chosen, table present (sql/PX1), total includes them.
+    const extraRows = await voucherExtras.prepare(connection, "PURCHASE", data);
 
     const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("PURCHASE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
@@ -182,6 +186,12 @@ exports.createPurchase = async (req, res) => {
       });
     }
 
+    // EXTRA LEDGERS — NEW (Package 12): PLUS -> ledger Dr, MINUS (Less) -> ledger Cr
+    await voucherExtras.save(connection, "PURCHASE", {
+      rows: extraRows, voucherId: purchaseId, voucherNo: voucher_no, voucherTypeId: voucher_type_id,
+      date: data.purchase_date, createdBy: req.user.id, insertLedgerTransaction: purchaseModel.insertLedgerTransaction,
+    });
+
     await purchaseModel.insertLedgerTransaction(connection, {
       transaction_type: "PURCHASE",
       reference_id: purchaseId,
@@ -234,9 +244,13 @@ exports.createPurchase = async (req, res) => {
     await connection.rollback();
     if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
     console.log(error);
-    res.status(error.code === "EXTRA_LEDGER_REQUIRED" ? 400 : 500).json({ // CHANGED (1 Jan 2027): 400 for the ledger check
+    // CHANGED (Package 12): 400 for every extra-ledger check (was only EXTRA_LEDGER_REQUIRED). Previous:
+    // res.status(error.code === "EXTRA_LEDGER_REQUIRED" ? 400 : 500).json({ success: false, message: error.message });
+    const extraErr = String(error.code || "").startsWith("EXTRA_LEDGER");
+    res.status(extraErr ? 400 : 500).json({
       success: false,
       message: error.message,
+      ...(extraErr ? { error_type: error.code } : {}),
     });
   } finally {
     connection.release();

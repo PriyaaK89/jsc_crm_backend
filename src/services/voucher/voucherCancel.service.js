@@ -716,6 +716,7 @@ const CHILDREN = {
     { table: "purchase_item_batches", where: "purchase_item_id IN (SELECT id FROM purchase_items WHERE purchase_id = ?)" },
     { table: "purchase_items", where: "purchase_id = ?" },
     { table: "purchase_bill_references", where: "purchase_id = ?" },
+    { table: "purchase_extra_ledgers", where: "purchase_id = ?" }, // NEW (1 Jan 2027, Package 12); skipped without sql/PX1
   ],
   RECEIPT: [
     { table: "receipt_bill_references", where: "receipt_id = ?" },
@@ -733,6 +734,7 @@ const CHILDREN = {
   DEBIT_NOTE: [
     { table: "debit_note_bill_references", where: "debit_note_id = ?" },
     { table: "debit_note_items", where: "debit_note_id = ?" },
+    { table: "debit_note_extra_ledgers", where: "debit_note_id = ?" }, // NEW (1 Jan 2027, Package 12); skipped without sql/PX1
   ],
   JOURNAL: [
     { table: "journal_bill_references", where: "journal_entry_id IN (SELECT id FROM journal_entries WHERE journal_id = ?)" },

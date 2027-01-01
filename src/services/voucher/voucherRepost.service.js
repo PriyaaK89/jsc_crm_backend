@@ -418,6 +418,8 @@ const loadForEdit = async (conn, rawType, id, { allowActive = false, allowCancel
       `SELECT pi.*, pib.remind_expiry, pib.remind_date FROM purchase_items pi
          LEFT JOIN purchase_item_batches pib ON pib.purchase_item_id = pi.id WHERE pi.purchase_id = ? ORDER BY pi.id`, [id]);
     out.own_bills = await rowsOf(conn, `SELECT id, reference_type, reference_no, bill_amount, due_date FROM purchase_bill_references WHERE purchase_id = ? ORDER BY id`, [id]);
+    // NEW (1 Jan 2027, Package 12): Extra Ledger rows ([] without sql/PX1)
+    out.extra_ledgers = await rowsOf(conn, `SELECT ledger_id, amount, operation, comments FROM purchase_extra_ledgers WHERE purchase_id = ? ORDER BY id`, [id]);
   } else if (type === "CREDIT_NOTE") {
     out.items = await rowsOf(conn, `SELECT * FROM credit_note_items WHERE credit_note_id = ? ORDER BY id`, [id]);
     // NEW (1 Jan 2027, Package 10): Extra Ledger rows ([] without sql/CNX1)
@@ -432,6 +434,8 @@ const loadForEdit = async (conn, rawType, id, { allowActive = false, allowCancel
     }
   } else if (type === "DEBIT_NOTE") {
     out.items = await rowsOf(conn, `SELECT * FROM debit_note_items WHERE debit_note_id = ? ORDER BY id`, [id]);
+    // NEW (1 Jan 2027, Package 12): Extra Ledger rows ([] without sql/PX1)
+    out.extra_ledgers = await rowsOf(conn, `SELECT ledger_id, amount, operation, comments FROM debit_note_extra_ledgers WHERE debit_note_id = ? ORDER BY id`, [id]);
     out.bill_references = await rowsOf(conn,
       `SELECT r.purchase_bill_reference_id, r.amount, b.reference_no AS bill_no, b.bill_amount AS original_amount, b.pending_amount
          FROM debit_note_bill_references r LEFT JOIN purchase_bill_references b ON b.id = r.purchase_bill_reference_id

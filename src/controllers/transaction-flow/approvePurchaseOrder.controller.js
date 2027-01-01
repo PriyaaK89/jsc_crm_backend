@@ -150,7 +150,9 @@ exports.approvePurchaseOrder = async (req, res) => {
     return res.status(200).json({ success: true, message: "Approved successfully" });
   } catch (error) {
     await connection.rollback();
-    return res.status(500).json({ success: false, message: error.message });
+    // CHANGED (1 Jan 2027, Package 12): a refused extra ledger row answers 400 (was always 500)
+    const extraErr = String(error.code || "").startsWith("EXTRA_LEDGER");
+    return res.status(extraErr ? 400 : 500).json({ success: false, message: error.message, ...(extraErr ? { error_type: error.code } : {}) });
   } finally {
     connection.release();
   }

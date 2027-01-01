@@ -7,6 +7,7 @@ const { uploadFileToMinio } = require("../utils/fileUpload");
 const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
+const voucherExtras = require("../services/extraLedgers/voucherExtraLedgers.service"); // NEW (1 Jan 2027, Package 12): Extra Ledger rows
 
 exports.createDebitNote = async (req, res) => {
   const connection = await db.getConnection();
@@ -58,6 +59,9 @@ data.employee_under_id =
   "DEBIT_NOTE",
   data.debit_note_date
 );
+
+    // NEW (Package 12): Extra Ledger rows — checked before anything is written (ledger chosen, total includes them)
+    const extraRows = await voucherExtras.prepare(connection, "DEBIT_NOTE", data);
 
     const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("DEBIT_NOTE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
@@ -146,6 +150,12 @@ data.employee_under_id =
       amount: data.total_amount,
       remarks: "Supplier Account",
       created_by: req.user.id,
+    });
+
+    /* EXTRA LEDGERS — NEW (Package 12): PLUS -> ledger Cr, MINUS (Less) -> ledger Dr (a debit note reverses a purchase) */
+    await voucherExtras.save(connection, "DEBIT_NOTE", {
+      rows: extraRows, voucherId: debitNoteId, voucherNo: voucher_no, voucherTypeId: voucher_type_id,
+      date: data.debit_note_date, createdBy: req.user.id, insertLedgerTransaction: debitNoteModel.insertLedgerTransaction,
     });
 
     /*
@@ -312,9 +322,12 @@ data.employee_under_id =
 
     console.log("DEBIT NOTE ERROR =>", error);
 
-    return res.status(500).json({
+    // CHANGED (Package 12): a refused extra ledger row answers 400 with its reason (was always 500)
+    const extraErr = String(error.code || "").startsWith("EXTRA_LEDGER");
+    return res.status(extraErr ? 400 : 500).json({
       success: false,
       message: error.message,
+      ...(extraErr ? { error_type: error.code } : {}),
     });
   } finally {
     connection.release();

@@ -398,8 +398,13 @@ exports.getPurchaseInvoice = async (purchaseId) => {
         ORDER BY pi.id ASC `,
     [purchaseId]
   );
+  // NEW (1 Jan 2027, Package 12): Extra Ledger rows (sql/PX1; none without it) + their net
+  const extraLedgers = await require("../services/extraLedgers/voucherExtraLedgers.service").listFor(db, "PURCHASE", purchaseId);
+  const extraLedgersNet = Math.round(extraLedgers.reduce((s, r) => s + r.signed_amount, 0) * 100) / 100;
   return {
     purchase,
     items: itemRows,
+    extraLedgers, // NEW (Package 12)
+    extraLedgersNet, // NEW (Package 12)
   };
 };

@@ -243,11 +243,21 @@ const ITEM_SOURCES = {
     DEBIT_NOTE: { table: "debit_note_items", key: "debit_note_id", qty: "return_qty" },
 };
 // voucher narration where the voucher table has one
+// CHANGED (1 Jan 2027, Package 10): + Sales, Credit Note, Debit Note, Journal, Contra (their tables have a
+// narration column too; before only Purchase / Payment / Receipt narrations reached the PDF / Excel)
 const NARRATION_SOURCES = {
     PURCHASE: "purchases",
     PAYMENT: "payments",
     RECEIPT: "receipts",
+    SALES: "sales",
+    CREDIT_NOTE: "credit_notes",
+    DEBIT_NOTE: "debit_notes",
+    JOURNAL: "journal_master",
+    CONTRA: "contra_master",
 };
+// a database without one of these tables / columns keeps answering (that type just has no narration)
+const NARRATION_MISSING = (e) => e && (e.code === "ER_NO_SUCH_TABLE" || e.code === "ER_BAD_FIELD_ERROR"
+    || /no such table|no such column|unknown column/i.test(String(e.message || "")));
 const CHUNK = 500;
 const chunks = (ids) => {
     const out = [];
@@ -435,10 +445,15 @@ exports.getVoucherDetails = async (refs) => {
     for (const [type, table] of Object.entries(NARRATION_SOURCES)) {
         const ids = [...(byType[type] || [])];
         for (const part of chunks(ids)) {
-            const [rows] = await db.query(
-                `SELECT id, narration FROM ${table} WHERE id IN (?)`,
-                [part]
-            );
+            let rows = [];
+            try {
+                [rows] = await db.query(
+                    `SELECT id, narration FROM ${table} WHERE id IN (?)`,
+                    [part]
+                );
+            } catch (e) {
+                if (!NARRATION_MISSING(e)) throw e; // NEW (Package 10)
+            }
             for (const row of rows) {
                 const text = String(row.narration || "").trim();
                 if (text) narrations[`${type}:${row.id}`] = text;

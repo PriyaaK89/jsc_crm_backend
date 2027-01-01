@@ -24,6 +24,9 @@ exports.approveCreditNoteOrder = async (req, res) => {
       : JSON.parse(JSON.stringify(approval.payload_json));
 
     const oldPayload = JSON.parse(JSON.stringify(approval.payload_json));
+    // NEW (Package 10): an approver's change may not leave an extra ledger amount without a ledger
+    require("../../utils/extraLedgerCheck").assertExtraLedgers(
+      typeof newPayload.extra_ledgers === "string" ? JSON.parse(newPayload.extra_ledgers || "[]") : newPayload.extra_ledgers || []);
 
     validateApprover(approval, userId);
     await transactionApprovalModel.completeApprovalNotification(connection, approvalId, userId);
@@ -175,7 +178,8 @@ exports.approveCreditNoteOrder = async (req, res) => {
     return res.status(200).json(responsePayload);
   } catch (error) {
     await connection.rollback();
-    return res.status(500).json({ success: false, message: error.message });
+    // CHANGED (Package 10): a refused extra ledger row answers 400 (was always 500)
+    return res.status(String(error.code || "").startsWith("EXTRA_LEDGER") ? 400 : 500).json({ success: false, message: error.message, ...(String(error.code || "").startsWith("EXTRA_LEDGER") ? { error_type: error.code } : {}) });
   } finally {
     connection.release();
   }

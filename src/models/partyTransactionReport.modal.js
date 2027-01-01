@@ -144,6 +144,80 @@ const journalNames = (entryType) => `(
     AND e.entry_type = '${entryType}'
 )`;
 
+// NEW (1 Jan 2027, Package 10): Type of Ref / Bill Used for EVERY voucher type.
+// Before, only Sales / Purchase read a bill table; every other type showed blank / "-".
+//   Sales / Purchase (they create the bill): Type of Ref = the bill row's type (NEW REF ...);
+//     Bill Used = Yes (nothing pending) / Partly (some of it adjusted) / No (nothing adjusted),
+//     "-" when the party is not bill-by-bill (no bill row).
+//   Receipt / Payment / Credit Note / Debit Note / Journal (they settle bills): Type of Ref = the
+//     types of their bill-wise rows (AGST REF, ON ACCOUNT, ADVANCE, NEW REF);
+//     Bill Used = the bill numbers they were adjusted against (Agst Ref rows), "No" when none.
+//   Contra has no bill-wise details: "-".
+const ADJUSTS = {
+  RECEIPT: { table: "receipt_bill_references", key: "receipt_id", bill: "sales_bill_reference_id", bills: "sales_bill_references" },
+  PAYMENT: { table: "payment_bill_references", key: "payment_id", bill: "purchase_bill_reference_id", bills: "purchase_bill_references" },
+  CREDIT_NOTE: { table: "credit_note_bill_references", key: "credit_note_id", bill: "sales_bill_reference_id", bills: "sales_bill_references" },
+  DEBIT_NOTE: { table: "debit_note_bill_references", key: "debit_note_id", bill: "purchase_bill_reference_id", bills: "purchase_bill_references" },
+};
+// the row's type; credit / debit note rows without a reference_type column (or an empty one):
+// with a bill -> AGST REF, without -> ON ACCOUNT
+const rowTypeSql = (a, hasType) => {
+  const fallback = `CASE WHEN a.${a.bill} IS NOT NULL THEN 'AGST REF' ELSE 'ON ACCOUNT' END`;
+  return hasType ? `COALESCE(NULLIF(TRIM(a.reference_type), ''), ${fallback})` : fallback;
+};
+const adjustRefType = (a, hasType) => `COALESCE((
+  SELECT GROUP_CONCAT(DISTINCT ${rowTypeSql(a, hasType)} SEPARATOR ', ')
+  FROM ${a.table} a WHERE a.${a.key} = v.id
+), '-')`;
+const adjustBillUsed = (a) => `COALESCE((
+  SELECT GROUP_CONCAT(DISTINCT COALESCE(NULLIF(bb.reference_no, ''), CONCAT('#', bb.id)) SEPARATOR ', ')
+  FROM ${a.table} a JOIN ${a.bills} bb ON bb.id = a.${a.bill}
+  WHERE a.${a.key} = v.id
+), 'No')`;
+const journalRefType = `COALESCE((
+  SELECT GROUP_CONCAT(DISTINCT COALESCE(NULLIF(TRIM(jb.reference_type), ''), 'AGST REF') SEPARATOR ', ')
+  FROM journal_bill_references jb JOIN journal_entries je ON je.id = jb.journal_entry_id
+  WHERE je.journal_id = v.id
+), '-')`;
+const journalBillUsed = `COALESCE((
+  SELECT GROUP_CONCAT(DISTINCT jb.reference_no SEPARATOR ', ')
+  FROM journal_bill_references jb JOIN journal_entries je ON je.id = jb.journal_entry_id
+  WHERE je.journal_id = v.id
+    AND UPPER(COALESCE(NULLIF(TRIM(jb.reference_type), ''), 'AGST REF')) IN ('AGST REF', 'AGAINST REF')
+    AND COALESCE(jb.reference_no, '') <> ''
+), 'No')`;
+
+// which optional tables / columns this database has (checked once per report call)
+const probe = async (sql) => {
+  try {
+    await db.query(sql);
+    return true;
+  } catch (e) {
+    return false;
+  }
+};
+const detectBillSchema = async () => {
+  const s = { tables: {}, typeCol: {} };
+  for (const [type, a] of Object.entries(ADJUSTS)) {
+    s.tables[type] = await probe(`SELECT ${a.key}, ${a.bill} FROM ${a.table} WHERE 1 = 0`);
+    s.typeCol[type] = s.tables[type] && (await probe(`SELECT reference_type FROM ${a.table} WHERE 1 = 0`));
+  }
+  s.tables.JOURNAL = await probe("SELECT jb.reference_type, jb.reference_no FROM journal_bill_references jb JOIN journal_entries je ON je.id = jb.journal_entry_id WHERE 1 = 0");
+  return s;
+};
+
+// { refType, billUsed } SQL of one voucher type, or null = the previous columns (Sales / Purchase read
+// their own bill table below)
+const refColumns = (type, schema) => {
+  if (ADJUSTS[type]) {
+    if (!schema.tables[type]) return { refType: "'-'", billUsed: "'-'" };
+    return { refType: adjustRefType(ADJUSTS[type], schema.typeCol[type]), billUsed: adjustBillUsed(ADJUSTS[type]) };
+  }
+  if (type === "JOURNAL") return schema.tables.JOURNAL ? { refType: journalRefType, billUsed: journalBillUsed } : { refType: "'-'", billUsed: "'-'" };
+  if (type === "CONTRA") return { refType: "'-'", billUsed: "'-'" };
+  return null;
+};
+
 const VOUCHER_CONFIG = {
   SALES: {
     table: "sales",
@@ -333,15 +407,32 @@ const buildWhere = (type, config, f) => {
 };
 
 // Row query for one voucher type (same columns for every type, so UNION works)
-const buildSelect = (config, where, type) => { // CHANGED (Dec 2026): + type (is_cancelled column)
+const buildSelect = (config, where, type, schema = null) => { // CHANGED (Dec 2026): + type (is_cancelled column); (Package 10) + schema
   const billColumn = (expression) =>
     config.billTable
       ? `(SELECT ${expression} FROM ${config.billTable} b WHERE b.${config.billKey} = v.id)`
       : "NULL";
 
-  const billUsed = config.billTable
-    ? `CASE WHEN COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) = 0 THEN 'Yes' ELSE 'No' END`
-    : "'-'";
+  // CHANGED (1 Jan 2027, Package 10): Yes / Partly / No, and "-" without a bill row (before: 'Yes' whenever
+  // nothing was pending, also for a sale with no bill at all). Previous:
+  // const billUsed = config.billTable
+  //   ? `CASE WHEN COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) = 0 THEN 'Yes' ELSE 'No' END`
+  //   : "'-'";
+  const own = config.billTable
+    ? {
+        refType: `COALESCE(${billColumn("GROUP_CONCAT(DISTINCT b.reference_type)")}, '-')`,
+        billUsed: `CASE
+          WHEN ${billColumn("COUNT(*)")} = 0 THEN '-'
+          WHEN COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) <= 0.001 THEN 'Yes'
+          WHEN COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) < COALESCE(${billColumn("SUM(b.bill_amount)")}, 0) - 0.001 THEN 'Partly'
+          ELSE 'No' END`,
+      }
+    : null;
+  const raw = own || (schema && refColumns(type, schema)) || { refType: "NULL", billUsed: "'-'" };
+  // one collation in every UNION branch (the bill tables may have different collations on live)
+  const one = (sql) => `CONVERT(${sql} USING utf8mb4) COLLATE utf8mb4_unicode_ci`;
+  const cols = { refType: one(raw.refType), billUsed: one(raw.billUsed) };
+  const billUsed = cols.billUsed;
 
   return `
     SELECT
@@ -354,7 +445,7 @@ const buildSelect = (config, where, type) => { // CHANGED (Dec 2026): + type (is
       v.voucher_no,
       v.${config.amountColumn} AS bill_amount,
       ${config.entryType} AS entry_type,
-      ${billColumn("GROUP_CONCAT(DISTINCT b.reference_type)")} AS reference_type,
+      ${cols.refType} AS reference_type,
       COALESCE(${billColumn("SUM(b.pending_amount)")}, 0) AS bill_due_amount,
       ${billColumn("GROUP_CONCAT(DISTINCT b.reference_no)")} AS reference_no,
       ${billUsed} AS bill_used,
@@ -413,8 +504,9 @@ exports.getPartyTransactionReport = async ({
   const grandTotal = summaries.reduce((sum, s) => sum + Number(s.grandTotal || 0), 0);
 
   // Sorting and pagination apply to the combined result
+  const schema = await detectBillSchema(); // NEW (Package 10): Type of Ref / Bill Used of every type
   const [rows] = await db.query(
-    `${parts.map((p) => buildSelect(p.config, p.where, p.type)).join(" UNION ALL ")}
+    `${parts.map((p) => buildSelect(p.config, p.where, p.type, schema)).join(" UNION ALL ")}
      ORDER BY bill_date DESC, id DESC, transaction_type
      LIMIT ? OFFSET ?`,
     [

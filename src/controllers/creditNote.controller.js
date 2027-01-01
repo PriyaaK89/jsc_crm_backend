@@ -7,6 +7,7 @@ const validateVoucherDate = require("../utils/validateVoucherDate");
 const draftPosting = require("../services/drafts/draftPosting"); // NEW (transaction drafts)
 const voucherRepost = require("../services/voucher/voucherRepost.service"); // NEW (31 Dec 2026): full edit of cancelled vouchers
 const creditNoteBillRefs = require("../services/creditNote/creditNoteBillRefs.service"); // NEW (31 Dec 2026): On Account / New Ref / Advance rows
+const creditNoteExtras = require("../services/creditNote/creditNoteExtraLedgers.service"); // NEW (1 Jan 2027, Package 10): Extra Ledger rows
 const { sendTemplateMessage } = require("../services/whatsapp.service");
 const { formatMobileForWhatsapp, formatDocNoForWhatsapp,formatAmountForWhatsapp, formatDateForWhatsapp, } = require("../utils/helper");
 
@@ -73,6 +74,9 @@ exports.createCreditNote = async (req, res) => {
       data.credit_note_date
     );
 
+    // NEW (Package 10): Extra Ledger rows — checked before anything is written (ledger chosen, total includes them)
+    const extraRows = await creditNoteExtras.prepare(connection, data);
+
     const voucherData = voucherEdit ? voucherEdit.voucherData : await generateVoucherNo("CREDIT_NOTE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
     const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
@@ -136,6 +140,17 @@ exports.createCreditNote = async (req, res) => {
         req.user.id,
       );
     }
+
+    /* EXTRA LEDGERS — NEW (Package 10): PLUS -> ledger Dr, MINUS -> ledger Cr (a credit note reverses a sale) */
+    await creditNoteExtras.save(connection, {
+      rows: extraRows,
+      creditNoteId,
+      voucherNo: voucher_no,
+      voucherTypeId: voucher_type_id,
+      date: data.credit_note_date,
+      createdBy: req.user.id,
+      insertLedgerTransaction: creditNoteModel.insertLedgerTransaction,
+    });
 
     await creditNoteModel.insertLedgerTransaction(connection, {
       transaction_type: "CREDIT_NOTE",
@@ -270,9 +285,11 @@ exports.createCreditNote = async (req, res) => {
 
     console.log("CREDIT NOTE ERROR =>", error);
 
-    return res.status(500).json({
+    // CHANGED (Package 10): a refused extra ledger row answers 400 with its reason (was always 500)
+    return res.status(String(error.code || "").startsWith("EXTRA_LEDGER") ? 400 : 500).json({
       success: false,
       message: error.message,
+      ...(String(error.code || "").startsWith("EXTRA_LEDGER") ? { error_type: error.code } : {}),
     });
   } finally {
     connection.release();

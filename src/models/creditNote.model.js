@@ -519,7 +519,11 @@ exports.getCreditNoteInvoice = async (creditNoteId) => {
         [creditNoteId]
     );
 
-    return { creditNote, items: itemRows, billReferences };
+    // NEW (1 Jan 2027, Package 10): Extra Ledger rows (sql/CNX1; none without it) + their net
+    const extraLedgers = await require("../services/creditNote/creditNoteExtraLedgers.service").listFor(db, creditNoteId);
+    const extraLedgersNet = Math.round(extraLedgers.reduce((s, r) => s + r.signed_amount, 0) * 100) / 100;
+
+    return { creditNote, items: itemRows, billReferences, extraLedgers, extraLedgersNet }; // CHANGED (Package 10): + extraLedgers
 };
 
 exports.getSaleById = async (saleId) => {

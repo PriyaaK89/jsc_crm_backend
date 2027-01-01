@@ -55,4 +55,36 @@ const locationConditions = ({ stateId, districtId } = {}, l = "l") => {
   return { sql, params };
 };
 
-module.exports = { stateMatchSql, stateMatchExpr, districtMatchSql, locationConditions, norm, txt };
+// NEW (1 Jan 2027, Package 10): the same State / District filter for RETAILERS (customers table).
+// A retailer keeps only text: customers.state and customers.district (no ids). It matches the chosen
+// State when its state text is that state's name, OR it has no state text and its district text is a
+// district of that state used in ONE state only (same rule as the ledgers above). It matches the chosen
+// District when its district text is that district's name.
+const customerStateMatchExpr = (c, v) =>
+  `(${norm(`${c}.state`)} = (SELECT ${norm("gsc.state_name")} FROM geo_states gsc WHERE gsc.id = ${v})
+    OR (${norm(`${c}.state`)} = '' AND ${norm(`${c}.district`)} <> '' AND EXISTS (
+         SELECT 1 FROM geo_districts gdc WHERE ${norm("gdc.district_name_english")} = ${norm(`${c}.district`)} AND gdc.state_id = ${v}
+            AND NOT EXISTS (SELECT 1 FROM geo_districts gdc2
+                             WHERE ${norm("gdc2.district_name_english")} = ${norm(`${c}.district`)} AND gdc2.state_id <> gdc.state_id))))`;
+const CUSTOMER_STATE_PARAMS = 2;
+const customerDistrictMatchSql = (c = "c") =>
+  `(${norm(`${c}.district`)} <> '' AND ${norm(`${c}.district`)} = (SELECT ${norm("gdd.district_name_english")} FROM geo_districts gdd WHERE gdd.id = ?))`;
+const customerLocationConditions = ({ stateId, districtId } = {}, c = "c") => {
+  const sql = [];
+  const params = [];
+  if (stateId) {
+    sql.push(customerStateMatchExpr(c, "?"));
+    for (let i = 0; i < CUSTOMER_STATE_PARAMS; i++) params.push(stateId);
+  }
+  if (districtId) {
+    sql.push(customerDistrictMatchSql(c));
+    params.push(districtId);
+  }
+  return { sql, params };
+};
+
+module.exports = {
+  stateMatchSql, stateMatchExpr, districtMatchSql, locationConditions, norm, txt,
+  customerStateMatchExpr, customerDistrictMatchSql, customerLocationConditions, // NEW (Package 10)
+};
+// Previous export: module.exports = { stateMatchSql, stateMatchExpr, districtMatchSql, locationConditions, norm, txt };

@@ -420,6 +420,8 @@ const loadForEdit = async (conn, rawType, id, { allowActive = false, allowCancel
     out.own_bills = await rowsOf(conn, `SELECT id, reference_type, reference_no, bill_amount, due_date FROM purchase_bill_references WHERE purchase_id = ? ORDER BY id`, [id]);
   } else if (type === "CREDIT_NOTE") {
     out.items = await rowsOf(conn, `SELECT * FROM credit_note_items WHERE credit_note_id = ? ORDER BY id`, [id]);
+    // NEW (1 Jan 2027, Package 10): Extra Ledger rows ([] without sql/CNX1)
+    out.extra_ledgers = await rowsOf(conn, `SELECT ledger_id, amount, operation, comments FROM credit_note_extra_ledgers WHERE credit_note_id = ? ORDER BY id`, [id]);
     out.bill_references = await rowsOf(conn,
       // CHANGED (31 Dec 2026): r.* -> also reference_type / reference_no / due_date (On Account rows) when CN1 is run
       `SELECT r.*, b.reference_no AS bill_no, b.bill_amount AS original_amount, b.pending_amount, s.sales_date AS bill_date

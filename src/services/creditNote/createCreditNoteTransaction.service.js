@@ -1,5 +1,6 @@
 const creditNoteModel = require("../../models/creditNote.model");
 const creditNoteBillRefs = require("./creditNoteBillRefs.service"); // NEW (31 Dec 2026)
+const creditNoteExtras = require("./creditNoteExtraLedgers.service"); // NEW (1 Jan 2027, Package 10): Extra Ledger rows
 const purchaseModal = require("../../models/purchaseTxnMaster.model");
 const generateVoucherNo = require("../../utils/generateVoucherNo");
 const validateVoucherDate = require("../../utils/validateVoucherDate");
@@ -16,6 +17,7 @@ exports.executeApprovedCreditNote = async (connection, payload, createdBy) => {
   const billTImage = data.bill_t_image || null;
 
   await validateVoucherDate(connection, "CREDIT_NOTE", data.credit_note_date);
+  const extraRows = await creditNoteExtras.prepare(connection, data); // NEW (Package 10): checked before anything is written
   const voucherData = await generateVoucherNo("CREDIT_NOTE", connection); // CHANGED (29 Dec 2026): locked in this transaction (no duplicate numbers)
   const { voucher_no, voucher_type_id, nextSequence } = voucherData;
 
@@ -73,6 +75,17 @@ exports.executeApprovedCreditNote = async (connection, payload, createdBy) => {
       createdBy,
     );
   }
+
+  /* EXTRA LEDGERS — NEW (Package 10): PLUS -> ledger Dr, MINUS -> ledger Cr */
+  await creditNoteExtras.save(connection, {
+    rows: extraRows,
+    creditNoteId,
+    voucherNo: voucher_no,
+    voucherTypeId: voucher_type_id,
+    date: data.credit_note_date,
+    createdBy,
+    insertLedgerTransaction: creditNoteModel.insertLedgerTransaction,
+  });
 
   /* CUSTOMER CR */
   await creditNoteModel.insertLedgerTransaction(connection, {

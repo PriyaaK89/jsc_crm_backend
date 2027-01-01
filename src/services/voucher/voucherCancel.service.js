@@ -728,6 +728,7 @@ const CHILDREN = {
   CREDIT_NOTE: [
     { table: "credit_note_bill_references", where: "credit_note_id = ?" },
     { table: "credit_note_items", where: "credit_note_id = ?" },
+    { table: "credit_note_extra_ledgers", where: "credit_note_id = ?" }, // NEW (1 Jan 2027, Package 10); skipped without sql/CNX1
   ],
   DEBIT_NOTE: [
     { table: "debit_note_bill_references", where: "debit_note_id = ?" },

@@ -9,10 +9,12 @@
 //        VIEW_FINANCIAL_REPORT), with designation, role, reporting manager and party counts
 // GET /team-ledgers/distributors?employee_id=&include_team=1&search=&state_id=&district_id=&balance_type=&page=&limit=
 //     -> the Dealer List rows (balance, overdue, credit limit, officer) of those employees
-// GET /team-ledgers/retailers?employee_id=&include_team=1&search=&page=&limit=
+// GET /team-ledgers/retailers?employee_id=&include_team=1&search=&state_id=&district_id=&page=&limit=
+//     (state_id / district_id NEW 1 Jan 2027, Package 10)
 //     -> retailers (customers of type retailer) assigned to or created by those employees, with
 //        their linked distributors
-// GET /team-ledgers/location-filters?state_id= -> State / District options
+// GET /team-ledgers/location-filters?state_id=&kind=retailers -> State / District options
+//     (kind=retailers NEW 1 Jan 2027, Package 10: the options of the retailers instead of the distributors)
 // GET /team-ledgers/ledger/:ledger_id  -> full party details (same data as the APK "View Party Details")
 // The ledger report itself is the existing GET /get-party-ledger-report (own / team ledger allowed).
 const db = require("../config/db");
@@ -20,6 +22,52 @@ const userModel = require("../models/user.model");
 const dealers = require("../models/dealerList.model");
 const { resolveTeamScope, employeeUserIds, positiveId, truthy } = require("../utils/teamScope");
 const { todayIST } = require("../utils/istDate");
+const { customerLocationConditions, customerStateMatchExpr, norm } = require("../utils/ledgerLocationFilter"); // NEW (Package 10)
+
+// NEW (Package 10): "this customer is a retailer of these users" (null = every retailer)
+const retailerScope = (userIds) => (Array.isArray(userIds)
+  ? { sql: `(c.created_by IN (?) OR EXISTS (SELECT 1 FROM retailer_assignments ra WHERE ra.retailer_id = c.id AND ra.employee_id IN (?)))`, params: [userIds, userIds] }
+  : null);
+
+// NEW (Package 10): State / District options of the retailers in scope (same shape as the distributors')
+const retailerLocationFilters = async ({ userIds, stateId = null }) => {
+  if (Array.isArray(userIds) && !userIds.length) return { states: [], districts: [], without_state: 0, without_district: 0, total: 0 };
+  const sc = retailerScope(userIds);
+  const w = ["c.type = 'retailer'", ...(sc ? [sc.sql] : [])];
+  const p = sc ? sc.params : [];
+  const [states] = await db.query(
+    `SELECT gs.id AS id, gs.state_name AS name, COUNT(DISTINCT c.id) AS count
+       FROM customers c
+       INNER JOIN geo_states gs ON ${customerStateMatchExpr("c", "gs.id")}
+      WHERE ${w.join(" AND ")}
+      GROUP BY gs.id, gs.state_name
+      ORDER BY gs.state_name ASC`,
+    p,
+  );
+  const loc = customerLocationConditions({ stateId }, "c");
+  const dw = stateId ? [...w, ...loc.sql, "gd.state_id = ?"] : w;
+  const dp = stateId ? [...p, ...loc.params, stateId] : p;
+  const [districts] = await db.query(
+    `SELECT gd.id AS id, gd.district_name_english AS name, gd.state_id, COUNT(DISTINCT c.id) AS count
+       FROM customers c
+       INNER JOIN geo_districts gd ON ${norm("c.district")} <> '' AND ${norm("gd.district_name_english")} = ${norm("c.district")}
+      WHERE ${dw.join(" AND ")}
+      GROUP BY gd.id, gd.district_name_english, gd.state_id
+      ORDER BY gd.district_name_english ASC`,
+    dp,
+  );
+  const [[cnt]] = await db.query(
+    `SELECT COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM geo_states gs2 WHERE ${customerStateMatchExpr("c", "gs2.id")}) THEN 1 ELSE 0 END), 0) AS without_state,
+            COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM geo_districts gd2 WHERE ${norm("c.district")} <> '' AND ${norm("gd2.district_name_english")} = ${norm("c.district")}) THEN 1 ELSE 0 END), 0) AS without_district
+       FROM customers c
+      WHERE ${w.join(" AND ")}`,
+    p,
+  );
+  const n = (v) => Number(v || 0);
+  const shape = (r) => ({ id: Number(r.id), name: r.name || `#${r.id}`, count: n(r.count), ...(r.state_id ? { state_id: Number(r.state_id) } : {}) });
+  return { states: states.map(shape), districts: districts.map(shape), without_state: n(cnt && cnt.without_state), without_district: n(cnt && cnt.without_district), total: n(cnt && cnt.total) };
+};
 
 const inactive = (res) => res.status(403).json({ success: false, message: "Your account is not active. Please contact admin." });
 const fail = (res, e, what) => {
@@ -179,7 +227,11 @@ exports.getLocationFilters = async (req, res) => {
   try {
     const scope = await resolveTeamScope(req, { financialSeesAll: true });
     if (!scope) return inactive(res);
-    const data = await dealers.listLocationFilters({ userIds: scope.seesAll ? null : scope.teamIds, stateId: positiveId(req.query.state_id) });
+    // CHANGED (Package 10): ?kind=retailers -> the retailers' options. Previous (distributors only):
+    // const data = await dealers.listLocationFilters({ userIds: scope.seesAll ? null : scope.teamIds, stateId: positiveId(req.query.state_id) });
+    const forRetailers = String(req.query.kind || "").toLowerCase() === "retailers";
+    const args = { userIds: scope.seesAll ? null : scope.teamIds, stateId: positiveId(req.query.state_id) };
+    const data = forRetailers ? await retailerLocationFilters(args) : await dealers.listLocationFilters(args);
     return res.status(200).json({ success: true, data });
   } catch (e) {
     return fail(res, e, "the location filters");
@@ -207,9 +259,13 @@ exports.getRetailers = async (req, res) => {
       const v = `%${search}%`;
       params.push(v, v, v, v, v);
     }
+    // NEW (Package 10): State / District filter (the retailer's state / district text)
+    const loc = customerLocationConditions({ stateId: positiveId(req.query.state_id), districtId: positiveId(req.query.district_id) }, "c");
+    where.push(...loc.sql);
+    params.push(...loc.params);
     const [[cnt]] = await db.query(`SELECT COUNT(*) AS total FROM customers c WHERE ${where.join(" AND ")}`, params);
     const [rows] = await db.query(
-      `SELECT c.id, c.name, c.firm_name, c.contact_number, c.area, c.district, c.pincode, c.created_at,
+      `SELECT c.id, c.name, c.firm_name, c.contact_number, c.area, c.district, c.state, c.pincode, c.created_at,
               c.created_by, cu.name AS created_by_name,
               (SELECT GROUP_CONCAT(DISTINCT u2.name SEPARATOR ', ') FROM retailer_assignments ra2
                  JOIN users u2 ON u2.id = ra2.employee_id WHERE ra2.retailer_id = c.id) AS assigned_to,
@@ -233,6 +289,7 @@ exports.getRetailers = async (req, res) => {
           contact_number: r.contact_number || "",
           area: r.area || "",
           district: r.district || "",
+          state: r.state || "", // NEW (Package 10)
           pincode: r.pincode || "",
           created_by_name: r.created_by_name || "",
           assigned_to: r.assigned_to || "",

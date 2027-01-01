@@ -607,9 +607,12 @@ exports.createCreditNoteApprovalRequest = async (req, res) => {
         typeof data.bill_references === "string"
           ? JSON.parse(data.bill_references || "[]")
           : data.bill_references || [],
+      // NEW (1 Jan 2027, Package 10): Extra Ledger rows (posted when the request is approved)
+      extra_ledgers: typeof data.extra_ledgers === "string" ? JSON.parse(data.extra_ledgers || "[]") : data.extra_ledgers || [],
       bill_t_image,
       dispatch_doc_image,
     };
+    require("../../utils/extraLedgerCheck").assertExtraLedgers(payload.extra_ledgers); // NEW (Package 10): ledger required
 
     const approvalId = await transactionApprovalModel.createApprovalRequest(connection, {
       transaction_type: "CREDIT_NOTE",
@@ -662,7 +665,8 @@ exports.createCreditNoteApprovalRequest = async (req, res) => {
     });
   } catch (error) {
     await connection.rollback();
-    return res.status(500).json({ success: false, message: error.message });
+    // CHANGED (Package 10): a refused extra ledger row answers 400 (was always 500)
+    return res.status(String(error.code || "").startsWith("EXTRA_LEDGER") ? 400 : 500).json({ success: false, message: error.message, ...(String(error.code || "").startsWith("EXTRA_LEDGER") ? { error_type: error.code } : {}) });
   } finally {
     connection.release();
   }

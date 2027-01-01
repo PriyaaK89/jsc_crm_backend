@@ -6,6 +6,7 @@ exports.executeApprovedPurchase = async (connection, payload, createdBy) => {
   const data = typeof payload === "string" ? JSON.parse(payload) : payload;
   data.items = typeof data.items === "string" ? JSON.parse(data.items) : data.items || [];
   data.extra_ledgers = typeof data.extra_ledgers === "string" ? JSON.parse(data.extra_ledgers) : data.extra_ledgers || [];
+  require("../../utils/extraLedgerCheck").assertExtraLedgers(data.extra_ledgers); // NEW (1 Jan 2027): ledger required
 
   const bill_t_image = data.bill_t_image || null;
   const dispatch_doc_image = data.dispatch_doc_image || null;

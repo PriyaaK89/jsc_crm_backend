@@ -54,6 +54,7 @@ exports.createPurchase = async (req, res) => {
     console.log("items =", data.items);
     console.log("first item =", data.items[0]);
     // const data = req.body;
+    require("../utils/extraLedgerCheck").assertExtraLedgers(data.extra_ledgers); // NEW (1 Jan 2027): ledger required
 
     let bill_t_image = null;
 
@@ -233,7 +234,7 @@ exports.createPurchase = async (req, res) => {
     await connection.rollback();
     if (draftPosting.sendDraftError(res, error)) return; // NEW (transaction drafts)
     console.log(error);
-    res.status(500).json({
+    res.status(error.code === "EXTRA_LEDGER_REQUIRED" ? 400 : 500).json({ // CHANGED (1 Jan 2027): 400 for the ledger check
       success: false,
       message: error.message,
     });

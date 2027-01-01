@@ -48,6 +48,8 @@ exports.createSales = async (req, res) => {
       throw new Error("Customer ledger is required");
     }
     // data.extra_ledgers = JSON.parse( data.extra_ledgers || "[]" );
+    // NEW (1 Jan 2027): an amount without a ledger is refused (it used to be dropped -> unbalanced voucher)
+    require("../utils/extraLedgerCheck").assertExtraLedgers(JSON.parse(data.extra_ledgers || "[]"));
     data.extra_ledgers = JSON.parse(data.extra_ledgers || "[]").filter(
       (ledger) =>
         ledger.ledger_id !== "" &&

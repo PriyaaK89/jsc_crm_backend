@@ -12,6 +12,7 @@ const beatAttendance = require("./beatAttendance.controller");
 const { parsePoint, distanceMeters, isTruthyFlag, visitDuplicateRadius, formatMeters } = require("../utils/geo");
 const { acquireNamedLock } = require("../utils/namedLock");
 const Permission = require("../models/permission.model");
+const partyLocation = require("../models/partyLocation.model"); // NEW (2 Jan 2027, Package 17)
 
 // "2026-11-28 14:05:09" (or a Date) -> "2:05 PM"; used in duplicate-visit messages
 const shortTime = (value) => {
@@ -304,6 +305,35 @@ exports.createVisit = async (req, res) => {
     }
 
     // ============================================================
+    // 2c. NEW (Package 17) PARTY LOCATION: an existing party whose location was saved by an
+    //     earlier visit can be visited only from within partyLocationRadius() metres (10 m) of
+    //     it. Nothing is checked for a new customer, for a party without a saved location, or
+    //     while sql/PL1 is not run.
+    // ============================================================
+    if (isExistingParty && finalCustomerId) {
+      const saved = await partyLocation.getByCustomer(finalCustomerId);
+      const savedPoint = saved ? parsePoint(saved.latitude, saved.longitude) : null;
+      if (savedPoint) {
+        const partyRadius = partyLocation.partyLocationRadius();
+        const distance = distanceMeters(visitPoint, savedPoint);
+        if (distance > partyRadius) {
+          return res.status(409).json({
+            success: false,
+            message: `Visit rejected: you are ${formatMeters(distance)} m away from this party's saved location. A visit can be submitted only within ${partyRadius} m of the party's location. Go to the party's shop / place, capture your location again and submit.`,
+            data: {
+              code: "PARTY_LOCATION_MISMATCH",
+              customer_id: Number(finalCustomerId),
+              distance_meters: Math.round(distance * 10) / 10,
+              radius_meters: partyRadius,
+              party_latitude: savedPoint.lat,
+              party_longitude: savedPoint.lng,
+            },
+          });
+        }
+      }
+    }
+
+    // ============================================================
     // 3. NEW CUSTOMER FLOW: retailer or farmer
     // ============================================================
     if (customer_type === "new" && (visit_type === "retailer" || visit_type === "farmer")) {
@@ -420,6 +450,22 @@ exports.createVisit = async (req, res) => {
       startEpoch,                                      // -> FROM_UNIXTIME(?) = visit_start_time
       durationSeconds                                  // -> visit_duration_seconds
     ]);
+
+    // NEW (Package 17): save / update the party's GPS location in party_gps_locations (the visit
+    // itself is already saved and stays as it is; a failure here only logs)
+    try {
+      await partyLocation.recordVisit({
+        customerId: finalCustomerId,
+        partyType: visit_type,
+        distributorLedgerId: visit_type === "distributor" ? distributor_ledger_id : null,
+        lat: visitPoint.lat,
+        lng: visitPoint.lng,
+        visitId,
+        userId: user_id,
+      });
+    } catch (locErr) {
+      console.error("party location save failed (visit " + visitId + "):", locErr.message);
+    }
 
     // the visit row exists now: a parallel submission will see it, so the lock can go
     // before the (slow) WhatsApp message below

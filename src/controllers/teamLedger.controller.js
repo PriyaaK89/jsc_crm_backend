@@ -193,6 +193,12 @@ const idsFor = async (req) => {
   return { scope, userIds };
 };
 
+// NEW (Package 16): a usable coordinate, or null (same rule as the Dealer List)
+const gps = (v, max) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n !== 0 && Math.abs(n) <= max ? n : null;
+};
+
 // GET /team-ledgers/distributors
 exports.getDistributors = async (req, res) => {
   try {
@@ -211,10 +217,18 @@ exports.getDistributors = async (req, res) => {
       districtId: positiveId(req.query.district_id),
       today: todayIST(),
     });
+    // NEW (2 Jan 2027, Package 16): is_mine, same rule as the Dealer List (primary or additional
+    // employee = this user). The APK three-dot menu uses it for Order / Payment.
+    const me = Number(req.user.id);
+    const items = result.items.map((d) => ({
+      ...d,
+      is_mine: Number(d.officer_id) === me || (d.additional_employee_ids || []).includes(me),
+    }));
     return res.status(200).json({
       success: true,
       scope: s.scope.seesAll ? "ALL" : "TEAM",
-      data: { items: result.items, summary: result.summary, pagination: result.pagination },
+      // CHANGED (Package 16). Previous: data: { items: result.items, ... }
+      data: { items, summary: result.summary, pagination: result.pagination },
     });
   } catch (e) {
     return fail(res, e, "the distributors");
@@ -264,9 +278,20 @@ exports.getRetailers = async (req, res) => {
     where.push(...loc.sql);
     params.push(...loc.params);
     const [[cnt]] = await db.query(`SELECT COUNT(*) AS total FROM customers c WHERE ${where.join(" AND ")}`, params);
+    // CHANGED (Package 16): + alt_contact_number, address, firm_address, town, gst_number and the GPS of
+    // the latest visit to the retailer, for the three-dot menu (View Party Details, Find Location, Contact)
     const [rows] = await db.query(
       `SELECT c.id, c.name, c.firm_name, c.contact_number, c.area, c.district, c.state, c.pincode, c.created_at,
               c.created_by, cu.name AS created_by_name,
+              c.alt_contact_number, c.address, c.firm_address, c.town, c.gst_number,
+              (SELECT v.latitude FROM visits v
+                WHERE v.customer_id = c.id AND v.latitude IS NOT NULL AND v.longitude IS NOT NULL
+                  AND v.latitude <> 0 AND v.longitude <> 0
+                ORDER BY v.id DESC LIMIT 1) AS last_visit_lat,
+              (SELECT v.longitude FROM visits v
+                WHERE v.customer_id = c.id AND v.latitude IS NOT NULL AND v.longitude IS NOT NULL
+                  AND v.latitude <> 0 AND v.longitude <> 0
+                ORDER BY v.id DESC LIMIT 1) AS last_visit_lng,
               (SELECT GROUP_CONCAT(DISTINCT u2.name SEPARATOR ', ') FROM retailer_assignments ra2
                  JOIN users u2 ON u2.id = ra2.employee_id WHERE ra2.retailer_id = c.id) AS assigned_to,
               (SELECT GROUP_CONCAT(DISTINCT l.ledger_name SEPARATOR ', ') FROM retailer_distributors rd
@@ -295,6 +320,14 @@ exports.getRetailers = async (req, res) => {
           assigned_to: r.assigned_to || "",
           distributors: r.distributors || "",
           created_at: r.created_at,
+          // NEW (Package 16)
+          alt_contact_number: r.alt_contact_number || "",
+          address: r.address || "",
+          firm_address: r.firm_address || "",
+          town: r.town || "",
+          gst_number: r.gst_number || "",
+          latitude: gps(r.last_visit_lat, 90), // GPS of the latest visit to this retailer, or null
+          longitude: gps(r.last_visit_lng, 180),
         })),
         pagination: { page, limit, total, total_pages: Math.max(1, Math.ceil(total / limit)) },
       },

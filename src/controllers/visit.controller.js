@@ -15,11 +15,32 @@ const Permission = require("../models/permission.model");
 const partyLocation = require("../models/partyLocation.model"); // NEW (2 Jan 2027, Package 17)
 
 // "2026-11-28 14:05:09" (or a Date) -> "2:05 PM"; used in duplicate-visit messages
+// const shortTime = (value) => {
+//   const m = String(value || "").match(/(\d{2}):(\d{2})/);
+//   if (!m) return "";
+//   const h = Number(m[1]);
+//   return `${h % 12 === 0 ? 12 : h % 12}:${m[2]} ${h >= 12 ? "PM" : "AM"}`;
+// };
+
+// created_at (UTC) -> "4:36 PM" in Indian time
 const shortTime = (value) => {
-  const m = String(value || "").match(/(\d{2}):(\d{2})/);
-  if (!m) return "";
-  const h = Number(m[1]);
-  return `${h % 12 === 0 ? 12 : h % 12}:${m[2]} ${h >= 12 ? "PM" : "AM"}`;
+  if (!value) return "";
+
+  // mysql2 gives a Date object; with dateStrings: true it gives "YYYY-MM-DD HH:mm:ss" (UTC)
+  const date = value instanceof Date
+    ? value
+    : new Date(String(value).replace(" ", "T") + "Z");
+
+  if (Number.isNaN(date.getTime())) return "";
+
+  return date
+    .toLocaleTimeString("en-US", {
+      timeZone: "Asia/Kolkata",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    })
+    .replace(/\u202f/g, " "); // newer Node versions put a special space before AM/PM
 };
 
 const validPurposes = [
